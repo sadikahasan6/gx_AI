@@ -53,6 +53,7 @@ const LmBackend = struct {
 const ServerState = struct {
     answerer: *const Answerer,
     lm: ?*LmBackend = null,
+    history_path: ?[]const u8 = null,
 };
 
 /// Trained model that answers questions from one fact list.
@@ -102,6 +103,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var data_path: ?[]const u8 = envGet(env, "GX_DATA_DIR");
     var lm_model_path: ?[]const u8 = envGet(env, "GX_LM_MODEL");
     var lm_tok_path: ?[]const u8 = envGet(env, "GX_LM_TOK");
+    var history_path: ?[]const u8 = envGet(env, "GX_HISTORY_PATH");
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -135,6 +137,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             i += 1;
             if (i >= args.len) { std.debug.print("Missing value for --lm-tok.\n", .{}); return error.MissingValue; }
             lm_tok_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--history")) {
+            i += 1;
+            if (i >= args.len) { std.debug.print("Missing value for --history.\n", .{}); return error.MissingValue; }
+            history_path = args[i];
         } else {
             std.debug.print("Unknown argument: {s}\n", .{arg});
             printUsage();
@@ -223,7 +229,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     }
     defer if (lm_backend) |*lm| lm.deinit();
 
-    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null };
+    const resolved_history = history_path orelse "history/chat.json";
+    ensureHistoryDir(io, resolved_history);
+    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history };
+    std.debug.print("History: {s}\n", .{resolved_history});
 
     var address = std.Io.net.IpAddress.parse(host, port) catch |err| {
         std.debug.print("Invalid host address '{s}': {s}\n", .{ host, @errorName(err) });
@@ -267,6 +276,110 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, gpa: std.mem.Allocato
     };
 }
 
+const ChatMsg = struct { role: []const u8, content: []const u8 };
+
+fn ensureHistoryDir(io: std.Io, path: ?[]const u8) void {
+    const p = path orelse return;
+    if (std.fs.path.dirname(p)) |dir| std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+}
+
+fn loadHistory(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]ChatMsg {
+    const p = path orelse return try allocator.alloc(ChatMsg, 0);
+    const data = std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(1024 * 1024)) catch return try allocator.alloc(ChatMsg, 0);
+    defer allocator.free(data);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch return try allocator.alloc(ChatMsg, 0);
+    defer parsed.deinit();
+    if (parsed.value != .array) return try allocator.alloc(ChatMsg, 0);
+    var out: std.ArrayList(ChatMsg) = .empty;
+    for (parsed.value.array.items) |item| {
+        if (item != .object) continue;
+        const role_v = item.object.get("role") orelse continue;
+        const content_v = item.object.get("content") orelse continue;
+        if (role_v != .string or content_v != .string) continue;
+        const role = if (std.mem.eql(u8, role_v.string, "assistant")) "assistant" else if (std.mem.eql(u8, role_v.string, "user")) "user" else continue;
+        try out.append(allocator, .{ .role = role, .content = try allocator.dupe(u8, content_v.string) });
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn saveHistory(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8, msgs: []const ChatMsg) !void {
+    const p = path orelse return;
+    ensureHistoryDir(io, p);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("[");
+    for (msgs, 0..) |m, i| {
+        if (i != 0) try w.writeByte(',');
+        try w.writeAll("{\"role\":");
+        try writeJsonString(w, m.role);
+        try w.writeAll(",\"content\":");
+        try writeJsonString(w, m.content);
+        try w.writeByte('}');
+    }
+    try w.writeAll("]\n");
+    const bytes = try out.toOwnedSlice();
+    defer allocator.free(bytes);
+    var file = try std.Io.Dir.cwd().createFile(io, p, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
+}
+
+fn appendHistory(state: *const ServerState, io: std.Io, user: []const u8, assistant: []const u8) void {
+    const path = state.history_path orelse return;
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const msgs = loadHistory(a, io, path) catch return;
+    var list: std.ArrayList(ChatMsg) = .empty;
+    list.appendSlice(a, msgs) catch return;
+    list.append(a, .{ .role = "user", .content = user }) catch return;
+    list.append(a, .{ .role = "assistant", .content = assistant }) catch return;
+    const start_idx: usize = if (list.items.len > 100) list.items.len - 100 else 0;
+    saveHistory(a, io, path, list.items[start_idx..]) catch return;
+}
+
+fn clearHistory(state: *const ServerState, io: std.Io) void {
+    const path = state.history_path orelse return;
+    ensureHistoryDir(io, path);
+    var file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch return;
+    defer file.close(io);
+    file.writeStreamingAll(io, "[]\n") catch {};
+}
+
+fn buildLmPrompt(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, question: []const u8) ![]const u8 {
+    const msgs = loadHistory(allocator, io, history_path) catch return question;
+    var out: std.ArrayList(u8) = .empty;
+    const start_idx: usize = if (msgs.len > 8) msgs.len - 8 else 0;
+    for (msgs[start_idx..]) |m| {
+        try out.appendSlice(allocator, if (std.mem.eql(u8, m.role, "user")) "User: " else "Assistant: ");
+        try out.appendSlice(allocator, m.content);
+        try out.appendSlice(allocator, "\n");
+    }
+    try out.appendSlice(allocator, "User: ");
+    try out.appendSlice(allocator, question);
+    try out.appendSlice(allocator, "\nAssistant:");
+    return out.toOwnedSlice(allocator);
+}
+
+fn historyJson(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]const u8 {
+    const p = path orelse return try allocator.dupe(u8, "{\"messages\":[]}");
+    const msgs = loadHistory(allocator, io, p) catch return try allocator.dupe(u8, "{\"messages\":[]}");
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    const w = &out.writer;
+    try w.writeAll("{\"messages\":[");
+    for (msgs, 0..) |m, i| {
+        if (i != 0) try w.writeByte(',');
+        try w.writeAll("{\"role\":");
+        try writeJsonString(w, m.role);
+        try w.writeAll(",\"content\":");
+        try writeJsonString(w, m.content);
+        try w.writeByte('}');
+    }
+    try w.writeAll("]}");
+    return out.toOwnedSlice();
+}
+
 fn handleRequest(
     io: std.Io,
     request: *std.http.Server.Request,
@@ -298,6 +411,18 @@ fn handleRequest(
         return;
     }
 
+    if (request.head.method == .GET and std.mem.eql(u8, target, "/v1/history")) {
+        const json = try historyJson(arena, io, state.history_path);
+        try respond(request, .ok, "application/json", json, &.{});
+        return;
+    }
+
+    if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/history/clear")) {
+        clearHistory(state, io);
+        try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
+        return;
+    }
+
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/chat/completions")) {
         var body_buf: [4096]u8 = undefined;
         const body_reader = request.readerExpectContinue(&body_buf) catch {
@@ -320,7 +445,8 @@ fn handleRequest(
         if (try state.answerer.tryAnswer(arena, chat.question)) |qa_answer| {
             answer = qa_answer;
         } else if (state.lm) |lm| {
-            answer = lm.generate(arena, chat.question) catch fallback_answer;
+            const prompt = buildLmPrompt(arena, io, state.history_path, chat.question) catch chat.question;
+            answer = lm.generate(arena, prompt) catch fallback_answer;
             used_lm = true;
         }
         const answer_ns = started.raw.untilNow(io, .awake).toNanoseconds();
@@ -328,6 +454,7 @@ fn handleRequest(
         const prompt_tokens = (try ByteTokenizer.encode(arena, chat.question)).len;
         const completion_tokens = (try ByteTokenizer.encode(arena, answer)).len;
         const model_label = if (used_lm) "gx_ai-lm" else chat.model;
+        appendHistory(state, io, chat.question, answer);
         const json = try buildChatResponse(arena, model_label, answer, prompt_tokens, completion_tokens, answer_ns);
         try respond(request, .ok, "application/json", json, &.{});
         return;
@@ -541,79 +668,71 @@ const chat_page =
     \\  (function(){try{var t=localStorage.getItem('gx_theme');var d=t?t==='dark':window.matchMedia('(prefers-color-scheme: dark)').matches;document.documentElement.classList.toggle('dark',d);}catch(e){}})();
     \\</script>
     \\<style>
-    \\  :root {
-    \\    --bg: #fcfcfc; --surface: #ffffff; --text: #171717; --muted: #737373;
-    \\    --line: #e5e5e5; --soft: #f2f2f2; --user-bubble: rgba(0,0,0,0.05);
-    \\    --accent: #171717; --accent-fg: #fff;
-    \\  }
-    \\  html.dark {
-    \\    --bg: #171717; --surface: #212121; --text: #ececec; --muted: #a3a3a3;
-    \\    --line: #333333; --soft: #2a2a2a; --user-bubble: rgba(255,255,255,0.08);
-    \\    --accent: #f5f5f5; --accent-fg: #171717;
-    \\  }
-    \\  * { box-sizing: border-box; }
-    \\  html, body { height: 100%; }
-    \\  body { margin: 0; font: 15px/1.7 ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; }
-    \\  ::-webkit-scrollbar { width: 10px; height: 10px; }
-    \\  ::-webkit-scrollbar-track { background: transparent; }
-    \\  ::-webkit-scrollbar-thumb { background: #d4d4d4; border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
-    \\  ::-webkit-scrollbar-thumb:hover { background: #a3a3a3; }
-    \\  html.dark ::-webkit-scrollbar-thumb { background: #444; border: 2px solid transparent; background-clip: padding-box; }
-    \\  * { scrollbar-width: thin; scrollbar-color: #a3a3a3 transparent; }
-    \\  .app { min-height: 100vh; display: flex; flex-direction: column; }
-    \\  .topbar { height: 56px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; position: sticky; top: 0; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(10px); z-index: 10; }
-    \\  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; color: var(--text); }
-    \\  .logo-img { height: 26px; width: auto; display: block; }
-    \\  html.dark .logo-img { filter: brightness(1.15) saturate(0.9); }
-    \\  .actions { display: flex; align-items: center; gap: 4px; }
-    \\  .icon-btn { width: 36px; height: 36px; border: 0; background: transparent; color: var(--muted); border-radius: 10px; cursor: pointer; display: inline-grid; place-items: center; }
-    \\  .icon-btn:hover { background: var(--soft); color: var(--text); }
-    \\  .main { flex: 1; display: flex; flex-direction: column; width: 100%; max-width: 52rem; margin: 0 auto; padding: 0 20px; min-height: 0; }
-    \\  #log { flex: 1; overflow-y: auto; padding: 24px 0 24px; display: flex; flex-direction: column; gap: 28px; }
-    \\  .empty { margin: auto; text-align: center; padding: 48px 20px 72px; }
-    \\  .empty h1 { margin: 0; font-size: 34px; font-weight: 600; letter-spacing: -0.02em; }
-    \\  .empty p { margin: 10px 0 0; color: var(--muted); font-size: 16px; }
-    \\  .suggestions { margin-top: 28px; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
-    \\  .suggestion { border: 1px solid var(--line); background: transparent; color: var(--text); padding: 10px 14px; border-radius: 999px; font: inherit; font-size: 13px; cursor: pointer; }
-    \\  .suggestion:hover { background: var(--soft); }
-    \\  .msg { display: flex; flex-direction: column; }
-    \\  .msg.user { align-items: flex-end; }
-    \\  .msg.bot { align-items: flex-start; }
-    \\  .bubble { max-width: min(48rem, 92%); white-space: pre-wrap; word-wrap: break-word; font-size: 15px; line-height: 1.75; }
-    \\  .msg.user .bubble { background: var(--user-bubble); padding: 10px 16px; border-radius: 18px; color: var(--text); }
-    \\  .msg.bot .bubble { padding: 0 2px; color: var(--text); }
-    \\  .meta { margin-top: 10px; font-size: 12px; color: var(--muted); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    \\  .meta-pills { display: inline-flex; gap: 4px 10px; align-items: center; flex-wrap: wrap; }
-    \\  .meta-pill { display: inline-flex; gap: 5px; align-items: center; padding: 2px 4px; border-radius: 6px; color: var(--muted); font-size: 12px; }
-    \\  .meta-pill svg { flex: 0 0 auto; opacity: .85; }
-    \\  .actions-row { margin-top: 8px; display: flex; gap: 8px; align-items: center; opacity: .85; }
-    \\  .msg.user .actions-row { justify-content: flex-end; }
-    \\  .user-actions { margin-top: 6px; padding-right: 2px; }
-    \\  .action-btn { border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 4px; display: inline-grid; place-items: center; border-radius: 6px; }
-    \\  .action-btn:hover { color: var(--text); background: var(--soft); }
-    \\  .composer-wrap { padding: 10px 20px 24px; position: sticky; bottom: 0; background: linear-gradient(to top, var(--bg) 72%, transparent); }
-    \\  .composer { max-width: 52rem; margin: 0 auto; background: var(--surface); border: 1px solid var(--line); border-radius: 24px; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
-    \\  .composer:focus-within { border-color: color-mix(in srgb, var(--muted) 35%, var(--line)); box-shadow: 0 2px 8px rgba(0,0,0,.06); }
-    \\  .composer form { padding: 14px 14px 10px 18px; }
-    \\  #q { width: 100%; min-width: 0; border: 0; outline: none; resize: none; background: transparent; color: var(--text); font: inherit; font-size: 15px; line-height: 1.6; min-height: 24px; max-height: 200px; padding: 2px 0; }
-    \\  #q::placeholder { color: #9ca3af; }
-    \\  .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; }
-    \\  .left-tools { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; min-width: 0; }
-    \\  .model-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 8px; color: var(--muted); font-size: 13px; white-space: nowrap; }
-    \\  .send { width: 34px; height: 34px; border: 0; border-radius: 999px; background: var(--accent); color: var(--accent-fg); cursor: pointer; display: grid; place-items: center; flex: 0 0 34px; }
-    \\  .send:hover { opacity: .88; }
-    \\  .send:disabled { opacity: .35; cursor: default; }
-    \\  .footnote { max-width: 52rem; margin: 10px auto 0; text-align: center; font-size: 12px; color: var(--muted); }
-    \\  @media (max-width: 640px) { .main, .composer-wrap { padding-left: 14px; padding-right: 14px; } .empty h1 { font-size: 28px; } .bubble { max-width: 96%; } }
+    \\  :root { --bg:#fcfcfc; --surface:#fff; --text:#171717; --muted:#737373; --line:#e5e5e5; --soft:#f2f2f2; --user-bubble:rgba(0,0,0,.05); --accent:#171717; --accent-fg:#fff; }
+    \\  html.dark { --bg:#171717; --surface:#212121; --text:#ececec; --muted:#a3a3a3; --line:#333; --soft:#2a2a2a; --user-bubble:rgba(255,255,255,.08); --accent:#f5f5f5; --accent-fg:#171717; }
+    \\  *{box-sizing:border-box} html,body{height:100%}
+    \\  body{margin:0;font:15px/1.7 ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
+    \\  ::-webkit-scrollbar{width:10px;height:10px} ::-webkit-scrollbar-track{background:transparent}
+    \\  ::-webkit-scrollbar-thumb{background:#d4d4d4;border-radius:999px;border:2px solid transparent;background-clip:padding-box}
+    \\  html.dark ::-webkit-scrollbar-thumb{background:#444;border:2px solid transparent;background-clip:padding-box}
+    \\  *{scrollbar-width:thin;scrollbar-color:#a3a3a3 transparent}
+    \\  .app{min-height:100vh;display:flex;flex-direction:column}
+    \\  .topbar{height:56px;display:flex;align-items:center;justify-content:space-between;padding:0 16px;position:sticky;top:0;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);z-index:10}
+    \\  .brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px;color:var(--text)}
+    \\  .logo-img{height:26px;width:auto;display:block} html.dark .logo-img{filter:brightness(1.15) saturate(.9)}
+    \\  .actions{display:flex;align-items:center;gap:4px}
+    \\  .icon-btn{width:36px;height:36px;border:0;background:transparent;color:var(--muted);border-radius:10px;cursor:pointer;display:inline-grid;place-items:center}
+    \\  .icon-btn:hover{background:var(--soft);color:var(--text)}
+    \\  .main{flex:1;display:flex;flex-direction:column;width:100%;max-width:52rem;margin:0 auto;padding:0 20px;min-height:0}
+    \\  #log{flex:1;overflow-y:auto;padding:24px 0 24px;display:flex;flex-direction:column;gap:28px}
+    \\  .empty{margin:auto;text-align:center;padding:48px 20px 72px}
+    \\  .empty h1{margin:0;font-size:34px;font-weight:600;letter-spacing:-.02em}
+    \\  .empty p{margin:10px 0 0;color:var(--muted);font-size:16px}
+    \\  .suggestions{margin-top:28px;display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+    \\  .suggestion{border:1px solid var(--line);background:transparent;color:var(--text);padding:10px 14px;border-radius:999px;font:inherit;font-size:13px;cursor:pointer}
+    \\  .suggestion:hover{background:var(--soft)}
+    \\  .msg{display:flex;flex-direction:column}.msg.user{align-items:flex-end}.msg.bot{align-items:flex-start}
+    \\  .bubble{max-width:min(48rem,92%);white-space:pre-wrap;word-wrap:break-word;font-size:15px;line-height:1.75}
+    \\  .msg.user .bubble{background:var(--user-bubble);padding:10px 16px;border-radius:18px;color:var(--text)}
+    \\  .msg.bot .bubble{padding:0 2px;color:var(--text)}
+    \\  .meta{margin-top:10px;font-size:12px;color:var(--muted);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+    \\  .meta-pills{display:inline-flex;gap:4px 10px;align-items:center;flex-wrap:wrap}
+    \\  .meta-pill{display:inline-flex;gap:5px;align-items:center;padding:2px 4px;border-radius:6px;color:var(--muted);font-size:12px}
+    \\  .meta-pill svg{flex:0 0 auto;opacity:.85}
+    \\  .actions-row{margin-top:8px;display:flex;gap:8px;align-items:center;opacity:.85}
+    \\  .msg.user .actions-row{justify-content:flex-end} .user-actions{margin-top:6px;padding-right:2px}
+    \\  .action-btn{border:0;background:transparent;color:var(--muted);cursor:pointer;padding:4px;display:inline-grid;place-items:center;border-radius:6px}
+    \\  .action-btn:hover{color:var(--text);background:var(--soft)}
+    \\  .composer-wrap{padding:10px 20px 24px;position:sticky;bottom:0;background:linear-gradient(to top,var(--bg) 72%,transparent)}
+    \\  .composer{max-width:52rem;margin:0 auto;background:var(--surface);border:1px solid var(--line);border-radius:24px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+    \\  .composer:focus-within{border-color:color-mix(in srgb,var(--muted) 35%,var(--line));box-shadow:0 2px 8px rgba(0,0,0,.06)}
+    \\  .composer form{padding:14px 14px 10px 18px}
+    \\  #q{width:100%;min-width:0;border:0;outline:none;resize:none;background:transparent;color:var(--text);font:inherit;font-size:15px;line-height:1.6;min-height:24px;max-height:200px;padding:2px 0}
+    \\  #q::placeholder{color:#9ca3af}
+    \\  .composer-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:10px}
+    \\  .left-tools{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px;min-width:0}
+    \\  .model-chip{display:inline-flex;align-items:center;gap:6px;padding:6px 8px;border-radius:8px;color:var(--muted);font-size:13px;white-space:nowrap}
+    \\  .send{width:34px;height:34px;border:0;border-radius:999px;background:var(--accent);color:var(--accent-fg);cursor:pointer;display:grid;place-items:center;flex:0 0 34px}
+    \\  .send:hover{opacity:.88}.send:disabled{opacity:.35;cursor:default}
+    \\  .footnote{max-width:52rem;margin:10px auto 0;text-align:center;font-size:12px;color:var(--muted)}
+    \\  .modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;place-items:center;z-index:50;padding:20px}
+    \\  .modal-backdrop.open{display:grid}
+    \\  html.dark .modal-backdrop{background:rgba(0,0,0,.55)}
+    \\  .modal{width:min(560px,100%);background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:0 20px 60px rgba(0,0,0,.18)}
+    \\  .modal-head{display:flex;align-items:center;justify-content:space-between;padding:16px 18px;border-bottom:1px solid var(--line)}
+    \\  .modal-head h2{margin:0;font-size:18px;font-weight:600}
+    \\  .modal-body{padding:16px 18px;display:flex;flex-direction:column;gap:16px}
+    \\  .setting-row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+    \\  .setting-title{font-weight:500}.setting-desc{color:var(--muted);font-size:13px;margin-top:4px}.setting-meta{color:var(--muted);font-size:13px}
+    \\  .btn-danger{border:1px solid #dc2626;background:transparent;color:#dc2626;padding:8px 12px;border-radius:10px;font:inherit;font-size:13px;cursor:pointer}
+    \\  .btn-danger:hover{background:rgba(220,38,38,.08)}
+    \\  @media (max-width:640px){.main,.composer-wrap{padding-left:14px;padding-right:14px}.empty h1{font-size:28px}.bubble{max-width:96%}}
     \\</style>
     \\</head>
     \\<body>
     \\<div class="app">
     \\  <header class="topbar">
-    \\    <div class="brand">
-    \\      <img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiI+CiAgPGRlZnM+CiAgICA8c3R5bGU+CiAgICAgIC5jbHMtMXtmb250LWZhbWlseTpDYXJsaXRvLCBzYW5zLXNlcmlmO2ZvbnQtc2l6ZToyMDBweDtmaWxsOiMwMDU3NTF9CiAgICAgIC5jbHMtMntmaWxsOiMwMDhhYzJ9CiAgICAgIC5jbHMtM3tmaWxsOiNhMzA4NDJ9CiAgICAgIC5jbHMtNHtmaWxsOiMwMDdkYTN9CiAgICA8L3N0eWxlPgogIDwvZGVmcz4KICA8dGl0bGU+QXJ0Ym9hcmQgMTwvdGl0bGU+CiAgPGcgaWQ9IkxheWVyXzEiIGRhdGEtbmFtZT0iTGF5ZXIgMSI+CiAgICA8dGV4dCB0cmFuc2Zvcm09Im1hdHJpeCgxLjUwMSAwIDAgMS43MDIgMjkuMzcxIDM1NS40NDMpIiB4PSIwIiB5PSIwIiB4bWw6c3BhY2U9InByZXNlcnZlIiBjbGFzcz0iY2xzLTEiPjx0c3BhbiB4PSIwIiB5PSIwIj5nPC90c3Bhbj48dHNwYW4geD0iOTQuMTQxIiB5PSIwIiBjbGFzcz0iY2xzLTIiPig8L3RzcGFuPjx0c3BhbiB4PSIxNTQuNzg1IiB5PSIwIiBjbGFzcz0iY2xzLTMiPng8L3RzcGFuPjx0c3BhbiB4PSIyNDEuNDA2IiB5PSIwIiBjbGFzcz0iY2xzLTQiPik8L3RzcGFuPjwvdGV4dD4KICA8L2c+Cjwvc3ZnPgo=" alt="gx_ai" class="logo-img">
-    \\      <span>gx_ai</span>
-    \\    </div>
+    \\    <div class="brand"><img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiI+CiAgPGRlZnM+CiAgICA8c3R5bGU+CiAgICAgIC5jbHMtMXtmb250LWZhbWlseTpDYXJsaXRvLCBzYW5zLXNlcmlmO2ZvbnQtc2l6ZToyMDBweDtmaWxsOiMwMDU3NTF9CiAgICAgIC5jbHMtMntmaWxsOiMwMDhhYzJ9CiAgICAgIC5jbHMtM3tmaWxsOiNhMzA4NDJ9CiAgICAgIC5jbHMtNHtmaWxsOiMwMDdkYTN9CiAgICA8L3N0eWxlPgogIDwvZGVmcz4KICA8dGl0bGU+QXJ0Ym9hcmQgMTwvdGl0bGU+CiAgPGcgaWQ9IkxheWVyXzEiIGRhdGEtbmFtZT0iTGF5ZXIgMSI+CiAgICA8dGV4dCB0cmFuc2Zvcm09Im1hdHJpeCgxLjUwMSAwIDAgMS43MDIgMjkuMzcxIDM1NS40NDMpIiB4PSIwIiB5PSIwIiB4bWw6c3BhY2U9InByZXNlcnZlIiBjbGFzcz0iY2xzLTEiPjx0c3BhbiB4PSIwIiB5PSIwIj5nPC90c3Bhbj48dHNwYW4geD0iOTQuMTQxIiB5PSIwIiBjbGFzcz0iY2xzLTIiPig8L3RzcGFuPjx0c3BhbiB4PSIxNTQuNzg1IiB5PSIwIiBjbGFzcz0iY2xzLTMiPng8L3RzcGFuPjx0c3BhbiB4PSIyNDEuNDA2IiB5PSIwIiBjbGFzcz0iY2xzLTQiPik8L3RzcGFuPjwvdGV4dD4KICA8L2c+Cjwvc3ZnPgo=" alt="gx_ai" class="logo-img"><span>gx_ai</span></div>
     \\    <div class="actions">
     \\      <button class="icon-btn" id="themeToggle" type="button" aria-label="Toggle theme" title="Toggle theme">
     \\        <svg id="iconSun" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
@@ -621,6 +740,9 @@ const chat_page =
     \\      </button>
     \\      <button class="icon-btn" id="newChat" type="button" aria-label="New chat" title="New chat">
     \\        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+    \\      </button>
+    \\      <button class="icon-btn" id="settingsBtn" type="button" aria-label="Settings" title="Settings">
+    \\        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 1-2.1-.27l-.13-.13a2 2 0 0 0-2.83 0l-.31.31a2 2 0 0 0 0 2.83l.13.13a2 2 0 0 1 .27 2.1l-.09.15a2 2 0 0 1-1.74 1H2a2 2 0 0 0-2 2v.44a2 2 0 0 0 2 2h.18a2 2 0 0 1 1.74 1l.09.15a2 2 0 0 1-.27 2.1l-.13.13a2 2 0 0 0 0 2.83l.31.31a2 2 0 0 0 2.83 0l.13-.13a2 2 0 0 1 2.1-.27l.15.09a2 2 0 0 1 1 1.74V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 1 2.1.27l.13.13a2 2 0 0 0 2.83 0l.31-.31a2 2 0 0 0 0-2.83l-.13-.13a2 2 0 0 1-.27-2.1l.09-.15a2 2 0 0 1 1.74-1H22a2 2 0 0 0 2-2v-.44a2 2 0 0 0-2-2h-.18a2 2 0 0 1-1.74-1l-.09-.15a2 2 0 0 1 .27-2.1l.13-.13a2 2 0 0 0 0-2.83l-.31-.31a2 2 0 0 0-2.83 0l-.13.13a2 2 0 0 1-2.1.27l-.15-.09a2 2 0 0 1-1-1.74V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
     \\      </button>
     \\    </div>
     \\  </header>
@@ -642,19 +764,21 @@ const chat_page =
     \\      <form id="form">
     \\        <textarea id="q" rows="1" placeholder="Type a message..." autofocus></textarea>
     \\        <div class="composer-bar">
-    \\          <div class="left-tools">
-    \\            <span class="model-chip">
-    \\              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
-    \\              gx_ai-local
-    \\            </span>
-    \\          </div>
-    \\          <button id="send" class="send" type="submit" aria-label="Send">
-    \\            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>
-    \\          </button>
+    \\          <div class="left-tools"><span class="model-chip"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>gx_ai-local</span></div>
+    \\          <button id="send" class="send" type="submit" aria-label="Send"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg></button>
     \\        </div>
     \\      </form>
     \\    </div>
     \\    <div class="footnote">gx_ai can make mistakes. Check important info.</div>
+    \\  </div>
+    \\</div>
+    \\<div class="modal-backdrop" id="settingsModal">
+    \\  <div class="modal">
+    \\    <div class="modal-head"><h2>Settings</h2><button class="icon-btn" id="closeSettings" type="button" aria-label="Close"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
+    \\    <div class="modal-body">
+    \\      <div class="setting-row"><div><div class="setting-title">Chat history</div><div class="setting-desc">Saved locally in this project's <code>history/</code> folder. gx_ai uses recent messages for context.</div></div></div>
+    \\      <div class="setting-row"><div class="setting-meta" id="historyMeta">Loading...</div><button class="btn-danger" id="clearHistoryBtn" type="button">Delete history</button></div>
+    \\    </div>
     \\  </div>
     \\</div>
     \\<script>
@@ -663,43 +787,32 @@ const chat_page =
     \\const input = document.getElementById('q');
     \\const send = document.getElementById('send');
     \\const themeBtn = document.getElementById('themeToggle');
-    \\function applyTheme(mode) {
-    \\  const dark = mode === 'dark';
-    \\  document.documentElement.classList.toggle('dark', dark);
-    \\  document.getElementById('iconSun').style.display = dark ? 'none' : 'block';
-    \\  document.getElementById('iconMoon').style.display = dark ? 'block' : 'none';
-    \\  themeBtn.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
-    \\}
-    \\(function() { const saved = localStorage.getItem('gx_theme'); applyTheme(saved || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')); })();
+    \\function applyTheme(mode){ const dark = mode==='dark'; document.documentElement.classList.toggle('dark', dark); document.getElementById('iconSun').style.display = dark?'none':'block'; document.getElementById('iconMoon').style.display = dark?'block':'none'; themeBtn.title = dark?'Switch to light mode':'Switch to dark mode'; }
+    \\(function(){ const saved = localStorage.getItem('gx_theme'); applyTheme(saved || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')); })();
     \\themeBtn.addEventListener('click', () => { const next = document.documentElement.classList.contains('dark') ? 'light' : 'dark'; localStorage.setItem('gx_theme', next); applyTheme(next); });
     \\
     \\const I = {
-    \\  copy: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>',
-    \\  edit: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>',
-    \\  regen: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
-    \\  del: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
-    \\  model: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><polyline points="3.29 7 12 12 20.71 7"/><path d="m7.5 4.27 9 5.15"/></svg>',
-    \\  tok: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7" cy="12" r="3"/><path d="M10 9v6"/><circle cx="17" cy="12" r="3"/><path d="M14 7v8"/><path d="M22 17v1c0 .5-.5 1-1 1H3c-.5 0-1-.5-1-1v-1"/></svg>',
-    \\  clk: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>',
-    \\  spd: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>'
+    \\  copy:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>',
+    \\  edit:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>',
+    \\  regen:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
+    \\  del:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+    \\  model:'<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><polyline points="3.29 7 12 12 20.71 7"/><path d="m7.5 4.27 9 5.15"/></svg>',
+    \\  tok:'<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7" cy="12" r="3"/><path d="M10 9v6"/><circle cx="17" cy="12" r="3"/><path d="M14 7v8"/><path d="M22 17v1c0 .5-.5 1-1 1H3c-.5 0-1-.5-1-1v-1"/></svg>',
+    \\  clk:'<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>',
+    \\  spd:'<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>'
     \\};
     \\let lastQuestion = '';
-    \\function iconBtn(title, svg, onClick) {
-    \\  const b = document.createElement('button');
-    \\  b.className = 'action-btn'; b.type = 'button'; b.title = title; b.setAttribute('aria-label', title); b.innerHTML = svg;
-    \\  b.addEventListener('click', onClick); return b;
-    \\}
-    \\function add(role, text, metaInfo) {
+    \\function iconBtn(title, svg, onClick){ const b=document.createElement('button'); b.className='action-btn'; b.type='button'; b.title=title; b.setAttribute('aria-label',title); b.innerHTML=svg; b.addEventListener('click', onClick); return b; }
+    \\function add(role, text, metaInfo, save){
     \\  const welcome = document.getElementById('welcome'); if (welcome) welcome.remove();
     \\  const msg = document.createElement('div'); msg.className = 'msg ' + role;
     \\  const bubble = document.createElement('div'); bubble.className = 'bubble';
     \\  const content = document.createElement('div'); content.className = 'content'; content.textContent = text; bubble.appendChild(content);
-    \\
     \\  if (role === 'bot') {
     \\    const meta = document.createElement('div'); meta.className = 'meta';
     \\    if (metaInfo) {
-    \\      const wrap = document.createElement('span'); wrap.className = 'meta-pills';
-    \\      const mk = (svg, t) => { const s=document.createElement('span'); s.className='meta-pill'; s.innerHTML=svg+'<span>'+t+'</span>'; return s; };
+    \\      const wrap = document.createElement('span'); wrap.className='meta-pills';
+    \\      const mk = (svg,t)=>{ const s=document.createElement('span'); s.className='meta-pill'; s.innerHTML=svg+'<span>'+t+'</span>'; return s; };
     \\      if (metaInfo.model) wrap.appendChild(mk(I.model, metaInfo.model));
     \\      if (metaInfo.tokens) wrap.appendChild(mk(I.tok, metaInfo.tokens));
     \\      if (metaInfo.time) wrap.appendChild(mk(I.clk, metaInfo.time));
@@ -707,57 +820,58 @@ const chat_page =
     \\      meta.appendChild(wrap);
     \\    }
     \\    bubble.appendChild(meta);
-    \\    const actions = document.createElement('div'); actions.className = 'actions-row';
-    \\    actions.appendChild(iconBtn('Copy', I.copy, async () => { try { await navigator.clipboard.writeText(content.textContent || ''); } catch(e) {} }));
-    \\    actions.appendChild(iconBtn('Edit', I.edit, () => { input.value = content.textContent || ''; input.focus(); autoGrow(); }));
-    \\    actions.appendChild(iconBtn('Regenerate', I.regen, () => { if (lastQuestion) { input.value = lastQuestion; if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true})); } }));
-    \\    actions.appendChild(iconBtn('Delete', I.del, () => { msg.remove(); if (!log.querySelector('.msg')) showWelcome(); }));
+    \\    const actions = document.createElement('div'); actions.className='actions-row';
+    \\    actions.appendChild(iconBtn('Copy', I.copy, async ()=>{ try{ await navigator.clipboard.writeText(content.textContent||''); }catch(e){} }));
+    \\    actions.appendChild(iconBtn('Edit', I.edit, ()=>{ input.value = content.textContent||''; input.focus(); autoGrow(); }));
+    \\    actions.appendChild(iconBtn('Regenerate', I.regen, ()=>{ if (lastQuestion) { input.value = lastQuestion; if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true})); } }));
+    \\    actions.appendChild(iconBtn('Delete', I.del, ()=>{ msg.remove(); if (!log.querySelector('.msg')) showWelcome(); }));
     \\    bubble.appendChild(actions);
     \\  } else {
     \\    msg.appendChild(bubble);
-    \\    const actions = document.createElement('div'); actions.className = 'actions-row user-actions';
-    \\    actions.appendChild(iconBtn('Copy', I.copy, async () => { try { await navigator.clipboard.writeText(content.textContent || ''); } catch(e) {} }));
-    \\    actions.appendChild(iconBtn('Edit', I.edit, () => { input.value = content.textContent || ''; input.focus(); autoGrow(); }));
-    \\    actions.appendChild(iconBtn('Delete', I.del, () => { msg.remove(); if (!log.querySelector('.msg')) showWelcome(); }));
+    \\    const actions = document.createElement('div'); actions.className='actions-row user-actions';
+    \\    actions.appendChild(iconBtn('Copy', I.copy, async ()=>{ try{ await navigator.clipboard.writeText(content.textContent||''); }catch(e){} }));
+    \\    actions.appendChild(iconBtn('Edit', I.edit, ()=>{ input.value = content.textContent||''; input.focus(); autoGrow(); }));
+    \\    actions.appendChild(iconBtn('Delete', I.del, ()=>{ msg.remove(); if (!log.querySelector('.msg')) showWelcome(); }));
     \\    msg.appendChild(actions);
-    \\    log.appendChild(msg); log.scrollTop = log.scrollHeight;
-    \\    return { msg, content };
+    \\    log.appendChild(msg); log.scrollTop = log.scrollHeight; return { msg, content };
     \\  }
-    \\
-    \\  msg.appendChild(bubble); log.appendChild(msg); log.scrollTop = log.scrollHeight;
-    \\  return { msg, content };
+    \\  msg.appendChild(bubble); log.appendChild(msg); log.scrollTop = log.scrollHeight; return { msg, content };
     \\}
-    \\function autoGrow() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 200) + 'px'; }
+    \\function autoGrow(){ input.style.height='auto'; input.style.height=Math.min(input.scrollHeight,200)+'px'; }
     \\input.addEventListener('input', autoGrow);
-    \\input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit', {cancelable:true, bubbles:true})); } });
-    \\function showWelcome() {
-    \\  log.innerHTML = '';
-    \\  const w = document.createElement('div'); w.className = 'empty'; w.id = 'welcome';
-    \\  w.innerHTML = '<h1>Hello there</h1><p>How can I help you today?</p><div class="suggestions"><button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button><button class="suggestion" type="button" data-q="What is energy?">What is energy?</button><button class="suggestion" type="button" data-q="Hello">Hello</button></div>';
-    \\  log.appendChild(w); wireSuggestions();
-    \\}
-    \\function wireSuggestions() { log.querySelectorAll('.suggestion').forEach(btn => { btn.addEventListener('click', () => { input.value = btn.getAttribute('data-q') || btn.textContent; if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit', {cancelable:true, bubbles:true})); }); }); }
+    \\input.addEventListener('keydown', (e)=>{ if (e.key==='Enter' && !e.shiftKey){ e.preventDefault(); if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true})); } });
+    \\function showWelcome(){ log.innerHTML=''; const w=document.createElement('div'); w.className='empty'; w.id='welcome'; w.innerHTML='<h1>Hello there</h1><p>How can I help you today?</p><div class="suggestions"><button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button><button class="suggestion" type="button" data-q="What is energy?">What is energy?</button><button class="suggestion" type="button" data-q="Hello">Hello</button></div>'; log.appendChild(w); wireSuggestions(); }
+    \\function wireSuggestions(){ log.querySelectorAll('.suggestion').forEach(btn=>{ btn.addEventListener('click', ()=>{ input.value = btn.getAttribute('data-q') || btn.textContent; if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true})); }); }); }
     \\wireSuggestions();
-    \\document.getElementById('newChat').addEventListener('click', () => { showWelcome(); input.focus(); });
+    \\async function refreshHistoryMeta(){ try{ const r=await fetch('/v1/history'); const d=await r.json(); const n=(d.messages||[]).length; document.getElementById('historyMeta').textContent = n + ' message' + (n===1?'':'s') + ' saved'; }catch(e){ document.getElementById('historyMeta').textContent='History unavailable'; } }
+    \\async function loadHistory(){ try{ const r=await fetch('/v1/history'); const d=await r.json(); const msgs=d.messages||[]; if(!msgs.length){ showWelcome(); return; } log.innerHTML=''; for(const m of msgs){ if(m.role==='user'||m.role==='assistant') add(m.role==='user'?'user':'bot', m.content||''); } log.scrollTop = log.scrollHeight; }catch(e){ /* ignore */ } }
+    \\document.getElementById('newChat').addEventListener('click', async ()=>{ try{ await fetch('/v1/history/clear',{method:'POST'});}catch(e){} showWelcome(); input.focus(); refreshHistoryMeta(); });
+    \\const settingsModal=document.getElementById('settingsModal');
+    \\document.getElementById('settingsBtn').addEventListener('click', ()=>{ settingsModal.classList.add('open'); refreshHistoryMeta(); });
+    \\document.getElementById('closeSettings').addEventListener('click', ()=>settingsModal.classList.remove('open'));
+    \\settingsModal.addEventListener('click', (e)=>{ if(e.target===settingsModal) settingsModal.classList.remove('open'); });
+    \\document.getElementById('clearHistoryBtn').addEventListener('click', async ()=>{ try{ await fetch('/v1/history/clear',{method:'POST'});}catch(e){} showWelcome(); refreshHistoryMeta(); });
+    \\loadHistory();
     \\form.addEventListener('submit', async (event) => {
     \\  event.preventDefault();
     \\  const question = input.value.trim(); if (!question) return;
     \\  input.value = ''; autoGrow(); lastQuestion = question; add('user', question);
     \\  send.disabled = true; const pending = add('bot', 'Thinking...');
     \\  try {
-    \\    const res = await fetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'gx_ai-local', messages: [{ role: 'user', content: question }] }) });
+    \\    const res = await fetch('/v1/chat/completions', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ model:'gx_ai-local', messages:[{role:'user', content: question}] }) });
     \\    const data = await res.json();
     \\    pending.content.textContent = data.choices?.[0]?.message?.content || data.error?.message || 'No answer.';
     \\    const meta = pending.msg.querySelector('.meta');
     \\    if (data.timings && meta) {
-    \\      const wrap = document.createElement('span'); wrap.className = 'meta-pills';
-    \\      const mk = (svg, t) => { const s=document.createElement('span'); s.className='meta-pill'; s.innerHTML=svg+'<span>'+t+'</span>'; return s; };
+    \\      const wrap = document.createElement('span'); wrap.className='meta-pills';
+    \\      const mk=(svg,t)=>{ const s=document.createElement('span'); s.className='meta-pill'; s.innerHTML=svg+'<span>'+t+'</span>'; return s; };
     \\      wrap.appendChild(mk(I.model, data.model || 'gx_ai-local'));
     \\      wrap.appendChild(mk(I.tok, data.usage.prompt_tokens + ' in · ' + data.usage.completion_tokens + ' out'));
     \\      wrap.appendChild(mk(I.clk, data.timings.answer_ms.toFixed(2) + ' ms'));
-    \\      wrap.appendChild(mk(I.spd, data.timings.tokens_per_second.toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' tok/s'));
+    \\      wrap.appendChild(mk(I.spd, data.timings.tokens_per_second.toLocaleString(undefined,{maximumFractionDigits:1}) + ' tok/s'));
     \\      meta.appendChild(wrap);
     \\    }
+    \\    refreshHistoryMeta();
     \\  } catch (err) { pending.content.textContent = 'Request failed: ' + err; }
     \\  finally { send.disabled = false; input.focus(); }
     \\});
