@@ -30,6 +30,8 @@ pub fn main(init: std.process.Init) !void {
         return init_cmd.run(init, allocator, rest);
     } else if (std.mem.eql(u8, cmd, "lm")) {
         return lm_cmd.run(init, allocator, rest);
+    } else if (std.mem.eql(u8, cmd, "merge")) {
+        return server.runMerge(init, allocator, rest);
     } else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
         std.debug.print("gx_ai {s}\n", .{version});
         return;
@@ -44,6 +46,7 @@ pub fn main(init: std.process.Init) !void {
         return error.UnknownCommand;
     }
 }
+
 
 fn runUpgrade(init: std.process.Init, allocator: std.mem.Allocator) !void {
     const latest_raw = fetchLatestVersion(init, allocator) catch {

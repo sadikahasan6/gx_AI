@@ -17,6 +17,7 @@ const ByteTokenizer = @import("tokenizer.zig").ByteTokenizer;
 const BpeTokenizer = @import("bpe.zig").BpeTokenizer;
 const LanguageModel = @import("lm.zig").LanguageModel;
 const lm_bundle = @import("lm_bundle.zig");
+const gx_bundle = @import("gx_bundle.zig");
 const train = @import("train.zig");
 const default_facts = @import("facts.zig").facts;
 
@@ -93,6 +94,29 @@ pub const Answerer = struct {
     }
 };
 
+
+pub fn runMerge(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
+    const io = init.io;
+    var qa_path: ?[]const u8 = null;
+    var lm_path: ?[]const u8 = null;
+    var tok_path: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--qa")) { i += 1; if (i >= args.len) return error.MissingValue; qa_path = args[i]; }
+        else if (std.mem.eql(u8, a, "--lm")) { i += 1; if (i >= args.len) return error.MissingValue; lm_path = args[i]; }
+        else if (std.mem.eql(u8, a, "--tok")) { i += 1; if (i >= args.len) return error.MissingValue; tok_path = args[i]; }
+        else if (std.mem.eql(u8, a, "--out")) { i += 1; if (i >= args.len) return error.MissingValue; out_path = args[i]; }
+        else { std.debug.print("Unknown merge arg: {s}\n", .{a}); return error.UnknownArgument; }
+    }
+    const out = out_path orelse {
+        std.debug.print("Usage: gx_ai merge --qa qa.model --lm lm.model [--tok tok.json] --out combined.model\n", .{});
+        return error.MissingValue;
+    };
+    try gx_bundle.save(allocator, io, out, qa_path, lm_path, tok_path);
+    std.debug.print("Merged model saved to {s}\n", .{out});
+}
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
     const io = init.io;
     const env = loadEnv(allocator, io, ".env");
@@ -168,38 +192,83 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     if (using_external) std.debug.print("Loaded {d} facts from {s}.\n", .{ facts.len, data_path orelse "data" });
 
     var answerer: Answerer = undefined;
+    var lm_backend: ?LmBackend = null;
     const selected_model_path = model_path orelse default_model_path;
-    if (qa.loadBundle(allocator, io, selected_model_path)) |bundle| {
+    var loaded_combined = false;
+
+    if (gx_bundle.load(allocator, io, selected_model_path)) |bundle| {
         var b = bundle;
-        const facts_from_model = b.facts.len > 0;
-        const use_facts: []const qa.Fact = if (facts_from_model) b.facts else facts;
-        if (b.model.class_count != use_facts.len) {
-            std.debug.print(
-                "Model file '{s}' has {d} classes, but facts have {d}. Retrain with: gx_ai train --data {s} --out {s}\n",
-                .{ selected_model_path, b.model.class_count, use_facts.len, data_path orelse "data", selected_model_path },
-            );
-            b.deinit(allocator);
-            return error.FactCountMismatch;
+        defer b.deinit(allocator);
+        loaded_combined = true;
+
+        if (b.qa.len > 0) {
+            const qa_tmp = try gx_bundle.writeTemp(allocator, io, selected_model_path, ".qa.tmp", b.qa);
+            defer { std.Io.Dir.cwd().deleteFile(io, qa_tmp) catch {}; allocator.free(qa_tmp); }
+            var qa_loaded = try qa.loadBundle(allocator, io, qa_tmp);
+            const facts_from_model = qa_loaded.facts.len > 0;
+            const use_facts: []const qa.Fact = if (facts_from_model) qa_loaded.facts else facts;
+            if (qa_loaded.model.class_count != use_facts.len) {
+                std.debug.print("Combined model '{s}' QA class mismatch ({d} vs {d}).\n", .{ selected_model_path, qa_loaded.model.class_count, use_facts.len });
+                qa_loaded.deinit(allocator);
+                return error.FactCountMismatch;
+            }
+            answerer = Answerer.fromModel(qa_loaded.model, use_facts);
+            std.debug.print("Loaded combined model from {s} (QA facts: {d}).\n", .{ selected_model_path, qa_loaded.model.class_count });
+        } else {
+            std.debug.print("Combined model '{s}' has no QA section; training QA in memory on {d} facts...\n", .{ selected_model_path, facts.len });
+            var model = try qa.Model.init(allocator, facts.len);
+            try model.train(allocator, facts);
+            answerer = Answerer.fromModel(model, facts);
         }
-        std.debug.print("Loaded model from {s} ({d} facts, {s}).\n", .{ selected_model_path, b.model.class_count, if (facts_from_model) "self-contained" else "external facts" });
-        answerer = Answerer.fromModel(b.model, use_facts);
-    } else |err| {
-        if (model_path != null) {
-            std.debug.print("Could not load model file '{s}': {s}\n", .{ selected_model_path, @errorName(err) });
-            return err;
+
+        if (b.lm.len > 0) {
+            const lm_tmp = try gx_bundle.writeTemp(allocator, io, selected_model_path, ".lm.tmp", b.lm);
+            defer { std.Io.Dir.cwd().deleteFile(io, lm_tmp) catch {}; allocator.free(lm_tmp); }
+            var lm_model = try LanguageModel.load(allocator, io, lm_tmp);
+            var bpe_tok: ?BpeTokenizer = null;
+            if (b.tok.len > 0) {
+                const tok_tmp = try gx_bundle.writeTemp(allocator, io, selected_model_path, ".tok.tmp", b.tok);
+                defer { std.Io.Dir.cwd().deleteFile(io, tok_tmp) catch {}; allocator.free(tok_tmp); }
+                bpe_tok = try BpeTokenizer.load(allocator, io, tok_tmp);
+            }
+            std.debug.print("Loaded LM from combined model ({d} params). Hybrid mode enabled.\n", .{lm_model.parameterCount()});
+            lm_backend = .{ .model = lm_model, .bpe = bpe_tok };
         }
-        std.debug.print("No model file found at {s}; training in memory on {d} facts...\n", .{ selected_model_path, facts.len });
-        var model = try qa.Model.init(allocator, facts.len);
-        try model.train(allocator, facts);
-        answerer = Answerer.fromModel(model, facts);
+    } else |_| {}
+
+    if (!loaded_combined) {
+        if (qa.loadBundle(allocator, io, selected_model_path)) |bundle| {
+            var b = bundle;
+            const facts_from_model = b.facts.len > 0;
+            const use_facts: []const qa.Fact = if (facts_from_model) b.facts else facts;
+            if (b.model.class_count != use_facts.len) {
+                std.debug.print(
+                    "Model file '{s}' has {d} classes, but facts have {d}. Retrain with: gx_ai train --data {s} --out {s}\n",
+                    .{ selected_model_path, b.model.class_count, use_facts.len, data_path orelse "data", selected_model_path },
+                );
+                b.deinit(allocator);
+                return error.FactCountMismatch;
+            }
+            std.debug.print("Loaded model from {s} ({d} facts, {s}).\n", .{ selected_model_path, b.model.class_count, if (facts_from_model) "self-contained" else "external facts" });
+            answerer = Answerer.fromModel(b.model, use_facts);
+        } else |err| {
+            if (model_path != null) {
+                std.debug.print("Could not load model file '{s}': {s}\n", .{ selected_model_path, @errorName(err) });
+                return err;
+            }
+            std.debug.print("No model file found at {s}; training in memory on {d} facts...\n", .{ selected_model_path, facts.len });
+            var model = try qa.Model.init(allocator, facts.len);
+            try model.train(allocator, facts);
+            answerer = Answerer.fromModel(model, facts);
+        }
     }
 
-    var lm_backend: ?LmBackend = null;
+    // explicit --lm-model overrides/adds LM (even if combined had one)
     if (lm_model_path) |lmp| {
+        if (lm_backend) |*old_lm| old_lm.deinit();
         if (lm_bundle.load(allocator, io, lmp)) |bundle| {
             var b = bundle;
             if (lm_tok_path) |tp| {
-                // explicit tok overrides bundle tok
                 if (b.tok) |*t| t.deinit();
                 b.tok = BpeTokenizer.load(allocator, io, tp) catch |err| {
                     std.debug.print("Could not load LM tokenizer '{s}': {s}\n", .{ tp, @errorName(err) });
