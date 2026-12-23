@@ -542,155 +542,111 @@ const chat_page =
     \\</script>
     \\<style>
     \\  :root {
-    \\    --bg: #f7f8fa;
-    \\    --panel: #ffffff;
-    \\    --panel-2: #f3f5f8;
-    \\    --text: #1f2937;
-    \\    --muted: #6b7280;
-    \\    --line: #e5e7eb;
-    \\    --accent: #4d6bfe;
-    \\    --accent-soft: #eef2ff;
-    \\    --user: #4d6bfe;
-    \\    --user-text: #ffffff;
-    \\    --shadow: 0 1px 2px rgba(0,0,0,.04), 0 8px 24px rgba(0,0,0,.04);
+    \\    --bg: #ffffff;
+    \\    --bg2: #f6f7f8;
+    \\    --text: #1f2328;
+    \\    --muted: #6e7781;
+    \\    --line: #d8dee4;
+    \\    --accent: #2563eb;
+    \\    --user-bg: #e8f0fe;
+    \\    --user-text: #1f2328;
+    \\    --btn: #1f2328;
+    \\    --btn-text: #fff;
     \\  }
     \\  html.dark {
-    \\      --bg: #17181c;
-    \\      --panel: #1e1f24;
-    \\      --panel-2: #23242a;
-    \\      --text: #ececec;
-    \\      --muted: #9aa0a6;
-    \\      --line: #2f3138;
-    \\      --accent: #5b7cff;
-    \\      --accent-soft: #252a3d;
-    \\      --user: #4d6bfe;
-    \\      --user-text: #ffffff;
-    \\    --shadow: 0 1px 2px rgba(0,0,0,.2), 0 10px 28px rgba(0,0,0,.22);
+    \\    --bg: #0f1115;
+    \\    --bg2: #171a20;
+    \\    --text: #e6e8eb;
+    \\    --muted: #9aa3ad;
+    \\    --line: #2b313a;
+    \\    --accent: #6ea8ff;
+    \\    --user-bg: #1e2a3d;
+    \\    --user-text: #e6e8eb;
+    \\    --btn: #e6e8eb;
+    \\    --btn-text: #111;
     \\  }
     \\  * { box-sizing: border-box; }
     \\  html, body { height: 100%; }
-    \\  body { margin: 0; font: 15px/1.65 Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
-    \\  /* custom scrollbar */
+    \\  body { margin: 0; font: 15px/1.6 ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
     \\  ::-webkit-scrollbar { width: 10px; height: 10px; }
     \\  ::-webkit-scrollbar-track { background: transparent; }
-    \\  ::-webkit-scrollbar-thumb { background: #c9ced8; border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
-    \\  ::-webkit-scrollbar-thumb:hover { background: #9aa3b2; border: 2px solid transparent; background-clip: padding-box; }
-    \\  html.dark ::-webkit-scrollbar-thumb { background: #4a4f5a; border: 2px solid transparent; background-clip: padding-box; }
-    \\  html.dark ::-webkit-scrollbar-thumb:hover { background: #6b7280; border: 2px solid transparent; background-clip: padding-box; }
-    \\  * { scrollbar-width: thin; scrollbar-color: #9aa3b2 transparent; }
+    \\  ::-webkit-scrollbar-thumb { background: #c7ced6; border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
+    \\  ::-webkit-scrollbar-thumb:hover { background: #9aa3ad; }
+    \\  html.dark ::-webkit-scrollbar-thumb { background: #3a424d; border: 2px solid transparent; background-clip: padding-box; }
+    \\  html.dark ::-webkit-scrollbar-thumb:hover { background: #5a6472; }
+    \\  * { scrollbar-width: thin; scrollbar-color: #9aa3ad transparent; }
     \\
-    \\  .app { min-height: 100vh; display: grid; grid-template-rows: auto 1fr auto; }
+    \\  .app { min-height: 100vh; display: flex; flex-direction: column; }
     \\  .topbar {
     \\    position: sticky; top: 0; z-index: 10;
-    \\    backdrop-filter: blur(10px);
-    \\    background: color-mix(in srgb, var(--bg) 84%, transparent);
+    \\    background: color-mix(in srgb, var(--bg) 92%, transparent);
+    \\    backdrop-filter: blur(8px);
     \\    border-bottom: 1px solid var(--line);
     \\  }
     \\  .topbar-inner {
-    \\    max-width: 980px; margin: 0 auto; padding: 14px 20px;
-    \\    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    \\    max-width: 860px; margin: 0 auto; padding: 12px 20px;
+    \\    display: flex; align-items: center; justify-content: space-between; gap: 12px;
     \\  }
-    \\  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: .2px; }
-    \\  .logo {
-    \\    width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, #4d6bfe, #7c8cff);
-    \\    display: grid; place-items: center; color: white; font-size: 14px; font-weight: 800;
-    \\    box-shadow: 0 4px 12px rgba(77,107,254,.35);
+    \\  .brand { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; }
+    \\  .brand span { color: var(--muted); font-weight: 400; font-size: 13px; }
+    \\  .actions { display: flex; gap: 8px; }
+    \\  .btn {
+    \\    border: 1px solid var(--line); background: transparent; color: var(--text);
+    \\    padding: 7px 12px; border-radius: 8px; font: inherit; font-size: 13px; cursor: pointer;
     \\  }
-    \\  .brand small { color: var(--muted); font-weight: 500; font-size: 12px; margin-left: 4px; }
-    \\  .top-actions { display: flex; align-items: center; gap: 8px; }
-    \\  .chip {
-    \\    border: 1px solid var(--line); background: var(--panel); color: var(--muted);
-    \\    padding: 7px 12px; border-radius: 999px; font-size: 12px; cursor: pointer;
-    \\  }
-    \\  .chip:hover { color: var(--text); border-color: #cfd5df; }
+    \\  .btn:hover { background: var(--bg2); }
     \\
-    \\  .chat-wrap { max-width: 980px; width: 100%; margin: 0 auto; padding: 24px 20px 0; display: flex; flex-direction: column; min-height: 0; }
-    \\  #log { flex: 1; overflow-y: auto; padding: 10px 4px 24px; display: flex; flex-direction: column; gap: 22px; }
-    \\  .msg { display: flex; gap: 14px; align-items: flex-start; }
-    \\  .msg.user { justify-content: flex-end; }
-    \\  .avatar {
-    \\    width: 30px; height: 30px; border-radius: 8px; flex: 0 0 30px;
-    \\    display: grid; place-items: center; font-size: 13px; font-weight: 700;
+    \\  .chat { flex: 1; width: 100%; max-width: 860px; margin: 0 auto; padding: 24px 20px 10px; display: flex; flex-direction: column; }
+    \\  #log { flex: 1; display: flex; flex-direction: column; gap: 20px; padding-bottom: 20px; }
+    \\  .welcome { margin: 48px auto 20px; text-align: center; max-width: 560px; }
+    \\  .welcome h1 { margin: 0; font-size: 28px; font-weight: 600; letter-spacing: -.2px; }
+    \\  .welcome p { margin: 8px 0 0; color: var(--muted); }
+    \\  .suggestions { margin-top: 20px; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+    \\  .suggestion {
+    \\    border: 1px solid var(--line); background: var(--bg); color: var(--text);
+    \\    padding: 9px 14px; border-radius: 999px; font: inherit; font-size: 13px; cursor: pointer;
     \\  }
-    \\  .avatar.bot { background: linear-gradient(135deg, #4d6bfe, #7c8cff); color: #fff; }
-    \\  .avatar.user { background: #dbe2ea; color: #374151; }
-    \\  html.dark .avatar.user { background: #3a3f4a; color: #e5e7eb; }
-    \\  .bubble {
-    \\    max-width: min(760px, calc(100% - 60px));
-    \\    padding: 0;
-    \\    white-space: pre-wrap;
-    \\    word-wrap: break-word;
-    \\  }
+    \\  .suggestion:hover { background: var(--bg2); }
+    \\
+    \\  .msg { display: flex; flex-direction: column; gap: 6px; }
+    \\  .msg.user { align-items: flex-end; }
+    \\  .msg.bot { align-items: flex-start; }
+    \\  .role { font-size: 12px; color: var(--muted); padding: 0 4px; }
+    \\  .bubble { max-width: min(720px, 92%); white-space: pre-wrap; word-wrap: break-word; font-size: 15px; }
     \\  .msg.user .bubble {
-    \\    background: var(--user); color: var(--user-text);
-    \\    padding: 12px 16px; border-radius: 18px 18px 6px 18px;
-    \\    box-shadow: var(--shadow);
+    \\    background: var(--user-bg); color: var(--user-text);
+    \\    padding: 10px 14px; border-radius: 16px 16px 4px 16px; border: 1px solid var(--line);
     \\  }
-    \\  .msg.bot .bubble {
-    \\    background: transparent; color: var(--text);
-    \\    padding: 4px 0;
-    \\  }
-    \\  .name { font-size: 13px; font-weight: 600; margin-bottom: 6px; color: var(--text); }
-    \\  .msg.user .name { display: none; }
-    \\  .content { font-size: 15px; }
-    \\  .meta {
-    \\    margin-top: 10px; font-size: 12px; color: var(--muted);
-    \\    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
-    \\  }
-    \\  .meta .dot { width: 3px; height: 3px; border-radius: 50%; background: #b0b7c3; display: inline-block; }
-    \\  .copy-msg {
-    \\    border: 0; background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px;
-    \\    padding: 0; display: inline-flex; align-items: center; gap: 4px;
-    \\  }
+    \\  .msg.bot .bubble { padding: 2px 4px; }
+    \\  .meta { margin-top: 8px; font-size: 12px; color: var(--muted); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    \\  .copy-msg { border: 0; background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px; padding: 0; }
     \\  .copy-msg:hover { color: var(--text); }
     \\
-    \\  .welcome {
-    \\    margin: 32px auto 10px; text-align: center; max-width: 640px; padding: 10px 0 20px;
-    \\  }
-    \\  .welcome .logo-lg {
-    \\    width: 44px; height: 44px; border-radius: 14px; margin: 0 auto 16px;
-    \\    background: linear-gradient(135deg, #4d6bfe, #7c8cff);
-    \\    display: grid; place-items: center; color: white; font-size: 20px; font-weight: 800;
-    \\    box-shadow: 0 8px 24px rgba(77,107,254,.28);
-    \\  }
-    \\  .welcome h1 { margin: 0; font-size: 28px; line-height: 1.2; letter-spacing: -.2px; }
-    \\  .welcome p { margin: 10px 0 0; color: var(--muted); font-size: 15px; }
-    \\  .suggestions { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
-    \\  .suggestion {
-    \\    border: 1px solid var(--line); background: var(--panel); color: var(--text);
-    \\    padding: 10px 14px; border-radius: 14px; font: inherit; font-size: 13px; cursor: pointer;
-    \\  }
-    \\  .suggestion:hover { border-color: #b9c7ff; background: var(--accent-soft); }
-    \\
     \\  .composer-wrap {
-    \\    position: sticky; bottom: 0;
-    \\    padding: 10px 20px 24px;
-    \\    background: linear-gradient(to top, var(--bg) 72%, color-mix(in srgb, var(--bg) 0%, transparent));
+    \\    position: sticky; bottom: 0; background: linear-gradient(to top, var(--bg) 70%, transparent);
+    \\    padding: 12px 20px 24px;
     \\  }
     \\  .composer {
-    \\    max-width: 980px; margin: 0 auto;
-    \\    background: var(--panel); border: 1px solid var(--line); border-radius: 24px;
-    \\    box-shadow: var(--shadow); padding: 10px 12px 10px 16px;
+    \\    max-width: 860px; margin: 0 auto; border: 1px solid var(--line); background: var(--bg);
+    \\    border-radius: 16px; padding: 8px 10px 8px 14px; box-shadow: 0 1px 2px rgba(0,0,0,.04);
     \\  }
-    \\  .composer form { display: flex; gap: 10px; align-items: flex-end; }
+    \\  .composer form { display: flex; align-items: flex-end; gap: 10px; }
     \\  #q {
-    \\    flex: 1; min-width: 0; resize: none; border: 0; outline: none; background: transparent; color: var(--text);
-    \\    font: inherit; line-height: 1.5; padding: 10px 0; max-height: 180px; min-height: 24px;
+    \\    flex: 1; min-width: 0; border: 0; outline: none; background: transparent; color: var(--text);
+    \\    font: inherit; resize: none; min-height: 24px; max-height: 180px; padding: 8px 0; line-height: 1.5;
     \\  }
-    \\  #q::placeholder { color: #9aa0a6; }
+    \\  #q::placeholder { color: var(--muted); }
     \\  .send {
-    \\    width: 38px; height: 38px; border: 0; border-radius: 12px; cursor: pointer;
-    \\    background: var(--accent); color: #fff; display: grid; place-items: center; flex: 0 0 38px;
-    \\    transition: transform .08s ease, opacity .15s ease, background .15s ease;
+    \\    width: 36px; height: 36px; border: 0; border-radius: 10px; background: var(--btn); color: var(--btn-text);
+    \\    cursor: pointer; display: grid; place-items: center; flex: 0 0 36px;
     \\  }
-    \\  .send:hover { background: #3f5ee8; }
-    \\  .send:active { transform: scale(.97); }
+    \\  .send:hover { opacity: .9; }
     \\  .send:disabled { opacity: .45; cursor: default; }
-    \\  .composer-hint { max-width: 980px; margin: 10px auto 0; text-align: center; font-size: 12px; color: var(--muted); }
+    \\  .hint { max-width: 860px; margin: 8px auto 0; text-align: center; font-size: 12px; color: var(--muted); }
     \\  @media (max-width: 640px) {
-    \\    .topbar-inner, .chat-wrap, .composer-wrap { padding-left: 14px; padding-right: 14px; }
+    \\    .topbar-inner, .chat, .composer-wrap { padding-left: 14px; padding-right: 14px; }
     \\    .welcome h1 { font-size: 24px; }
-    \\    .bubble { max-width: calc(100% - 44px); }
+    \\    .bubble { max-width: 96%; }
     \\  }
     \\</style>
     \\</head>
@@ -698,24 +654,23 @@ const chat_page =
     \\<div class="app">
     \\  <header class="topbar">
     \\    <div class="topbar-inner">
-    \\      <div class="brand"><div class="logo">G</div>gx_ai <small>local</small></div>
-    \\      <div class="top-actions">
-    \\        <button class="chip" id="themeToggle" type="button" aria-label="Toggle theme">Dark mode</button>
-    \\        <button class="chip" id="newChat" type="button">New chat</button>
+    \\      <div class="brand">gx_ai <span>local model</span></div>
+    \\      <div class="actions">
+    \\        <button class="btn" id="themeToggle" type="button">Dark mode</button>
+    \\        <button class="btn" id="newChat" type="button">New chat</button>
     \\      </div>
     \\    </div>
     \\  </header>
     \\
-    \\  <main class="chat-wrap">
+    \\  <main class="chat">
     \\    <div id="log">
     \\      <div class="welcome" id="welcome">
-    \\        <div class="logo-lg">G</div>
-    \\        <h1>Hi, I'm gx_ai.</h1>
-    \\        <p>How can I help you today?</p>
+    \\        <h1>gx_ai</h1>
+    \\        <p>Ask something from your local knowledge.</p>
     \\        <div class="suggestions">
     \\          <button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button>
     \\          <button class="suggestion" type="button" data-q="What is energy?">What is energy?</button>
-    \\          <button class="suggestion" type="button" data-q="Hello">Say hello</button>
+    \\          <button class="suggestion" type="button" data-q="Hello">Hello</button>
     \\        </div>
     \\      </div>
     \\    </div>
@@ -724,13 +679,13 @@ const chat_page =
     \\  <div class="composer-wrap">
     \\    <div class="composer">
     \\      <form id="form">
-    \\        <textarea id="q" rows="1" placeholder="Message gx_ai" autofocus></textarea>
+    \\        <textarea id="q" rows="1" placeholder="Message gx_ai..." autofocus></textarea>
     \\        <button id="send" class="send" type="submit" aria-label="Send">
-    \\          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>
+    \\          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
     \\        </button>
     \\      </form>
     \\    </div>
-    \\    <div class="composer-hint">gx_ai can make mistakes. Check important info.</div>
+    \\    <div class="hint">gx_ai can make mistakes. Check important info.</div>
     \\  </div>
     \\</div>
     \\
@@ -739,7 +694,6 @@ const chat_page =
     \\const form = document.getElementById('form');
     \\const input = document.getElementById('q');
     \\const send = document.getElementById('send');
-    \\const welcome = document.getElementById('welcome');
     \\
     \\// theme
     \\const themeBtn = document.getElementById('themeToggle');
@@ -758,30 +712,19 @@ const chat_page =
     \\  applyTheme(next);
     \\});
     \\
-    \\function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
-    \\
     \\function add(role, text, metaText) {
-    \\  if (welcome) welcome.style.display = 'none';
+    \\  const welcome = document.getElementById('welcome');
+    \\  if (welcome) welcome.remove();
     \\  const msg = document.createElement('div');
     \\  msg.className = 'msg ' + role;
     \\
-    \\  if (role === 'bot') {
-    \\    const av = document.createElement('div');
-    \\    av.className = 'avatar bot';
-    \\    av.textContent = 'G';
-    \\    msg.appendChild(av);
-    \\  }
+    \\  const roleEl = document.createElement('div');
+    \\  roleEl.className = 'role';
+    \\  roleEl.textContent = role === 'user' ? 'You' : 'gx_ai';
+    \\  msg.appendChild(roleEl);
     \\
     \\  const bubble = document.createElement('div');
     \\  bubble.className = 'bubble';
-    \\
-    \\  if (role === 'bot') {
-    \\    const name = document.createElement('div');
-    \\    name.className = 'name';
-    \\    name.textContent = 'gx_ai';
-    \\    bubble.appendChild(name);
-    \\  }
-    \\
     \\  const content = document.createElement('div');
     \\  content.className = 'content';
     \\  content.textContent = text;
@@ -803,9 +746,6 @@ const chat_page =
     \\      try { await navigator.clipboard.writeText(text); copy.textContent = 'Copied'; setTimeout(()=>copy.textContent='Copy', 1200); }
     \\      catch(e) { copy.textContent = 'Failed'; setTimeout(()=>copy.textContent='Copy', 1200); }
     \\    });
-    \\    if (metaText) {
-    \\      const dot = document.createElement('span'); dot.className='dot'; meta.appendChild(dot);
-    \\    }
     \\    meta.appendChild(copy);
     \\    bubble.appendChild(meta);
     \\  }
@@ -832,11 +772,11 @@ const chat_page =
     \\  log.innerHTML = '';
     \\  const w = document.createElement('div');
     \\  w.className = 'welcome'; w.id = 'welcome';
-    \\  w.innerHTML = '<div class="logo-lg">G</div><h1>Hi, I&apos;m gx_ai.</h1><p>How can I help you today?</p>'
+    \\  w.innerHTML = '<h1>gx_ai</h1><p>Ask something from your local knowledge.</p>'
     \\    + '<div class="suggestions">'
     \\    + '<button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button>'
     \\    + '<button class="suggestion" type="button" data-q="What is energy?">What is energy?</button>'
-    \\    + '<button class="suggestion" type="button" data-q="Hello">Say hello</button>'
+    \\    + '<button class="suggestion" type="button" data-q="Hello">Hello</button>'
     \\    + '</div>';
     \\  log.appendChild(w);
     \\  wireSuggestions();
@@ -878,8 +818,6 @@ const chat_page =
     \\      const span = document.createElement('span');
     \\      span.textContent = info;
     \\      meta.insertBefore(span, meta.firstChild);
-    \\      const dot = document.createElement('span'); dot.className='dot';
-    \\      meta.insertBefore(dot, meta.children[1] || null);
     \\    }
     \\  } catch (err) {
     \\    pending.content.textContent = 'Request failed: ' + err;
