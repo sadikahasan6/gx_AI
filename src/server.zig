@@ -656,6 +656,12 @@ const chat_page =
     \\  }
     \\  .welcome h1 { margin: 0; font-size: 28px; line-height: 1.2; letter-spacing: -.2px; }
     \\  .welcome p { margin: 10px 0 0; color: var(--muted); font-size: 15px; }
+    \\  .suggestions { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
+    \\  .suggestion {
+    \\    border: 1px solid var(--line); background: var(--panel); color: var(--text);
+    \\    padding: 10px 14px; border-radius: 14px; font: inherit; font-size: 13px; cursor: pointer;
+    \\  }
+    \\  .suggestion:hover { border-color: #b9c7ff; background: var(--accent-soft); }
     \\
     \\  .composer-wrap {
     \\    position: sticky; bottom: 0;
@@ -706,12 +712,10 @@ const chat_page =
     \\        <div class="logo-lg">G</div>
     \\        <h1>Hi, I'm gx_ai.</h1>
     \\        <p>How can I help you today?</p>
-    \\      </div>
-    \\      <div class="msg bot">
-    \\        <div class="avatar bot">G</div>
-    \\        <div class="bubble">
-    \\          <div class="name">gx_ai</div>
-    \\          <div class="content">Hello! Ask me something from your local knowledge.</div>
+    \\        <div class="suggestions">
+    \\          <button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button>
+    \\          <button class="suggestion" type="button" data-q="What is energy?">What is energy?</button>
+    \\          <button class="suggestion" type="button" data-q="Hello">Say hello</button>
     \\        </div>
     \\      </div>
     \\    </div>
@@ -807,15 +811,29 @@ const chat_page =
     \\  }
     \\});
     \\
-    \\document.getElementById('newChat').addEventListener('click', () => {
+    \\function showWelcome() {
     \\  log.innerHTML = '';
     \\  const w = document.createElement('div');
     \\  w.className = 'welcome'; w.id = 'welcome';
-    \\  w.innerHTML = '<div class="logo-lg">G</div><h1>Hi, I&apos;m gx_ai.</h1><p>How can I help you today?</p>';
+    \\  w.innerHTML = '<div class="logo-lg">G</div><h1>Hi, I&apos;m gx_ai.</h1><p>How can I help you today?</p>'
+    \\    + '<div class="suggestions">'
+    \\    + '<button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button>'
+    \\    + '<button class="suggestion" type="button" data-q="What is energy?">What is energy?</button>'
+    \\    + '<button class="suggestion" type="button" data-q="Hello">Say hello</button>'
+    \\    + '</div>';
     \\  log.appendChild(w);
-    \\  add('bot', 'Hello! Ask me something from your local knowledge.');
-    \\  input.focus();
-    \\});
+    \\  wireSuggestions();
+    \\}
+    \\function wireSuggestions() {
+    \\  log.querySelectorAll('.suggestion').forEach(btn => {
+    \\    btn.addEventListener('click', () => {
+    \\      input.value = btn.getAttribute('data-q') || btn.textContent;
+    \\      form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event('submit', {cancelable:true, bubbles:true}));
+    \\    });
+    \\  });
+    \\}
+    \\wireSuggestions();
+    \\document.getElementById('newChat').addEventListener('click', () => { showWelcome(); input.focus(); });
     \\
     \\form.addEventListener('submit', async (event) => {
     \\  event.preventDefault();
