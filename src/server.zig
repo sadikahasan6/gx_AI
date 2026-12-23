@@ -663,7 +663,9 @@ const chat_page =
     \\          <svg id="iconSun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
     \\          <svg id="iconMoon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
     \\        </button>
-    \\        <button class="btn" id="newChat" type="button">New chat</button>
+    \\        <button class="btn icon-btn" id="newChat" type="button" aria-label="New chat" title="New chat">
+    \\          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+    \\        </button>
     \\      </div>
     \\    </div>
     \\  </header>
@@ -687,7 +689,7 @@ const chat_page =
     \\      <form id="form">
     \\        <textarea id="q" rows="1" placeholder="Message gx_ai..." autofocus></textarea>
     \\        <button id="send" class="send" type="submit" aria-label="Send">
-    \\          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+    \\          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22 11 13 2 9z"/></svg>
     \\        </button>
     \\      </form>
     \\    </div>
