@@ -6,7 +6,7 @@ const train = gx_ai.train;
 const init_cmd = gx_ai.init_cmd;
 const lm_cmd = gx_ai.lm_cmd;
 
-pub const version = "0.0.3";
+pub const version = "0.0.4";
 const install_sh_url = "https://codeberg.org/sadikahasan6/gx_AI/raw/branch/main/install.sh";
 const install_ps1_url = "https://codeberg.org/sadikahasan6/gx_AI/raw/branch/main/install.ps1";
 const version_url = "https://sadikahasan6.codeberg.page/gx_ai/version";
