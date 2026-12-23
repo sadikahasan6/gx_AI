@@ -542,113 +542,104 @@ const chat_page =
     \\</script>
     \\<style>
     \\  :root {
-    \\    --bg: #ffffff;
-    \\    --bg2: #f6f7f8;
-    \\    --text: #1f2328;
-    \\    --muted: #6e7781;
-    \\    --line: #d8dee4;
-    \\    --accent: #2563eb;
-    \\    --user-bg: #e8f0fe;
-    \\    --user-text: #1f2328;
-    \\    --btn: #1f2328;
-    \\    --btn-text: #fff;
+    \\    --bg: #fbfbfb;
+    \\    --surface: #ffffff;
+    \\    --text: #1a1a1a;
+    \\    --muted: #6b7280;
+    \\    --line: #e5e7eb;
+    \\    --soft: #f3f4f6;
+    \\    --accent: #111827;
     \\  }
     \\  html.dark {
-    \\    --bg: #0f1115;
-    \\    --bg2: #171a20;
-    \\    --text: #e6e8eb;
-    \\    --muted: #9aa3ad;
-    \\    --line: #2b313a;
-    \\    --accent: #6ea8ff;
-    \\    --user-bg: #1e2a3d;
-    \\    --user-text: #e6e8eb;
-    \\    --btn: #e6e8eb;
-    \\    --btn-text: #111;
+    \\    --bg: #161616;
+    \\    --surface: #1e1e1e;
+    \\    --text: #ececec;
+    \\    --muted: #9ca3af;
+    \\    --line: #2e2e2e;
+    \\    --soft: #252525;
+    \\    --accent: #f3f4f6;
     \\  }
     \\  * { box-sizing: border-box; }
     \\  html, body { height: 100%; }
-    \\  body { margin: 0; font: 15px/1.6 ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    \\  body { margin: 0; font: 14px/1.6 ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
     \\  ::-webkit-scrollbar { width: 10px; height: 10px; }
     \\  ::-webkit-scrollbar-track { background: transparent; }
-    \\  ::-webkit-scrollbar-thumb { background: #c7ced6; border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
-    \\  ::-webkit-scrollbar-thumb:hover { background: #9aa3ad; }
-    \\  html.dark ::-webkit-scrollbar-thumb { background: #3a424d; border: 2px solid transparent; background-clip: padding-box; }
-    \\  html.dark ::-webkit-scrollbar-thumb:hover { background: #5a6472; }
-    \\  * { scrollbar-width: thin; scrollbar-color: #9aa3ad transparent; }
+    \\  ::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
+    \\  ::-webkit-scrollbar-thumb:hover { background: #9ca3af; }
+    \\  html.dark ::-webkit-scrollbar-thumb { background: #444; border: 2px solid transparent; background-clip: padding-box; }
+    \\  * { scrollbar-width: thin; scrollbar-color: #9ca3af transparent; }
     \\
     \\  .app { min-height: 100vh; display: flex; flex-direction: column; }
     \\  .topbar {
-    \\    position: sticky; top: 0; z-index: 10;
-    \\    background: color-mix(in srgb, var(--bg) 92%, transparent);
-    \\    backdrop-filter: blur(8px);
-    \\    border-bottom: 1px solid var(--line);
+    \\    height: 56px; display: flex; align-items: center; justify-content: space-between;
+    \\    padding: 0 16px; border-bottom: 1px solid transparent;
     \\  }
-    \\  .topbar-inner {
-    \\    max-width: 860px; margin: 0 auto; padding: 12px 20px;
-    \\    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    \\  }
-    \\  .brand { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; }
-    \\  .brand span { color: var(--muted); font-weight: 400; font-size: 13px; }
-    \\  .logo-img { height: 28px; width: auto; display: block; }
+    \\  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; }
+    \\  .logo-img { height: 26px; width: auto; display: block; }
     \\  html.dark .logo-img { filter: brightness(1.15) saturate(0.9); }
-    \\  .icon-btn { width: 36px; height: 36px; padding: 0; display: inline-grid; place-items: center; }
-    \\  .actions { display: flex; gap: 8px; }
-    \\  .btn {
-    \\    border: 1px solid var(--line); background: transparent; color: var(--text);
-    \\    padding: 7px 12px; border-radius: 8px; font: inherit; font-size: 13px; cursor: pointer;
+    \\  .actions { display: flex; align-items: center; gap: 6px; }
+    \\  .icon-btn {
+    \\    width: 36px; height: 36px; border: 0; background: transparent; color: var(--muted);
+    \\    border-radius: 8px; cursor: pointer; display: inline-grid; place-items: center;
     \\  }
-    \\  .btn:hover { background: var(--bg2); }
+    \\  .icon-btn:hover { background: var(--soft); color: var(--text); }
     \\
-    \\  .chat { flex: 1; width: 100%; max-width: 860px; margin: 0 auto; padding: 24px 20px 10px; display: flex; flex-direction: column; }
-    \\  #log { flex: 1; display: flex; flex-direction: column; gap: 20px; padding-bottom: 20px; }
-    \\  .welcome { margin: 48px auto 20px; text-align: center; max-width: 560px; }
-    \\  .welcome h1 { margin: 0; font-size: 28px; font-weight: 600; letter-spacing: -.2px; }
-    \\  .welcome p { margin: 8px 0 0; color: var(--muted); }
-    \\  .suggestions { margin-top: 20px; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+    \\  .main { flex: 1; display: flex; flex-direction: column; width: 100%; max-width: 900px; margin: 0 auto; padding: 0 20px; min-height: 0; }
+    \\  #log { flex: 1; overflow-y: auto; padding: 20px 0 24px; display: flex; flex-direction: column; gap: 24px; }
+    \\
+    \\  .empty { margin: auto; text-align: center; padding: 40px 20px 60px; }
+    \\  .empty h1 { margin: 0; font-size: 32px; font-weight: 600; letter-spacing: -0.02em; }
+    \\  .empty p { margin: 10px 0 0; color: var(--muted); font-size: 15px; }
+    \\  .suggestions { margin-top: 28px; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
     \\  .suggestion {
-    \\    border: 1px solid var(--line); background: var(--bg); color: var(--text);
-    \\    padding: 9px 14px; border-radius: 999px; font: inherit; font-size: 13px; cursor: pointer;
+    \\    border: 1px solid var(--line); background: var(--surface); color: var(--text);
+    \\    padding: 10px 14px; border-radius: 999px; font: inherit; font-size: 13px; cursor: pointer;
     \\  }
-    \\  .suggestion:hover { background: var(--bg2); }
+    \\  .suggestion:hover { background: var(--soft); }
     \\
-    \\  .msg { display: flex; flex-direction: column; gap: 6px; }
+    \\  .msg { display: flex; flex-direction: column; }
     \\  .msg.user { align-items: flex-end; }
     \\  .msg.bot { align-items: flex-start; }
-    \\  .role { font-size: 12px; color: var(--muted); padding: 0 4px; }
-    \\  .bubble { max-width: min(720px, 92%); white-space: pre-wrap; word-wrap: break-word; font-size: 15px; }
+    \\  .msg .label { font-size: 12px; color: var(--muted); margin-bottom: 8px; padding: 0 2px; }
+    \\  .bubble { max-width: min(760px, 92%); white-space: pre-wrap; word-wrap: break-word; font-size: 15px; line-height: 1.75; }
     \\  .msg.user .bubble {
-    \\    background: var(--user-bg); color: var(--user-text);
-    \\    padding: 10px 14px; border-radius: 16px 16px 4px 16px; border: 1px solid var(--line);
+    \\    background: var(--soft); padding: 12px 16px; border-radius: 18px;
     \\  }
-    \\  .msg.bot .bubble { padding: 2px 4px; }
-    \\  .meta { margin-top: 8px; font-size: 12px; color: var(--muted); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    \\  .msg.bot .bubble { padding: 0 2px; }
+    \\  .meta { margin-top: 10px; font-size: 12px; color: var(--muted); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
     \\  .copy-msg { border: 0; background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px; padding: 0; }
     \\  .copy-msg:hover { color: var(--text); }
     \\
-    \\  .composer-wrap {
-    \\    position: sticky; bottom: 0; background: linear-gradient(to top, var(--bg) 70%, transparent);
-    \\    padding: 12px 20px 24px;
-    \\  }
+    \\  .composer-wrap { padding: 8px 20px 24px; position: sticky; bottom: 0; background: linear-gradient(to top, var(--bg) 75%, transparent); }
     \\  .composer {
-    \\    max-width: 860px; margin: 0 auto; border: 1px solid var(--line); background: var(--bg);
-    \\    border-radius: 16px; padding: 8px 10px 8px 14px; box-shadow: 0 1px 2px rgba(0,0,0,.04);
+    \\    max-width: 860px; margin: 0 auto; background: var(--surface); border: 1px solid var(--line);
+    \\    border-radius: 24px; box-shadow: 0 1px 2px rgba(0,0,0,.03);
     \\  }
-    \\  .composer form { display: flex; align-items: flex-end; gap: 10px; }
+    \\  .composer form { padding: 14px 14px 10px 18px; }
     \\  #q {
-    \\    flex: 1; min-width: 0; border: 0; outline: none; background: transparent; color: var(--text);
-    \\    font: inherit; resize: none; min-height: 24px; max-height: 180px; padding: 8px 0; line-height: 1.5;
+    \\    width: 100%; min-width: 0; border: 0; outline: none; resize: none; background: transparent; color: var(--text);
+    \\    font: inherit; font-size: 15px; line-height: 1.5; min-height: 24px; max-height: 180px; padding: 0;
     \\  }
-    \\  #q::placeholder { color: var(--muted); }
+    \\  #q::placeholder { color: #9ca3af; }
+    \\  .composer-bar {
+    \\    display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px;
+    \\  }
+    \\  .left-tools { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+    \\  .model-chip {
+    \\    display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 8px;
+    \\    color: var(--muted); font-size: 13px;
+    \\  }
     \\  .send {
-    \\    width: 36px; height: 36px; border: 0; border-radius: 10px; background: var(--btn); color: var(--btn-text);
-    \\    cursor: pointer; display: grid; place-items: center; flex: 0 0 36px;
+    \\    width: 34px; height: 34px; border: 0; border-radius: 10px; background: var(--accent); color: var(--bg);
+    \\    cursor: pointer; display: grid; place-items: center; flex: 0 0 34px;
     \\  }
     \\  .send:hover { opacity: .9; }
-    \\  .send:disabled { opacity: .45; cursor: default; }
-    \\  .hint { max-width: 860px; margin: 8px auto 0; text-align: center; font-size: 12px; color: var(--muted); }
+    \\  .send:disabled { opacity: .4; cursor: default; }
+    \\  .footnote { max-width: 860px; margin: 10px auto 0; text-align: center; font-size: 12px; color: var(--muted); }
+    \\
     \\  @media (max-width: 640px) {
-    \\    .topbar-inner, .chat, .composer-wrap { padding-left: 14px; padding-right: 14px; }
-    \\    .welcome h1 { font-size: 24px; }
+    \\    .main, .composer-wrap { padding-left: 14px; padding-right: 14px; }
+    \\    .empty h1 { font-size: 28px; }
     \\    .bubble { max-width: 96%; }
     \\  }
     \\</style>
@@ -656,25 +647,26 @@ const chat_page =
     \\<body>
     \\<div class="app">
     \\  <header class="topbar">
-    \\    <div class="topbar-inner">
-    \\      <div class="brand"><img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiI+CiAgPGRlZnM+CiAgICA8c3R5bGU+CiAgICAgIC5jbHMtMXtmb250LWZhbWlseTpDYXJsaXRvLCBzYW5zLXNlcmlmO2ZvbnQtc2l6ZToyMDBweDtmaWxsOiMwMDU3NTF9CiAgICAgIC5jbHMtMntmaWxsOiMwMDhhYzJ9CiAgICAgIC5jbHMtM3tmaWxsOiNhMzA4NDJ9CiAgICAgIC5jbHMtNHtmaWxsOiMwMDdkYTN9CiAgICA8L3N0eWxlPgogIDwvZGVmcz4KICA8dGl0bGU+QXJ0Ym9hcmQgMTwvdGl0bGU+CiAgPGcgaWQ9IkxheWVyXzEiIGRhdGEtbmFtZT0iTGF5ZXIgMSI+CiAgICA8dGV4dCB0cmFuc2Zvcm09Im1hdHJpeCgxLjUwMSAwIDAgMS43MDIgMjkuMzcxIDM1NS40NDMpIiB4PSIwIiB5PSIwIiB4bWw6c3BhY2U9InByZXNlcnZlIiBjbGFzcz0iY2xzLTEiPjx0c3BhbiB4PSIwIiB5PSIwIj5nPC90c3Bhbj48dHNwYW4geD0iOTQuMTQxIiB5PSIwIiBjbGFzcz0iY2xzLTIiPig8L3RzcGFuPjx0c3BhbiB4PSIxNTQuNzg1IiB5PSIwIiBjbGFzcz0iY2xzLTMiPng8L3RzcGFuPjx0c3BhbiB4PSIyNDEuNDA2IiB5PSIwIiBjbGFzcz0iY2xzLTQiPik8L3RzcGFuPjwvdGV4dD4KICA8L2c+Cjwvc3ZnPgo=" alt="gx_ai" class="logo-img"><span>local model</span></div>
-    \\      <div class="actions">
-    \\        <button class="btn icon-btn" id="themeToggle" type="button" aria-label="Toggle theme" title="Toggle theme">
-    \\          <svg id="iconSun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-    \\          <svg id="iconMoon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
-    \\        </button>
-    \\        <button class="btn icon-btn" id="newChat" type="button" aria-label="New chat" title="New chat">
-    \\          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
-    \\        </button>
-    \\      </div>
+    \\    <div class="brand">
+    \\      <img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiI+CiAgPGRlZnM+CiAgICA8c3R5bGU+CiAgICAgIC5jbHMtMXtmb250LWZhbWlseTpDYXJsaXRvLCBzYW5zLXNlcmlmO2ZvbnQtc2l6ZToyMDBweDtmaWxsOiMwMDU3NTF9CiAgICAgIC5jbHMtMntmaWxsOiMwMDhhYzJ9CiAgICAgIC5jbHMtM3tmaWxsOiNhMzA4NDJ9CiAgICAgIC5jbHMtNHtmaWxsOiMwMDdkYTN9CiAgICA8L3N0eWxlPgogIDwvZGVmcz4KICA8dGl0bGU+QXJ0Ym9hcmQgMTwvdGl0bGU+CiAgPGcgaWQ9IkxheWVyXzEiIGRhdGEtbmFtZT0iTGF5ZXIgMSI+CiAgICA8dGV4dCB0cmFuc2Zvcm09Im1hdHJpeCgxLjUwMSAwIDAgMS43MDIgMjkuMzcxIDM1NS40NDMpIiB4PSIwIiB5PSIwIiB4bWw6c3BhY2U9InByZXNlcnZlIiBjbGFzcz0iY2xzLTEiPjx0c3BhbiB4PSIwIiB5PSIwIj5nPC90c3Bhbj48dHNwYW4geD0iOTQuMTQxIiB5PSIwIiBjbGFzcz0iY2xzLTIiPig8L3RzcGFuPjx0c3BhbiB4PSIxNTQuNzg1IiB5PSIwIiBjbGFzcz0iY2xzLTMiPng8L3RzcGFuPjx0c3BhbiB4PSIyNDEuNDA2IiB5PSIwIiBjbGFzcz0iY2xzLTQiPik8L3RzcGFuPjwvdGV4dD4KICA8L2c+Cjwvc3ZnPgo=" alt="gx_ai" class="logo-img">
+    \\      <span>gx_ai</span>
+    \\    </div>
+    \\    <div class="actions">
+    \\      <button class="icon-btn" id="themeToggle" type="button" aria-label="Toggle theme" title="Toggle theme">
+    \\        <svg id="iconSun" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+    \\        <svg id="iconMoon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="display:none"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+    \\      </button>
+    \\      <button class="icon-btn" id="newChat" type="button" aria-label="New chat" title="New chat">
+    \\        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+    \\      </button>
     \\    </div>
     \\  </header>
     \\
-    \\  <main class="chat">
+    \\  <main class="main">
     \\    <div id="log">
-    \\      <div class="welcome" id="welcome">
-    \\        <h1>gx_ai</h1>
-    \\        <p>Ask something from your local knowledge.</p>
+    \\      <div class="empty" id="welcome">
+    \\        <h1>Hello there</h1>
+    \\        <p>How can I help you today?</p>
     \\        <div class="suggestions">
     \\          <button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button>
     \\          <button class="suggestion" type="button" data-q="What is energy?">What is energy?</button>
@@ -687,13 +679,21 @@ const chat_page =
     \\  <div class="composer-wrap">
     \\    <div class="composer">
     \\      <form id="form">
-    \\        <textarea id="q" rows="1" placeholder="Message gx_ai..." autofocus></textarea>
-    \\        <button id="send" class="send" type="submit" aria-label="Send">
-    \\          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22 11 13 2 9z"/></svg>
-    \\        </button>
+    \\        <textarea id="q" rows="1" placeholder="Type a message..." autofocus></textarea>
+    \\        <div class="composer-bar">
+    \\          <div class="left-tools">
+    \\            <span class="model-chip">
+    \\              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+    \\              gx_ai-local
+    \\            </span>
+    \\          </div>
+    \\          <button id="send" class="send" type="submit" aria-label="Send">
+    \\            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>
+    \\          </button>
+    \\        </div>
     \\      </form>
     \\    </div>
-    \\    <div class="hint">gx_ai can make mistakes. Check important info.</div>
+    \\    <div class="footnote">gx_ai can make mistakes. Check important info.</div>
     \\  </div>
     \\</div>
     \\
@@ -729,10 +729,10 @@ const chat_page =
     \\  const msg = document.createElement('div');
     \\  msg.className = 'msg ' + role;
     \\
-    \\  const roleEl = document.createElement('div');
-    \\  roleEl.className = 'role';
-    \\  roleEl.textContent = role === 'user' ? 'You' : 'gx_ai';
-    \\  msg.appendChild(roleEl);
+    \\  const label = document.createElement('div');
+    \\  label.className = 'label';
+    \\  label.textContent = role === 'user' ? 'You' : 'gx_ai';
+    \\  msg.appendChild(label);
     \\
     \\  const bubble = document.createElement('div');
     \\  bubble.className = 'bubble';
@@ -782,8 +782,8 @@ const chat_page =
     \\function showWelcome() {
     \\  log.innerHTML = '';
     \\  const w = document.createElement('div');
-    \\  w.className = 'welcome'; w.id = 'welcome';
-    \\  w.innerHTML = '<h1>gx_ai</h1><p>Ask something from your local knowledge.</p>'
+    \\  w.className = 'empty'; w.id = 'welcome';
+    \\  w.innerHTML = '<h1>Hello there</h1><p>How can I help you today?</p>'
     \\    + '<div class="suggestions">'
     \\    + '<button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button>'
     \\    + '<button class="suggestion" type="button" data-q="What is energy?">What is energy?</button>'
