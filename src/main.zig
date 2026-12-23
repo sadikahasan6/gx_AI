@@ -1,7 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const gx_ai = @import("gx_ai");
 const server = gx_ai.server;
 const train = gx_ai.train;
+
+pub const version = "0.0.0";
+const install_sh_url = "https://codeberg.org/sadikahasan6/gx_AI/raw/branch/main/install.sh";
+const install_ps1_url = "https://codeberg.org/sadikahasan6/gx_AI/raw/branch/main/install.ps1";
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
@@ -18,6 +23,11 @@ pub fn main(init: std.process.Init) !void {
         return server.run(init, allocator, rest);
     } else if (std.mem.eql(u8, cmd, "train")) {
         return train.run(init, allocator, rest);
+    } else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
+        std.debug.print("gx_ai {s}\n", .{version});
+        return;
+    } else if (std.mem.eql(u8, cmd, "upgrade") or std.mem.eql(u8, cmd, "update")) {
+        return runUpgrade(allocator);
     } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
         printUsage();
         return;
@@ -28,6 +38,15 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
+fn runUpgrade(_: std.mem.Allocator) !void {
+    if (builtin.os.tag == .windows) {
+        std.debug.print("Run this in PowerShell to upgrade:\n  irm {s} | iex\n", .{install_ps1_url});
+        return;
+    }
+
+    std.debug.print("To upgrade gx_ai, run:\n  curl -fsSL {s} | sh\n", .{install_sh_url});
+}
+
 fn printUsage() void {
     std.debug.print(
         \\gx_ai - local AI server (CLI + web)
@@ -35,6 +54,8 @@ fn printUsage() void {
         \\Usage:
         \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--model asset/gx_ai-local.model]
         \\  gx_ai train [--out asset/gx_ai-local.model]
+        \\  gx_ai version
+        \\  gx_ai upgrade
         \\
         \\Notes:
         \\  - The trained model is a separate .model file (binary).
