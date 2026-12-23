@@ -589,6 +589,9 @@ const chat_page =
     \\  }
     \\  .brand { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; }
     \\  .brand span { color: var(--muted); font-weight: 400; font-size: 13px; }
+    \\  .logo-img { height: 28px; width: auto; display: block; }
+    \\  html.dark .logo-img { filter: brightness(1.15) saturate(0.9); }
+    \\  .icon-btn { width: 36px; height: 36px; padding: 0; display: inline-grid; place-items: center; }
     \\  .actions { display: flex; gap: 8px; }
     \\  .btn {
     \\    border: 1px solid var(--line); background: transparent; color: var(--text);
@@ -654,9 +657,12 @@ const chat_page =
     \\<div class="app">
     \\  <header class="topbar">
     \\    <div class="topbar-inner">
-    \\      <div class="brand">gx_ai <span>local model</span></div>
+    \\      <div class="brand"><img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiI+CiAgPGRlZnM+CiAgICA8c3R5bGU+CiAgICAgIC5jbHMtMXtmb250LWZhbWlseTpDYXJsaXRvLCBzYW5zLXNlcmlmO2ZvbnQtc2l6ZToyMDBweDtmaWxsOiMwMDU3NTF9CiAgICAgIC5jbHMtMntmaWxsOiMwMDhhYzJ9CiAgICAgIC5jbHMtM3tmaWxsOiNhMzA4NDJ9CiAgICAgIC5jbHMtNHtmaWxsOiMwMDdkYTN9CiAgICA8L3N0eWxlPgogIDwvZGVmcz4KICA8dGl0bGU+QXJ0Ym9hcmQgMTwvdGl0bGU+CiAgPGcgaWQ9IkxheWVyXzEiIGRhdGEtbmFtZT0iTGF5ZXIgMSI+CiAgICA8dGV4dCB0cmFuc2Zvcm09Im1hdHJpeCgxLjUwMSAwIDAgMS43MDIgMjkuMzcxIDM1NS40NDMpIiB4PSIwIiB5PSIwIiB4bWw6c3BhY2U9InByZXNlcnZlIiBjbGFzcz0iY2xzLTEiPjx0c3BhbiB4PSIwIiB5PSIwIj5nPC90c3Bhbj48dHNwYW4geD0iOTQuMTQxIiB5PSIwIiBjbGFzcz0iY2xzLTIiPig8L3RzcGFuPjx0c3BhbiB4PSIxNTQuNzg1IiB5PSIwIiBjbGFzcz0iY2xzLTMiPng8L3RzcGFuPjx0c3BhbiB4PSIyNDEuNDA2IiB5PSIwIiBjbGFzcz0iY2xzLTQiPik8L3RzcGFuPjwvdGV4dD4KICA8L2c+Cjwvc3ZnPgo=" alt="gx_ai" class="logo-img"><span>local model</span></div>
     \\      <div class="actions">
-    \\        <button class="btn" id="themeToggle" type="button">Dark mode</button>
+    \\        <button class="btn icon-btn" id="themeToggle" type="button" aria-label="Toggle theme" title="Toggle theme">
+    \\          <svg id="iconSun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+    \\          <svg id="iconMoon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display:none"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+    \\        </button>
     \\        <button class="btn" id="newChat" type="button">New chat</button>
     \\      </div>
     \\    </div>
@@ -698,8 +704,11 @@ const chat_page =
     \\// theme
     \\const themeBtn = document.getElementById('themeToggle');
     \\function applyTheme(mode) {
-    \\  document.documentElement.classList.toggle('dark', mode === 'dark');
-    \\  themeBtn.textContent = mode === 'dark' ? 'Light mode' : 'Dark mode';
+    \\  const dark = mode === 'dark';
+    \\  document.documentElement.classList.toggle('dark', dark);
+    \\  document.getElementById('iconSun').style.display = dark ? 'none' : 'block';
+    \\  document.getElementById('iconMoon').style.display = dark ? 'block' : 'none';
+    \\  themeBtn.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
     \\}
     \\(function() {
     \\  const saved = localStorage.getItem('gx_theme');
