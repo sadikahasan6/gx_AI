@@ -30,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("gx_ai {s}\n", .{version});
         return;
     } else if (std.mem.eql(u8, cmd, "upgrade") or std.mem.eql(u8, cmd, "update")) {
-        return runUpgrade(allocator);
+        return runUpgrade(init, allocator);
     } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
         printUsage();
         return;
@@ -41,13 +41,18 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn runUpgrade(_: std.mem.Allocator) !void {
+fn runUpgrade(init: std.process.Init, _: std.mem.Allocator) !void {
     if (builtin.os.tag == .windows) {
         std.debug.print("Run this in PowerShell to upgrade:\n  irm {s} | iex\n", .{install_ps1_url});
         return;
     }
 
-    std.debug.print("To upgrade gx_ai, run:\n  curl -fsSL {s} | sh\n", .{install_sh_url});
+    std.debug.print("Upgrading gx_ai...\n", .{});
+    const err = std.process.replace(init.io, .{
+        .argv = &.{ "sh", "-c", "curl -fsSL " ++ install_sh_url ++ " | sh" },
+    });
+    std.debug.print("Upgrade failed: {s}\nRun manually:\n  curl -fsSL {s} | sh\n", .{ @errorName(err), install_sh_url });
+    return error.UpgradeFailed;
 }
 
 fn printUsage() void {
