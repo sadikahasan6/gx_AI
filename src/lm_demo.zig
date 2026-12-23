@@ -9,7 +9,9 @@
 //!   zig build lm -Doptimize=ReleaseFast -- --load model.bin --prompt "The law of motion" --gen 120
 
 const std = @import("std");
-const gx_ai = @import("gx_ai");
+const LanguageModel = @import("lm.zig").LanguageModel;
+const LanguageModelConfig = @import("lm.zig").Config;
+const ByteTokenizer = @import("tokenizer.zig").ByteTokenizer;
 
 const builtin_corpus =
     \\English is a language used for everyday conversation and learning.
@@ -45,9 +47,13 @@ const Options = struct {
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
-    const io = init.io;
     const args = try init.minimal.args.toSlice(allocator);
-    const opts = parseArgs(args[1..]) catch |err| {
+    return run(init, allocator, args[1..]);
+}
+
+pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
+    const io = init.io;
+    const opts = parseArgs(args) catch |err| {
         if (err == error.Help) return;
         printUsage();
         return err;
@@ -57,12 +63,12 @@ pub fn main(init: std.process.Init) !void {
     const rng = prng.random();
 
     var model = if (opts.load_path) |path| blk: {
-        var loaded = try gx_ai.LanguageModel.load(allocator, io, path);
+        var loaded = try LanguageModel.load(allocator, io, path);
         std.debug.print("Loaded model from {s} ({d} parameters)\n", .{ path, loaded.parameterCount() });
         break :blk loaded;
     } else blk: {
-        const cfg = gx_ai.LanguageModelConfig{
-            .vocab_size = gx_ai.ByteTokenizer.vocab_size,
+        const cfg = LanguageModelConfig{
+            .vocab_size = ByteTokenizer.vocab_size,
             .context_len = opts.context_len,
             .embed_dim = opts.embed_dim,
             .n_heads = opts.n_heads,
@@ -70,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
             .mlp_dim = opts.mlp_dim,
             .learning_rate = opts.learning_rate,
         };
-        var fresh = try gx_ai.LanguageModel.init(allocator, cfg, rng);
+        var fresh = try LanguageModel.init(allocator, cfg, rng);
         std.debug.print("Created model: {d} parameters\n", .{fresh.parameterCount()});
         break :blk fresh;
     };
@@ -84,7 +90,7 @@ pub fn main(init: std.process.Init) !void {
         else
             builtin_corpus;
 
-        const tokens = try gx_ai.ByteTokenizer.encode(allocator, corpus);
+        const tokens = try ByteTokenizer.encode(allocator, corpus);
         defer allocator.free(tokens);
 
         const block = model.config.context_len;

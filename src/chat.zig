@@ -14,11 +14,14 @@ const default_base_url = "https://ark.ap-southeast.bytepluses.com/api/v3";
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
-    const io = init.io;
-
     const args = try init.minimal.args.toSlice(allocator);
-    if (args.len < 2) {
-        std.debug.print("Usage: gx_chat \"your question\"\n", .{});
+    return run(init, allocator, args[1..]);
+}
+
+pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
+    const io = init.io;
+    if (args.len < 1) {
+        std.debug.print("Usage: gx_ai chat \"your question\"\n", .{});
         std.debug.print("Set ARK_API_KEY and ARK_MODEL first. ARK_BASE_URL is optional.\n", .{});
         return error.MissingQuestion;
     }
@@ -33,9 +36,9 @@ pub fn main(init: std.process.Init) !void {
     };
     const base_url = init.environ_map.get("ARK_BASE_URL") orelse default_base_url;
 
-    // Join all arguments after the program name into one question.
+    // Join all arguments into one question.
     var question: std.ArrayList(u8) = .empty;
-    for (args[1..], 0..) |arg, i| {
+    for (args, 0..) |arg, i| {
         if (i > 0) try question.append(allocator, ' ');
         try question.appendSlice(allocator, arg);
     }

@@ -63,14 +63,47 @@ The API handles the large model training and inference on their servers. Keep yo
 
 ## Local science helper (no hosted API)
 
-`src/knowledge.zig` has a short set of simple science and general facts written by hand. A small bag-of-words model learns which fact answers which question. Training uses plain gradient descent written in Zig and runs at startup in a few milliseconds. It does not use a pretrained model or the internet.
+Everything runs in one binary, `gx_ai`, with subcommands `xor`, `ask`, `lm`,
+and `chat`. The local helper `gx_ai ask` has 112 hand-written facts in
+`src/facts.zig` and a small bag-of-words model in `src/qa.zig`.
 
 ```sh
 zig build ask -- "Why is the sky blue?"
 zig build ask -- --train
 ```
 
-The helper only knows the facts in `src/knowledge.zig`. For other questions it says that it does not know.
+The helper only knows the hand-written facts. For other questions it says that
+it does not know. It does not use a pretrained model or the internet.
+
+## Local web server (llama.cpp style)
+
+`gx_ai serve` starts a small local HTTP server on port 8080 (default host
+`127.0.0.1`). It trains the local model once when it starts.
+
+```sh
+zig build serve -- --port 8080
+# or
+./zig-out/bin/gx_ai serve --host 127.0.0.1 --port 8080
+```
+
+Open `http://127.0.0.1:8080/` in a browser to use the chat page.
+
+Endpoints:
+
+- `GET /` — small web chat page
+- `GET /health` — `{"status":"ok"}`
+- `GET /v1/models` — OpenAI-compatible model list (model id `gx_ai-local`)
+- `POST /v1/chat/completions` — OpenAI-compatible chat answer. It reads the last
+  `user` message. Streaming is not supported; the reply is one JSON response.
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"messages":[{"role":"user","content":"Why is the sky blue?"}]}'
+```
+
+Answers come from the same 112 local facts. The server does not use the
+internet or a hosted model.
 
 ## Run the tests
 

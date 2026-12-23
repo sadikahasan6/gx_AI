@@ -1,7 +1,61 @@
 const std = @import("std");
 const gx_ai = @import("gx_ai");
+const ask = gx_ai.ask;
+const lm_demo = gx_ai.lm_demo;
+const chat = gx_ai.chat;
+const server = gx_ai.server;
 
 pub fn main(init: std.process.Init) !void {
+    const allocator = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(allocator);
+
+    if (args.len < 2) {
+        printUsage();
+        return runXor(init);
+    }
+
+    const cmd = args[1];
+    const rest = args[2..];
+    if (std.mem.eql(u8, cmd, "xor") or std.mem.eql(u8, cmd, "run")) {
+        return runXor(init);
+    } else if (std.mem.eql(u8, cmd, "ask")) {
+        return ask.run(init, allocator, rest);
+    } else if (std.mem.eql(u8, cmd, "lm")) {
+        return lm_demo.run(init, allocator, rest);
+    } else if (std.mem.eql(u8, cmd, "chat")) {
+        return chat.run(init, allocator, rest);
+    } else if (std.mem.eql(u8, cmd, "serve") or std.mem.eql(u8, cmd, "server")) {
+        return server.run(init, allocator, rest);
+    } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        printUsage();
+        return;
+    } else {
+        // Backward-friendly: treat unknown first arg as an ask question.
+        return ask.run(init, allocator, args[1..]);
+    }
+}
+
+fn printUsage() void {
+    std.debug.print(
+        \\gx_ai - single-binary local AI toolbox
+        \\
+        \\Usage:
+        \\  gx_ai xor                  Run the XOR neural-network demo
+        \\  gx_ai ask "question"       Ask the local fact router (no API)
+        \\  gx_ai lm [options]         Train/generate with the tiny local language model
+        \\  gx_ai chat "question"     Ask a hosted model (needs ARK_API_KEY, ARK_MODEL)
+        \\  gx_ai serve [--port 8080]  Run local llama.cpp-style web server
+        \\
+        \\Build steps:
+        \\  zig build run -- xor
+        \\  zig build ask -- "Why is the sky blue?"
+        \\  zig build lm -- --steps 2000 --save model.bin
+        \\  zig build chat -- "Explain gravity"
+        \\
+    , .{});
+}
+
+fn runXor(init: std.process.Init) !void {
     const allocator = std.heap.page_allocator;
     const io = init.io;
 
