@@ -43,6 +43,9 @@ const Layer = struct {
     outputs: []f64,
     // deltas[o] = "blame" for output neuron o during the last training step.
     deltas: []f64,
+    // weight_grads and bias_grads hold summed changes for one mini-batch.
+    weight_grads: []f64,
+    bias_grads: []f64,
 
     fn init(allocator: std.mem.Allocator, in_size: usize, out_size: usize, rng: std.Random) !Layer {
         const weights = try allocator.alloc(f64, out_size * in_size);
@@ -53,6 +56,10 @@ const Layer = struct {
         errdefer allocator.free(outputs);
         const deltas = try allocator.alloc(f64, out_size);
         errdefer allocator.free(deltas);
+        const weight_grads = try allocator.alloc(f64, out_size * in_size);
+        errdefer allocator.free(weight_grads);
+        const bias_grads = try allocator.alloc(f64, out_size);
+        errdefer allocator.free(bias_grads);
 
         // Weights first, then biases, so a fixed seed gives the same starting
         // network as the original 2-4-1 example.
@@ -66,6 +73,8 @@ const Layer = struct {
             .biases = biases,
             .outputs = outputs,
             .deltas = deltas,
+            .weight_grads = weight_grads,
+            .bias_grads = bias_grads,
         };
     }
 
@@ -74,6 +83,8 @@ const Layer = struct {
         allocator.free(self.biases);
         allocator.free(self.outputs);
         allocator.free(self.deltas);
+        allocator.free(self.weight_grads);
+        allocator.free(self.bias_grads);
     }
 
     // Each neuron adds up (input * weight) + bias, then squashes the total.
@@ -215,13 +226,9 @@ pub const Network = struct {
         return net;
     }
 
-    /// One practice round on one example:
-    ///   guess -> measure the mistake -> nudge every knob a little.
-    /// Returns the squared mistake (mean squared error).
-    pub fn trainOne(self: *Network, input: []const f64, target: []const f64, learning_rate: f64) !f64 {
-        if (input.len != self.inputSize()) return error.InputSizeMismatch;
-        if (target.len != self.outputSize()) return error.TargetSizeMismatch;
-
+    // Guess, measure the mistake, and fill `deltas` for every layer.
+    // Returns the squared mistake (mean squared error).
+    fn computeDeltas(self: *Network, input: []const f64, target: []const f64) !f64 {
         // Step 1: make a guess using the current knobs.
         _ = try self.forward(input);
 
@@ -255,6 +262,26 @@ pub const Network = struct {
             }
         }
 
+        return loss / @as(f64, @floatFromInt(last.out_size));
+    }
+
+    // Clear the summed gradients before a new mini-batch.
+    fn zeroGrads(self: *Network) void {
+        for (self.layers) |*layer| {
+            @memset(layer.weight_grads, 0.0);
+            @memset(layer.bias_grads, 0.0);
+        }
+    }
+
+    /// One practice round on one example:
+    ///   guess -> measure the mistake -> nudge every knob a little.
+    /// Returns the squared mistake (mean squared error).
+    pub fn trainOne(self: *Network, input: []const f64, target: []const f64, learning_rate: f64) !f64 {
+        if (input.len != self.inputSize()) return error.InputSizeMismatch;
+        if (target.len != self.outputSize()) return error.TargetSizeMismatch;
+
+        const loss = try self.computeDeltas(input, target);
+
         // Step 4: nudge every weight and bias. Subtract because a positive
         // blame means the guess was too high, so the cause should shrink.
         // `learning_rate` controls the size of each nudge.
@@ -269,7 +296,45 @@ pub const Network = struct {
             }
         }
 
-        return loss / @as(f64, @floatFromInt(last.out_size));
+        return loss;
+    }
+
+    /// One step on a mini-batch of examples. Gradients are summed over every
+    /// example in the batch, then each weight and bias is changed once.
+    /// Returns the average squared mistake for the batch.
+    pub fn trainBatch(self: *Network, inputs: []const []const f64, targets: []const []const f64, learning_rate: f64) !f64 {
+        if (inputs.len != targets.len) return error.DatasetSizeMismatch;
+        if (inputs.len == 0) return error.EmptyDataset;
+        for (inputs, targets) |input, target| {
+            if (input.len != self.inputSize()) return error.InputSizeMismatch;
+            if (target.len != self.outputSize()) return error.TargetSizeMismatch;
+        }
+
+        self.zeroGrads();
+        var total_loss: f64 = 0.0;
+
+        for (inputs, targets) |input, target| {
+            total_loss += try self.computeDeltas(input, target);
+            for (self.layers, 0..) |*layer, index| {
+                const layer_input = if (index == 0) input else self.layers[index - 1].outputs;
+                for (0..layer.out_size) |o| {
+                    const delta = layer.deltas[o];
+                    layer.bias_grads[o] += delta;
+                    for (layer_input, 0..) |x, i| {
+                        layer.weight_grads[o * layer.in_size + i] += delta * x;
+                    }
+                }
+            }
+        }
+
+        const batch_len = inputs.len;
+        const scale = learning_rate / @as(f64, @floatFromInt(batch_len));
+        for (self.layers) |*layer| {
+            for (layer.weights, layer.weight_grads) |*w, grad| w.* -= scale * grad;
+            for (layer.biases, layer.bias_grads) |*b, grad| b.* -= scale * grad;
+        }
+
+        return total_loss / @as(f64, @floatFromInt(batch_len));
     }
 };
 
