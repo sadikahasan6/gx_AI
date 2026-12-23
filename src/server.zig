@@ -970,7 +970,7 @@ const chat_page =
     \\  .icon-btn{width:36px;height:36px;border:0;background:transparent;color:var(--muted);border-radius:10px;cursor:pointer;display:inline-grid;place-items:center}
     \\  .icon-btn:hover{background:var(--soft);color:var(--text)}
     \\  .main{flex:1;display:flex;flex-direction:column;width:100%;max-width:52rem;margin:0 auto;padding:0 20px;min-height:0;overflow:hidden}
-    \\  #log{flex:1;overflow-y:auto;padding:24px 0 24px;display:flex;flex-direction:column;gap:28px;min-height:0}
+    \\  #log{flex:1;overflow-y:auto;padding:24px 14px 24px 4px;display:flex;flex-direction:column;gap:28px;min-height:0;scrollbar-gutter:stable}
     \\  .empty{margin:auto;text-align:center;padding:48px 20px 72px}
     \\  .empty h1{margin:0;font-size:34px;font-weight:600;letter-spacing:-.02em}
     \\  .empty p{margin:10px 0 0;color:var(--muted);font-size:16px}
