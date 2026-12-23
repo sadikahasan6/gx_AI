@@ -940,8 +940,9 @@ const chat_page =
     \\  ::-webkit-scrollbar-thumb{background:#d4d4d4;border-radius:999px;border:2px solid transparent;background-clip:padding-box}
     \\  html.dark ::-webkit-scrollbar-thumb{background:#444;border:2px solid transparent;background-clip:padding-box}
     \\  *{scrollbar-width:thin;scrollbar-color:#a3a3a3 transparent}
-    \\  .app{min-height:100vh;display:flex}
-    \\  .sidebar{width:280px;flex:0 0 280px;background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:100vh;position:sticky;top:0}
+    \\  .app{height:100vh;display:flex;overflow:hidden}
+    \\  .sidebar{width:280px;flex:0 0 280px;background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;height:100vh;overflow:hidden;transition:margin-left .18s ease,width .18s ease}
+    \\  .app.sidebar-collapsed .sidebar{margin-left:-280px}
     \\  .side-top{padding:14px;display:flex;align-items:center;justify-content:space-between;gap:8px}
     \\  .side-brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px}
     \\  .logo-img{height:26px;width:auto;display:block} html.dark .logo-img{filter:brightness(1.15) saturate(.9)}
@@ -949,7 +950,7 @@ const chat_page =
     \\  .new-chat-btn{width:100%;display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);background:transparent;color:var(--text);border-radius:10px;font:inherit;font-size:14px;cursor:pointer}
     \\  .new-chat-btn:hover{background:var(--soft)}
     \\  .side-section{padding:10px 16px 6px;font-size:12px;color:var(--muted);font-weight:500}
-    \\  .sessions{flex:1;overflow-y:auto;padding:0 8px 12px;display:flex;flex-direction:column;gap:2px}
+    \\  .sessions{flex:1;overflow-y:auto;padding:0 8px 12px;display:flex;flex-direction:column;gap:2px;min-height:0}
     \\  .session-item{display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:10px;cursor:pointer;color:var(--text);font-size:14px}
     \\  .session-item:hover{background:var(--soft)}
     \\  .session-item.active{background:var(--soft)}
@@ -960,7 +961,7 @@ const chat_page =
     \\  .side-foot{padding:12px;border-top:1px solid var(--line);display:flex;gap:6px}
     \\  .side-icon-btn{width:36px;height:36px;border:0;background:transparent;color:var(--muted);border-radius:10px;cursor:pointer;display:inline-grid;place-items:center}
     \\  .side-icon-btn:hover{background:var(--soft);color:var(--text)}
-    \\  .main-wrap{flex:1;min-width:0;display:flex;flex-direction:column}
+    \\  .main-wrap{flex:1;min-width:0;display:flex;flex-direction:column;height:100vh;overflow:hidden}
     \\  .topbar{height:56px;display:flex;align-items:center;justify-content:space-between;padding:0 16px;position:sticky;top:0;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);z-index:10}
     \\  .topbar-left{display:flex;align-items:center;gap:10px}
     \\  .menu-btn{display:none}
@@ -968,8 +969,8 @@ const chat_page =
     \\  .actions{display:flex;align-items:center;gap:4px}
     \\  .icon-btn{width:36px;height:36px;border:0;background:transparent;color:var(--muted);border-radius:10px;cursor:pointer;display:inline-grid;place-items:center}
     \\  .icon-btn:hover{background:var(--soft);color:var(--text)}
-    \\  .main{flex:1;display:flex;flex-direction:column;width:100%;max-width:52rem;margin:0 auto;padding:0 20px;min-height:0}
-    \\  #log{flex:1;overflow-y:auto;padding:24px 0 24px;display:flex;flex-direction:column;gap:28px}
+    \\  .main{flex:1;display:flex;flex-direction:column;width:100%;max-width:52rem;margin:0 auto;padding:0 20px;min-height:0;overflow:hidden}
+    \\  #log{flex:1;overflow-y:auto;padding:24px 0 24px;display:flex;flex-direction:column;gap:28px;min-height:0}
     \\  .empty{margin:auto;text-align:center;padding:48px 20px 72px}
     \\  .empty h1{margin:0;font-size:34px;font-weight:600;letter-spacing:-.02em}
     \\  .empty p{margin:10px 0 0;color:var(--muted);font-size:16px}
@@ -1013,7 +1014,9 @@ const chat_page =
     \\  .btn-danger{border:1px solid #dc2626;background:transparent;color:#dc2626;padding:8px 12px;border-radius:10px;font:inherit;font-size:13px;cursor:pointer}
     \\  .btn-danger:hover{background:rgba(220,38,38,.08)}
     \\  @media (max-width:900px){
-    \\    .sidebar{position:fixed;left:0;top:0;bottom:0;z-index:40;transform:translateX(-105%);transition:transform .18s ease;box-shadow:none}
+    \\    .app{height:auto;min-height:100vh;overflow:visible}
+    \\    .main-wrap{height:auto;min-height:100vh;overflow:visible}
+    \\    .sidebar{position:fixed;left:0;top:0;bottom:0;height:100vh;z-index:40;transform:translateX(-105%);transition:transform .18s ease;box-shadow:none;margin-left:0 !important;width:280px}
     \\    .sidebar.open{transform:translateX(0);box-shadow:0 10px 40px rgba(0,0,0,.2)}
     \\    .menu-btn{display:inline-grid}
     \\    .side-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.25);z-index:35}
@@ -1045,7 +1048,7 @@ const chat_page =
     \\  <div class="main-wrap">
     \\    <header class="topbar">
     \\      <div class="topbar-left">
-    \\        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+    \\        <button class="icon-btn" id="menuBtn" type="button" aria-label="Toggle sidebar" title="Toggle sidebar"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
     \\        <span class="model-top" id="modelTop">local model</span>
     \\      </div>
     \\      <div class="actions"></div>
@@ -1176,7 +1179,10 @@ const chat_page =
     \\
     \\const sidebar=document.getElementById('sidebar'); const overlay=document.getElementById('sideOverlay');
     \\function closeSidebar(){ sidebar.classList.remove('open'); overlay.classList.remove('open'); }
-    \\document.getElementById('menuBtn').addEventListener('click', ()=>{ sidebar.classList.toggle('open'); overlay.classList.toggle('open'); });
+    \\document.getElementById('menuBtn').addEventListener('click', ()=>{
+    \\  if (window.innerWidth <= 900) { sidebar.classList.toggle('open'); overlay.classList.toggle('open'); }
+    \\  else { document.querySelector('.app').classList.toggle('sidebar-collapsed'); }
+    \\});
     \\overlay.addEventListener('click', closeSidebar);
     \\
     \\fetch('/v1/models').then(r=>r.json()).then(d=>{ const id=d?.data?.[0]?.id; if(id){ modelNameEl.textContent=id; modelTop.textContent=id; } }).catch(()=>{});
