@@ -55,6 +55,7 @@ const ServerState = struct {
     answerer: *const Answerer,
     lm: ?*LmBackend = null,
     history_path: ?[]const u8 = null,
+    model_name: []const u8 = "gx_ai-local",
 };
 
 /// Trained model that answers questions from one fact list.
@@ -128,6 +129,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var lm_model_path: ?[]const u8 = envGet(env, "GX_LM_MODEL");
     var lm_tok_path: ?[]const u8 = envGet(env, "GX_LM_TOK");
     var history_path: ?[]const u8 = envGet(env, "GX_HISTORY_PATH");
+    var model_display_name: []const u8 = envGet(env, "GX_MODEL_NAME") orelse model_name;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -300,8 +302,15 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
 
     const resolved_history = history_path orelse "history/chat.json";
     ensureDir(io, historyDir(resolved_history));
-    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history };
+    if (std.mem.eql(u8, model_display_name, model_name)) {
+        if (model_path) |mp| {
+            const base = std.fs.path.basename(mp);
+            model_display_name = if (std.mem.endsWith(u8, base, ".model")) base[0 .. base.len - ".model".len] else base;
+        }
+    }
+    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history, .model_name = model_display_name };
     std.debug.print("History: {s}\n", .{resolved_history});
+    std.debug.print("Model name: {s}\n", .{model_display_name});
 
     var address = std.Io.net.IpAddress.parse(host, port) catch |err| {
         std.debug.print("Invalid host address '{s}': {s}\n", .{ host, @errorName(err) });
@@ -677,7 +686,8 @@ fn handleRequest(
     }
 
     if (request.head.method == .GET and std.mem.eql(u8, target, "/v1/models")) {
-        try respond(request, .ok, "application/json", models_json, &.{});
+        const json = try std.fmt.allocPrint(arena, "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"created\":0,\"owned_by\":\"gx_ai\"}}]}}", .{state.model_name});
+        try respond(request, .ok, "application/json", json, &.{});
         return;
     }
 
@@ -802,7 +812,7 @@ fn handleRequest(
         // This project uses a byte tokenizer: one byte is one token.
         const prompt_tokens = (try ByteTokenizer.encode(arena, chat.question)).len;
         const completion_tokens = (try ByteTokenizer.encode(arena, answer)).len;
-        const model_label = if (used_lm) "gx_ai-lm" else chat.model;
+        const model_label = if (used_lm) "gx_ai-lm" else if (std.mem.eql(u8, chat.model, model_name)) state.model_name else chat.model;
         appendHistory(state, io, chat.question, answer);
         const json = try buildChatResponse(arena, model_label, answer, prompt_tokens, completion_tokens, answer_ns);
         try respond(request, .ok, "application/json", json, &.{});
