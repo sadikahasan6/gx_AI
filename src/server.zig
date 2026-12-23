@@ -696,6 +696,7 @@ const chat_page =
     \\  .msg.user .bubble{background:var(--user-bubble);padding:10px 16px;border-radius:18px;color:var(--text)}
     \\  .msg.bot .bubble{padding:0 2px;color:var(--text)}
     \\  .meta{margin-top:10px;font-size:12px;color:var(--muted);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+    \\  .msg.user .meta{justify-content:flex-end}
     \\  .meta-pills{display:inline-flex;gap:4px 10px;align-items:center;flex-wrap:wrap}
     \\  .meta-pill{display:inline-flex;gap:5px;align-items:center;padding:2px 4px;border-radius:6px;color:var(--muted);font-size:12px}
     \\  .meta-pill svg{flex:0 0 auto;opacity:.85}
@@ -764,7 +765,7 @@ const chat_page =
     \\      <form id="form">
     \\        <textarea id="q" rows="1" placeholder="Type a message..." autofocus></textarea>
     \\        <div class="composer-bar">
-    \\          <div class="left-tools"><span class="model-chip"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>gx_ai-local</span></div>
+    \\          <div class="left-tools"><span class="model-chip"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg><span id="modelName">gx_ai-local</span></span></div>
     \\          <button id="send" class="send" type="submit" aria-label="Send"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg></button>
     \\        </div>
     \\      </form>
@@ -787,6 +788,7 @@ const chat_page =
     \\const input = document.getElementById('q');
     \\const send = document.getElementById('send');
     \\const themeBtn = document.getElementById('themeToggle');
+    \\const modelNameEl = document.getElementById('modelName');
     \\function applyTheme(mode){ const dark = mode==='dark'; document.documentElement.classList.toggle('dark', dark); document.getElementById('iconSun').style.display = dark?'none':'block'; document.getElementById('iconMoon').style.display = dark?'block':'none'; themeBtn.title = dark?'Switch to light mode':'Switch to dark mode'; }
     \\(function(){ const saved = localStorage.getItem('gx_theme'); applyTheme(saved || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')); })();
     \\themeBtn.addEventListener('click', () => { const next = document.documentElement.classList.contains('dark') ? 'light' : 'dark'; localStorage.setItem('gx_theme', next); applyTheme(next); });
@@ -803,20 +805,21 @@ const chat_page =
     \\};
     \\let lastQuestion = '';
     \\function iconBtn(title, svg, onClick){ const b=document.createElement('button'); b.className='action-btn'; b.type='button'; b.title=title; b.setAttribute('aria-label',title); b.innerHTML=svg; b.addEventListener('click', onClick); return b; }
-    \\function add(role, text, metaInfo, save){
+    \\function mkPill(svg,t){ const s=document.createElement('span'); s.className='meta-pill'; s.innerHTML=svg+'<span>'+t+'</span>'; return s; }
+    \\function add(role, text, metaInfo){
     \\  const welcome = document.getElementById('welcome'); if (welcome) welcome.remove();
     \\  const msg = document.createElement('div'); msg.className = 'msg ' + role;
     \\  const bubble = document.createElement('div'); bubble.className = 'bubble';
     \\  const content = document.createElement('div'); content.className = 'content'; content.textContent = text; bubble.appendChild(content);
+    \\
     \\  if (role === 'bot') {
     \\    const meta = document.createElement('div'); meta.className = 'meta';
     \\    if (metaInfo) {
     \\      const wrap = document.createElement('span'); wrap.className='meta-pills';
-    \\      const mk = (svg,t)=>{ const s=document.createElement('span'); s.className='meta-pill'; s.innerHTML=svg+'<span>'+t+'</span>'; return s; };
-    \\      if (metaInfo.model) wrap.appendChild(mk(I.model, metaInfo.model));
-    \\      if (metaInfo.tokens) wrap.appendChild(mk(I.tok, metaInfo.tokens));
-    \\      if (metaInfo.time) wrap.appendChild(mk(I.clk, metaInfo.time));
-    \\      if (metaInfo.speed) wrap.appendChild(mk(I.spd, metaInfo.speed));
+    \\      if (metaInfo.model) wrap.appendChild(mkPill(I.model, metaInfo.model));
+    \\      if (metaInfo.tokens) wrap.appendChild(mkPill(I.tok, metaInfo.tokens));
+    \\      if (metaInfo.time) wrap.appendChild(mkPill(I.clk, metaInfo.time));
+    \\      if (metaInfo.speed) wrap.appendChild(mkPill(I.spd, metaInfo.speed));
     \\      meta.appendChild(wrap);
     \\    }
     \\    bubble.appendChild(meta);
@@ -826,16 +829,25 @@ const chat_page =
     \\    actions.appendChild(iconBtn('Regenerate', I.regen, ()=>{ if (lastQuestion) { input.value = lastQuestion; if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true})); } }));
     \\    actions.appendChild(iconBtn('Delete', I.del, ()=>{ msg.remove(); if (!log.querySelector('.msg')) showWelcome(); }));
     \\    bubble.appendChild(actions);
+    \\    msg.appendChild(bubble); log.appendChild(msg); log.scrollTop = log.scrollHeight; return { msg, content, meta };
     \\  } else {
     \\    msg.appendChild(bubble);
+    \\    const meta = document.createElement('div'); meta.className = 'meta';
+    \\    if (metaInfo) {
+    \\      const wrap = document.createElement('span'); wrap.className='meta-pills';
+    \\      if (metaInfo.tokensIn) wrap.appendChild(mkPill(I.tok, metaInfo.tokensIn));
+    \\      if (metaInfo.time) wrap.appendChild(mkPill(I.clk, metaInfo.time));
+    \\      if (metaInfo.speed) wrap.appendChild(mkPill(I.spd, metaInfo.speed));
+    \\      meta.appendChild(wrap);
+    \\    }
+    \\    msg.appendChild(meta);
     \\    const actions = document.createElement('div'); actions.className='actions-row user-actions';
     \\    actions.appendChild(iconBtn('Copy', I.copy, async ()=>{ try{ await navigator.clipboard.writeText(content.textContent||''); }catch(e){} }));
     \\    actions.appendChild(iconBtn('Edit', I.edit, ()=>{ input.value = content.textContent||''; input.focus(); autoGrow(); }));
     \\    actions.appendChild(iconBtn('Delete', I.del, ()=>{ msg.remove(); if (!log.querySelector('.msg')) showWelcome(); }));
     \\    msg.appendChild(actions);
-    \\    log.appendChild(msg); log.scrollTop = log.scrollHeight; return { msg, content };
+    \\    log.appendChild(msg); log.scrollTop = log.scrollHeight; return { msg, content, meta };
     \\  }
-    \\  msg.appendChild(bubble); log.appendChild(msg); log.scrollTop = log.scrollHeight; return { msg, content };
     \\}
     \\function autoGrow(){ input.style.height='auto'; input.style.height=Math.min(input.scrollHeight,200)+'px'; }
     \\input.addEventListener('input', autoGrow);
@@ -844,32 +856,42 @@ const chat_page =
     \\function wireSuggestions(){ log.querySelectorAll('.suggestion').forEach(btn=>{ btn.addEventListener('click', ()=>{ input.value = btn.getAttribute('data-q') || btn.textContent; if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true})); }); }); }
     \\wireSuggestions();
     \\async function refreshHistoryMeta(){ try{ const r=await fetch('/v1/history'); const d=await r.json(); const n=(d.messages||[]).length; document.getElementById('historyMeta').textContent = n + ' message' + (n===1?'':'s') + ' saved'; }catch(e){ document.getElementById('historyMeta').textContent='History unavailable'; } }
-    \\async function loadHistory(){ try{ const r=await fetch('/v1/history'); const d=await r.json(); const msgs=d.messages||[]; if(!msgs.length){ showWelcome(); return; } log.innerHTML=''; for(const m of msgs){ if(m.role==='user'||m.role==='assistant') add(m.role==='user'?'user':'bot', m.content||''); } log.scrollTop = log.scrollHeight; }catch(e){ /* ignore */ } }
+    \\async function loadHistory(){ try{ const r=await fetch('/v1/history'); const d=await r.json(); const msgs=d.messages||[]; if(!msgs.length){ showWelcome(); return; } log.innerHTML=''; for(const m of msgs){ if(m.role==='user'||m.role==='assistant') add(m.role==='user'?'user':'bot', m.content||''); } log.scrollTop = log.scrollHeight; }catch(e){} }
     \\document.getElementById('newChat').addEventListener('click', async ()=>{ try{ await fetch('/v1/history/clear',{method:'POST'});}catch(e){} showWelcome(); input.focus(); refreshHistoryMeta(); });
     \\const settingsModal=document.getElementById('settingsModal');
     \\document.getElementById('settingsBtn').addEventListener('click', ()=>{ settingsModal.classList.add('open'); refreshHistoryMeta(); });
     \\document.getElementById('closeSettings').addEventListener('click', ()=>settingsModal.classList.remove('open'));
     \\settingsModal.addEventListener('click', (e)=>{ if(e.target===settingsModal) settingsModal.classList.remove('open'); });
     \\document.getElementById('clearHistoryBtn').addEventListener('click', async ()=>{ try{ await fetch('/v1/history/clear',{method:'POST'});}catch(e){} showWelcome(); refreshHistoryMeta(); });
+    \\fetch('/v1/models').then(r=>r.json()).then(d=>{ const id=d?.data?.[0]?.id; if(id) modelNameEl.textContent=id; }).catch(()=>{});
     \\loadHistory();
     \\form.addEventListener('submit', async (event) => {
     \\  event.preventDefault();
     \\  const question = input.value.trim(); if (!question) return;
-    \\  input.value = ''; autoGrow(); lastQuestion = question; add('user', question);
+    \\  input.value = ''; autoGrow(); lastQuestion = question;
+    \\  const userMsg = add('user', question);
     \\  send.disabled = true; const pending = add('bot', 'Thinking...');
     \\  try {
-    \\    const res = await fetch('/v1/chat/completions', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ model:'gx_ai-local', messages:[{role:'user', content: question}] }) });
+    \\    const res = await fetch('/v1/chat/completions', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ model: modelNameEl.textContent || 'gx_ai-local', messages:[{role:'user', content: question}] }) });
     \\    const data = await res.json();
     \\    pending.content.textContent = data.choices?.[0]?.message?.content || data.error?.message || 'No answer.';
-    \\    const meta = pending.msg.querySelector('.meta');
-    \\    if (data.timings && meta) {
+    \\    if (data.model) modelNameEl.textContent = data.model;
+    \\    const botMeta = pending.msg.querySelector('.meta');
+    \\    if (data.timings && botMeta) {
     \\      const wrap = document.createElement('span'); wrap.className='meta-pills';
-    \\      const mk=(svg,t)=>{ const s=document.createElement('span'); s.className='meta-pill'; s.innerHTML=svg+'<span>'+t+'</span>'; return s; };
-    \\      wrap.appendChild(mk(I.model, data.model || 'gx_ai-local'));
-    \\      wrap.appendChild(mk(I.tok, data.usage.prompt_tokens + ' in · ' + data.usage.completion_tokens + ' out'));
-    \\      wrap.appendChild(mk(I.clk, data.timings.answer_ms.toFixed(2) + ' ms'));
-    \\      wrap.appendChild(mk(I.spd, data.timings.tokens_per_second.toLocaleString(undefined,{maximumFractionDigits:1}) + ' tok/s'));
-    \\      meta.appendChild(wrap);
+    \\      wrap.appendChild(mkPill(I.model, data.model || modelNameEl.textContent || 'gx_ai-local'));
+    \\      wrap.appendChild(mkPill(I.tok, data.usage.prompt_tokens + ' in · ' + data.usage.completion_tokens + ' out'));
+    \\      wrap.appendChild(mkPill(I.clk, data.timings.answer_ms.toFixed(2) + ' ms'));
+    \\      wrap.appendChild(mkPill(I.spd, data.timings.tokens_per_second.toLocaleString(undefined,{maximumFractionDigits:1}) + ' tok/s'));
+    \\      botMeta.appendChild(wrap);
+    \\    }
+    \\    if (data.timings && userMsg.meta) {
+    \\      userMsg.meta.innerHTML = '';
+    \\      const wrap = document.createElement('span'); wrap.className='meta-pills';
+    \\      wrap.appendChild(mkPill(I.tok, (data.usage?.prompt_tokens ?? 0) + ' in'));
+    \\      wrap.appendChild(mkPill(I.clk, data.timings.answer_ms.toFixed(2) + ' ms'));
+    \\      wrap.appendChild(mkPill(I.spd, data.timings.tokens_per_second.toLocaleString(undefined,{maximumFractionDigits:1}) + ' tok/s'));
+    \\      userMsg.meta.appendChild(wrap);
     \\    }
     \\    refreshHistoryMeta();
     \\  } catch (err) { pending.content.textContent = 'Request failed: ' + err; }
