@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const qa = @import("qa.zig");
+const ByteTokenizer = @import("tokenizer.zig").ByteTokenizer;
 const default_facts = @import("facts.zig").facts;
 
 pub const default_host = "127.0.0.1";
@@ -120,12 +121,13 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, gpa: std.mem.Allocato
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    handleRequest(&request, arena_state.allocator(), answerer) catch |err| {
+    handleRequest(io, &request, arena_state.allocator(), answerer) catch |err| {
         std.debug.print("Handler error: {s}\n", .{@errorName(err)});
     };
 }
 
 fn handleRequest(
+    io: std.Io,
     request: *std.http.Server.Request,
     arena: std.mem.Allocator,
     answerer: *const Answerer,
@@ -171,8 +173,13 @@ fn handleRequest(
             return;
         };
 
+        const started = std.Io.Clock.Timestamp.now(io, .awake);
         const answer = try answerer.answer(arena, chat.question);
-        const json = try buildChatResponse(arena, chat.model, answer);
+        const answer_ns = started.raw.untilNow(io, .awake).toNanoseconds();
+        // This project uses a byte tokenizer: one byte is one token.
+        const prompt_tokens = (try ByteTokenizer.encode(arena, chat.question)).len;
+        const completion_tokens = (try ByteTokenizer.encode(arena, answer)).len;
+        const json = try buildChatResponse(arena, chat.model, answer, prompt_tokens, completion_tokens, answer_ns);
         try respond(request, .ok, "application/json", json, &.{});
         return;
     }
@@ -270,14 +277,35 @@ pub fn parseChatRequest(arena: std.mem.Allocator, body: []const u8) !ChatRequest
     return .{ .question = question, .model = model };
 }
 
-pub fn buildChatResponse(arena: std.mem.Allocator, model: []const u8, answer: []const u8) ![]const u8 {
+pub fn buildChatResponse(
+    arena: std.mem.Allocator,
+    model: []const u8,
+    answer: []const u8,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    answer_ns: i96,
+) ![]const u8 {
+    const safe_ns: f64 = @floatFromInt(@max(answer_ns, 1));
+    const answer_ms = safe_ns / 1_000_000.0;
+    const tokens_per_second = @as(f64, @floatFromInt(completion_tokens)) / (safe_ns / 1_000_000_000.0);
+
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     try w.writeAll("{\"id\":\"chatcmpl-local\",\"object\":\"chat.completion\",\"created\":0,\"model\":");
     try writeJsonString(w, model);
     try w.writeAll(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
     try writeJsonString(w, answer);
-    try w.writeAll("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}");
+    try w.writeAll("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":");
+    try w.print("{d}", .{prompt_tokens});
+    try w.writeAll(",\"completion_tokens\":");
+    try w.print("{d}", .{completion_tokens});
+    try w.writeAll(",\"total_tokens\":");
+    try w.print("{d}", .{prompt_tokens + completion_tokens});
+    try w.writeAll("},\"timings\":{\"answer_ms\":");
+    try w.print("{d:.3}", .{answer_ms});
+    try w.writeAll(",\"tokens_per_second\":");
+    try w.print("{d:.1}", .{tokens_per_second});
+    try w.writeAll("}}");
     return out.toOwnedSlice();
 }
 
@@ -327,266 +355,57 @@ const chat_page =
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
-    \\<title>gx_ai · local chat</title>
+    \\<title>gx_ai chat</title>
     \\<style>
-    \\  :root {
-    \\    color-scheme: dark;
-    \\    --bg: #06070f;
-    \\    --panel: rgba(19, 22, 40, 0.72);
-    \\    --line: rgba(255, 255, 255, 0.09);
-    \\    --ink: #eef0ff;
-    \\    --muted: #949cc0;
-    \\    --violet: #7c5cff;
-    \\    --cyan: #22d3ee;
-    \\  }
+    \\  :root { color-scheme: dark; }
     \\  * { box-sizing: border-box; }
-    \\  html, body { height: 100%; }
-    \\  body {
-    \\    margin: 0;
-    \\    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-    \\    color: var(--ink);
-    \\    background: var(--bg);
-    \\    overflow: hidden;
-    \\  }
-    \\  body::before, body::after {
-    \\    content: "";
-    \\    position: fixed;
-    \\    width: 60vmax;
-    \\    height: 60vmax;
-    \\    border-radius: 50%;
-    \\    filter: blur(90px);
-    \\    opacity: 0.45;
-    \\    pointer-events: none;
-    \\    z-index: 0;
-    \\  }
-    \\  body::before {
-    \\    background: radial-gradient(circle, #6d3cff, transparent 65%);
-    \\    top: -25vmax; left: -15vmax;
-    \\    animation: drift1 18s ease-in-out infinite alternate;
-    \\  }
-    \\  body::after {
-    \\    background: radial-gradient(circle, #0ea5e9, transparent 65%);
-    \\    bottom: -28vmax; right: -18vmax;
-    \\    animation: drift2 22s ease-in-out infinite alternate;
-    \\  }
-    \\  @keyframes drift1 { to { transform: translate(8vmax, 6vmax) scale(1.1); } }
-    \\  @keyframes drift2 { to { transform: translate(-7vmax, -5vmax) scale(1.15); } }
-    \\  .app {
-    \\    position: relative;
-    \\    z-index: 1;
-    \\    max-width: 860px;
-    \\    height: 100%;
-    \\    margin: 0 auto;
-    \\    padding: 18px;
-    \\    display: flex;
-    \\    flex-direction: column;
-    \\    gap: 14px;
-    \\  }
-    \\  header {
-    \\    display: flex;
-    \\    align-items: center;
-    \\    gap: 12px;
-    \\    padding: 12px 16px;
-    \\    background: var(--panel);
-    \\    border: 1px solid var(--line);
-    \\    border-radius: 16px;
-    \\    backdrop-filter: blur(16px);
-    \\    -webkit-backdrop-filter: blur(16px);
-    \\  }
-    \\  .logo {
-    \\    width: 38px; height: 38px;
-    \\    display: grid; place-items: center;
-    \\    border-radius: 11px;
-    \\    font-weight: 800; font-size: 14px; letter-spacing: -0.02em;
-    \\    color: #fff;
-    \\    background: linear-gradient(135deg, var(--violet), var(--cyan));
-    \\    box-shadow: 0 0 24px rgba(124, 92, 255, 0.55);
-    \\  }
-    \\  .titles { flex: 1; min-width: 0; }
-    \\  h1 { margin: 0; font-size: 18px; letter-spacing: -0.01em; }
-    \\  h1 span {
-    \\    background: linear-gradient(90deg, #c4b5fd, #67e8f9);
-    \\    -webkit-background-clip: text;
-    \\    background-clip: text;
-    \\    color: transparent;
-    \\  }
-    \\  .hint { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; }
-    \\  .badge {
-    \\    display: inline-flex; align-items: center; gap: 7px;
-    \\    padding: 6px 11px; border-radius: 999px;
-    \\    font-size: 12px; color: #a7f3d0;
-    \\    background: rgba(16, 185, 129, 0.1);
-    \\    border: 1px solid rgba(16, 185, 129, 0.3);
-    \\    white-space: nowrap;
-    \\  }
-    \\  .badge::before {
-    \\    content: ""; width: 7px; height: 7px; border-radius: 50%;
-    \\    background: #34d399;
-    \\    box-shadow: 0 0 10px #34d399;
-    \\    animation: pulse 1.8s ease-in-out infinite;
-    \\  }
-    \\  @keyframes pulse { 50% { opacity: 0.35; } }
-    \\  .chat {
-    \\    flex: 1;
-    \\    min-height: 0;
-    \\    display: flex;
-    \\    flex-direction: column;
-    \\    background: var(--panel);
-    \\    border: 1px solid var(--line);
-    \\    border-radius: 20px;
-    \\    backdrop-filter: blur(16px);
-    \\    -webkit-backdrop-filter: blur(16px);
-    \\    overflow: hidden;
-    \\  }
-    \\  #log {
-    \\    flex: 1;
-    \\    overflow-y: auto;
-    \\    padding: 20px;
-    \\    display: flex;
-    \\    flex-direction: column;
-    \\    gap: 12px;
-    \\    scrollbar-width: thin;
-    \\    scrollbar-color: rgba(255,255,255,0.16) transparent;
-    \\  }
-    \\  #log::-webkit-scrollbar { width: 8px; }
-    \\  #log::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 999px; }
-    \\  .msg {
-    \\    max-width: 78%;
-    \\    padding: 11px 15px;
-    \\    border-radius: 16px;
-    \\    white-space: pre-wrap;
-    \\    line-height: 1.5;
-    \\    font-size: 15px;
-    \\    animation: rise 0.25s ease-out both;
-    \\  }
-    \\  @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
-    \\  .user {
-    \\    align-self: flex-end;
-    \\    color: #fff;
-    \\    background: linear-gradient(135deg, #7c5cff, #3b82f6);
-    \\    border-bottom-right-radius: 5px;
-    \\    box-shadow: 0 8px 24px rgba(80, 70, 255, 0.3);
-    \\  }
-    \\  .bot {
-    \\    align-self: flex-start;
-    \\    background: rgba(255, 255, 255, 0.055);
-    \\    border: 1px solid rgba(255, 255, 255, 0.1);
-    \\    border-bottom-left-radius: 5px;
-    \\  }
-    \\  .typing { display: inline-flex; gap: 5px; padding: 14px 16px; }
-    \\  .typing i {
-    \\    width: 7px; height: 7px; border-radius: 50%;
-    \\    background: #a5b4fc;
-    \\    animation: bounce 1.1s ease-in-out infinite;
-    \\  }
-    \\  .typing i:nth-child(2) { animation-delay: 0.15s; }
-    \\  .typing i:nth-child(3) { animation-delay: 0.3s; }
-    \\  @keyframes bounce { 0%, 60%, 100% { transform: translateY(0); opacity: 0.5; } 30% { transform: translateY(-5px); opacity: 1; } }
-    \\  .chips {
-    \\    display: flex; flex-wrap: wrap; gap: 8px;
-    \\    padding: 0 20px 12px;
-    \\  }
-    \\  .chip {
-    \\    padding: 7px 12px; border-radius: 999px;
-    \\    font: inherit; font-size: 13px;
-    \\    color: var(--muted);
-    \\    background: rgba(255,255,255,0.04);
-    \\    border: 1px solid var(--line);
-    \\    cursor: pointer;
-    \\    transition: color 0.15s, border-color 0.15s, background 0.15s;
-    \\  }
-    \\  .chip:hover { color: var(--ink); border-color: rgba(124, 92, 255, 0.6); background: rgba(124, 92, 255, 0.12); }
-    \\  form {
-    \\    display: flex; gap: 10px;
-    \\    padding: 14px;
-    \\    border-top: 1px solid var(--line);
-    \\    background: rgba(6, 8, 18, 0.4);
-    \\  }
-    \\  input {
-    \\    flex: 1; min-width: 0;
-    \\    padding: 13px 16px;
-    \\    border-radius: 12px;
-    \\    border: 1px solid var(--line);
-    \\    background: rgba(255,255,255,0.045);
-    \\    color: inherit;
-    \\    font: inherit; font-size: 15px;
-    \\    outline: none;
-    \\    transition: border-color 0.15s, box-shadow 0.15s;
-    \\  }
-    \\  input::placeholder { color: #6b7396; }
-    \\  input:focus {
-    \\    border-color: rgba(124, 92, 255, 0.75);
-    \\    box-shadow: 0 0 0 3px rgba(124, 92, 255, 0.18);
-    \\  }
-    \\  button#send {
-    \\    padding: 13px 22px;
-    \\    border: 0; border-radius: 12px;
-    \\    font: inherit; font-size: 15px; font-weight: 600;
-    \\    color: #fff; cursor: pointer;
-    \\    background: linear-gradient(135deg, var(--violet), #3b82f6 55%, var(--cyan));
-    \\    box-shadow: 0 8px 24px rgba(90, 90, 255, 0.35);
-    \\    transition: transform 0.15s, filter 0.15s, opacity 0.15s;
-    \\  }
-    \\  button#send:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.1); }
-    \\  button#send:active:not(:disabled) { transform: translateY(0); }
-    \\  button#send:disabled { opacity: 0.55; cursor: default; }
-    \\  @media (max-width: 560px) {
-    \\    .app { padding: 10px; gap: 10px; }
-    \\    .msg { max-width: 90%; }
-    \\    .badge { display: none; }
-    \\  }
+    \\  body { margin: 0; font: 15px/1.55 system-ui, sans-serif; background: #0e1116; color: #e6e9ef; }
+    \\  main { max-width: 760px; height: 100vh; height: 100dvh; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    \\  header { display: flex; align-items: baseline; gap: 8px; }
+    \\  h1 { margin: 0; font-size: 16px; }
+    \\  header span { color: #8a93a6; font-size: 12px; }
+    \\  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding: 4px 0; }
+    \\  .user { align-self: flex-end; max-width: 85%; background: #1f2937; padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; }
+    \\  .bot { white-space: pre-wrap; }
+    \\  .meta { margin-top: 4px; font-size: 12px; color: #7c8598; }
+    \\  form { display: flex; gap: 8px; }
+    \\  input { flex: 1; min-width: 0; padding: 10px 12px; border-radius: 8px; border: 1px solid #2a3140; background: #141922; color: inherit; font: inherit; }
+    \\  input:focus { outline: 1px solid #5b8cff; }
+    \\  button { padding: 10px 16px; border: 0; border-radius: 8px; background: #3b6ef5; color: #fff; font: inherit; cursor: pointer; }
+    \\  button:disabled { opacity: .5; cursor: default; }
     \\</style>
     \\</head>
     \\<body>
-    \\<div class="app">
-    \\  <header>
-    \\    <div class="logo">gx</div>
-    \\    <div class="titles">
-    \\      <h1><span>gx_ai</span> local chat</h1>
-    \\      <span class="hint">Hand-written science and general facts. No internet.</span>
-    \\    </div>
-    \\    <span class="badge">local · offline</span>
-    \\  </header>
-    \\  <div class="chat">
-    \\    <div id="log"><div class="msg bot">Hello! Ask me a simple science or general question.</div></div>
-    \\    <div class="chips" id="chips">
-    \\      <button class="chip" type="button">Why is the sky blue?</button>
-    \\      <button class="chip" type="button">What is DNA?</button>
-    \\      <button class="chip" type="button">What is gravity?</button>
-    \\      <button class="chip" type="button">How many planets are in the solar system?</button>
-    \\    </div>
-    \\    <form id="form">
-    \\      <input id="q" autocomplete="off" placeholder="Ask a question..." autofocus>
-    \\      <button id="send" type="submit">Send</button>
-    \\    </form>
+    \\<main>
+    \\  <header><h1>gx_ai</h1><span>local chat · gx_ai-local</span></header>
+    \\  <div id="log">
+    \\    <div class="bot">Hello! Ask me a simple science or general question.</div>
     \\  </div>
-    \\</div>
+    \\  <form id="form">
+    \\    <input id="q" autocomplete="off" placeholder="Message gx_ai..." autofocus>
+    \\    <button id="send" type="submit">Send</button>
+    \\  </form>
+    \\</main>
     \\<script>
     \\const log = document.getElementById('log');
     \\const form = document.getElementById('form');
     \\const input = document.getElementById('q');
     \\const send = document.getElementById('send');
-    \\const chips = document.getElementById('chips');
-    \\function add(role, text) {
+    \\function add(cls, text) {
     \\  const el = document.createElement('div');
-    \\  el.className = 'msg ' + role;
+    \\  el.className = cls;
     \\  el.textContent = text;
     \\  log.appendChild(el);
     \\  log.scrollTop = log.scrollHeight;
     \\  return el;
     \\}
-    \\function showTyping() {
-    \\  const el = document.createElement('div');
-    \\  el.className = 'msg bot typing';
-    \\  el.innerHTML = '<i></i><i></i><i></i>';
-    \\  log.appendChild(el);
-    \\  log.scrollTop = log.scrollHeight;
-    \\  return el;
-    \\}
-    \\async function ask(question) {
+    \\form.addEventListener('submit', async (event) => {
+    \\  event.preventDefault();
+    \\  const question = input.value.trim();
+    \\  if (!question) return;
+    \\  input.value = '';
     \\  add('user', question);
     \\  send.disabled = true;
-    \\  const typing = showTyping();
     \\  try {
     \\    const res = await fetch('/v1/chat/completions', {
     \\      method: 'POST',
@@ -595,27 +414,21 @@ const chat_page =
     \\    });
     \\    const data = await res.json();
     \\    const text = data.choices?.[0]?.message?.content || data.error?.message || 'No answer.';
-    \\    typing.remove();
-    \\    add('bot', text);
+    \\    const el = add('bot', text);
+    \\    if (data.timings) {
+    \\      const meta = document.createElement('div');
+    \\      meta.className = 'meta';
+    \\      meta.textContent = data.usage.prompt_tokens + ' in · ' + data.usage.completion_tokens + ' out · '
+    \\        + data.timings.answer_ms.toFixed(2) + ' ms · '
+    \\        + data.timings.tokens_per_second.toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' tok/s';
+    \\      el.appendChild(meta);
+    \\    }
     \\  } catch (err) {
-    \\    typing.remove();
     \\    add('bot', 'Request failed: ' + err);
     \\  } finally {
     \\    send.disabled = false;
     \\    input.focus();
     \\  }
-    \\}
-    \\form.addEventListener('submit', (event) => {
-    \\  event.preventDefault();
-    \\  const question = input.value.trim();
-    \\  if (!question) return;
-    \\  input.value = '';
-    \\  ask(question);
-    \\});
-    \\chips.addEventListener('click', (event) => {
-    \\  const chip = event.target.closest('.chip');
-    \\  if (!chip || send.disabled) return;
-    \\  ask(chip.textContent.trim());
     \\});
     \\</script>
     \\</body>
@@ -650,7 +463,7 @@ test "chat response is valid JSON with escaped answer" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const json = try buildChatResponse(arena, "gx_ai-local", "Say \"hi\"\nnow");
+    const json = try buildChatResponse(arena, "gx_ai-local", "Say \"hi\"\nnow", 4, 10, 2_000_000);
     try std.testing.expect(std.mem.find(u8, json, "\\\"hi\\\"\\nnow") != null);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, arena, json, .{});
@@ -658,4 +471,11 @@ test "chat response is valid JSON with escaped answer" {
     const choices = parsed.value.object.get("choices").?;
     const message = choices.array.items[0].object.get("message").?;
     try std.testing.expectEqualStrings("Say \"hi\"\nnow", message.object.get("content").?.string);
+
+    const usage = parsed.value.object.get("usage").?;
+    try std.testing.expectEqual(@as(i64, 4), usage.object.get("prompt_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 10), usage.object.get("completion_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 14), usage.object.get("total_tokens").?.integer);
+    const timings = parsed.value.object.get("timings").?;
+    try std.testing.expect(timings.object.get("tokens_per_second").?.float > 0);
 }
