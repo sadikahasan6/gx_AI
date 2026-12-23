@@ -6,9 +6,10 @@ const train = gx_ai.train;
 const init_cmd = gx_ai.init_cmd;
 const lm_cmd = gx_ai.lm_cmd;
 
-pub const version = "0.0.1";
+pub const version = "0.0.2";
 const install_sh_url = "https://codeberg.org/sadikahasan6/gx_AI/raw/branch/main/install.sh";
 const install_ps1_url = "https://codeberg.org/sadikahasan6/gx_AI/raw/branch/main/install.ps1";
+const version_url = "https://sadikahasan6.codeberg.page/gx_ai/version";
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
@@ -44,18 +45,70 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn runUpgrade(init: std.process.Init, _: std.mem.Allocator) !void {
+fn runUpgrade(init: std.process.Init, allocator: std.mem.Allocator) !void {
+    const latest_raw = fetchLatestVersion(init, allocator) catch {
+        std.debug.print("Cannot check latest version.\nRun manually:\n  curl -fsSL {s} | sh\n", .{install_sh_url});
+        return;
+    };
+    defer allocator.free(latest_raw);
+    const latest = std.mem.trim(u8, latest_raw, " \t\r\n");
+
+    if (latest.len > 0 and std.mem.eql(u8, latest, version)) {
+        std.debug.print("gx_ai v{s} is already the latest version.\n", .{version});
+        return;
+    }
+    if (latest.len > 0) {
+        std.debug.print("Update available: v{s} -> v{s}\n", .{ version, latest });
+    } else {
+        std.debug.print("Upgrading gx_ai...\n", .{});
+    }
+
     if (builtin.os.tag == .windows) {
         std.debug.print("Run this in PowerShell to upgrade:\n  irm {s} | iex\n", .{install_ps1_url});
         return;
     }
 
-    std.debug.print("Upgrading gx_ai...\n", .{});
-    const err = std.process.replace(init.io, .{
-        .argv = &.{ "sh", "-c", "curl -fsSL " ++ install_sh_url ++ " | sh" },
-    });
+    const cmd = "curl -fsSL " ++ install_sh_url ++ " | sh";
+    const err = std.process.replace(init.io, .{ .argv = &.{ "sh", "-c", cmd } });
     std.debug.print("Upgrade failed: {s}\nRun manually:\n  curl -fsSL {s} | sh\n", .{ @errorName(err), install_sh_url });
     return error.UpgradeFailed;
+}
+
+fn fetchLatestVersion(init: std.process.Init, allocator: std.mem.Allocator) ![]u8 {
+    if (builtin.os.tag == .windows) {
+        const script = try std.fmt.allocPrint(allocator,
+            "$r = Invoke-WebRequest -UseBasicParsing -Uri '{s}'; $c = $r.Content; if ($c -is [byte[]]) {{ [System.Text.Encoding]::UTF8.GetString($c) }} else {{ $c }}",
+            .{version_url});
+        defer allocator.free(script);
+        const result = try std.process.run(allocator, init.io, .{ .argv = &.{ "powershell", "-NoProfile", "-Command", script } });
+        defer allocator.free(result.stderr);
+        switch (result.term) {
+            .exited => |code| if (code != 0) {
+                allocator.free(result.stdout);
+                return error.VersionFetchFailed;
+            },
+            else => {
+                allocator.free(result.stdout);
+                return error.VersionFetchFailed;
+            },
+        }
+        return result.stdout;
+    }
+
+    const result = std.process.run(allocator, init.io, .{ .argv = &.{ "curl", "-fsSL", version_url } }) catch
+        try std.process.run(allocator, init.io, .{ .argv = &.{ "wget", "-qO-", version_url } });
+    defer allocator.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code != 0) {
+            allocator.free(result.stdout);
+            return error.VersionFetchFailed;
+        },
+        else => {
+            allocator.free(result.stdout);
+            return error.VersionFetchFailed;
+        },
+    }
+    return result.stdout;
 }
 
 fn printUsage() void {

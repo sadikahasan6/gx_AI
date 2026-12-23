@@ -13,6 +13,9 @@ trap cleanup EXIT
 git clone --branch pages --depth 1 git@codeberg.org:sadikahasan6/gx_AI.git "$TMP/pages"
 mkdir -p "$TMP/pages/dist"
 cp -f dist/* "$TMP/pages/dist/"
+# publish version for `gx_ai upgrade` checks
+VERSION=$(grep -oP 'pub const version = "\K[^"]+' src/main.zig | head -1)
+printf '%s\n' "$VERSION" > "$TMP/pages/version"
 # keep the install page
 if [ -f "$TMP/pages/index.html" ]; then
   echo "Keeping existing pages/index.html"
