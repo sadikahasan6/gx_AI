@@ -631,7 +631,7 @@ fn handleRequest(
         const sp = sessionFileAlloc(arena, dir, id) catch { try sendError(request, arena, .internal_server_error, "Could not create session."); return; };
         writeFile(io, dir, sp, "[]\n") catch {};
         setCurrentSession(arena, io, dir, id) catch {};
-        upsertSessionIndex(arena, io, dir, id, "New chat") catch {};
+        // don't add to sidebar until first message is sent
         try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
         return;
     }
