@@ -542,99 +542,109 @@ const chat_page =
     \\</script>
     \\<style>
     \\  :root {
-    \\    --bg: #fbfbfb;
+    \\    --bg: #fcfcfc;
     \\    --surface: #ffffff;
-    \\    --text: #1a1a1a;
-    \\    --muted: #6b7280;
-    \\    --line: #e5e7eb;
-    \\    --soft: #f3f4f6;
-    \\    --accent: #111827;
+    \\    --surface-2: #f5f5f5;
+    \\    --text: #171717;
+    \\    --muted: #737373;
+    \\    --line: #e5e5e5;
+    \\    --soft: #f2f2f2;
+    \\    --user-bubble: rgba(0,0,0,0.05);
+    \\    --accent: #171717;
+    \\    --accent-fg: #fff;
     \\  }
     \\  html.dark {
-    \\    --bg: #161616;
-    \\    --surface: #1e1e1e;
+    \\    --bg: #171717;
+    \\    --surface: #212121;
+    \\    --surface-2: #262626;
     \\    --text: #ececec;
-    \\    --muted: #9ca3af;
-    \\    --line: #2e2e2e;
-    \\    --soft: #252525;
-    \\    --accent: #f3f4f6;
+    \\    --muted: #a3a3a3;
+    \\    --line: #333333;
+    \\    --soft: #2a2a2a;
+    \\    --user-bubble: rgba(255,255,255,0.08);
+    \\    --accent: #f5f5f5;
+    \\    --accent-fg: #171717;
     \\  }
     \\  * { box-sizing: border-box; }
     \\  html, body { height: 100%; }
-    \\  body { margin: 0; font: 14px/1.6 ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+    \\  body { margin: 0; font: 15px/1.7 ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; }
     \\  ::-webkit-scrollbar { width: 10px; height: 10px; }
     \\  ::-webkit-scrollbar-track { background: transparent; }
-    \\  ::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
-    \\  ::-webkit-scrollbar-thumb:hover { background: #9ca3af; }
+    \\  ::-webkit-scrollbar-thumb { background: #d4d4d4; border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
+    \\  ::-webkit-scrollbar-thumb:hover { background: #a3a3a3; }
     \\  html.dark ::-webkit-scrollbar-thumb { background: #444; border: 2px solid transparent; background-clip: padding-box; }
-    \\  * { scrollbar-width: thin; scrollbar-color: #9ca3af transparent; }
+    \\  html.dark ::-webkit-scrollbar-thumb:hover { background: #666; }
+    \\  * { scrollbar-width: thin; scrollbar-color: #a3a3a3 transparent; }
     \\
     \\  .app { min-height: 100vh; display: flex; flex-direction: column; }
     \\  .topbar {
     \\    height: 56px; display: flex; align-items: center; justify-content: space-between;
-    \\    padding: 0 16px; border-bottom: 1px solid transparent;
+    \\    padding: 0 16px; position: sticky; top: 0; background: color-mix(in srgb, var(--bg) 88%, transparent);
+    \\    backdrop-filter: blur(10px); z-index: 10;
     \\  }
-    \\  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; }
+    \\  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; color: var(--text); }
     \\  .logo-img { height: 26px; width: auto; display: block; }
     \\  html.dark .logo-img { filter: brightness(1.15) saturate(0.9); }
-    \\  .actions { display: flex; align-items: center; gap: 6px; }
+    \\  .actions { display: flex; align-items: center; gap: 4px; }
     \\  .icon-btn {
     \\    width: 36px; height: 36px; border: 0; background: transparent; color: var(--muted);
-    \\    border-radius: 8px; cursor: pointer; display: inline-grid; place-items: center;
+    \\    border-radius: 10px; cursor: pointer; display: inline-grid; place-items: center; transition: background .15s, color .15s;
     \\  }
     \\  .icon-btn:hover { background: var(--soft); color: var(--text); }
     \\
-    \\  .main { flex: 1; display: flex; flex-direction: column; width: 100%; max-width: 900px; margin: 0 auto; padding: 0 20px; min-height: 0; }
-    \\  #log { flex: 1; overflow-y: auto; padding: 20px 0 24px; display: flex; flex-direction: column; gap: 24px; }
+    \\  .main { flex: 1; display: flex; flex-direction: column; width: 100%; max-width: 52rem; margin: 0 auto; padding: 0 20px; min-height: 0; }
+    \\  #log { flex: 1; overflow-y: auto; padding: 24px 0 24px; display: flex; flex-direction: column; gap: 28px; }
     \\
-    \\  .empty { margin: auto; text-align: center; padding: 40px 20px 60px; }
-    \\  .empty h1 { margin: 0; font-size: 32px; font-weight: 600; letter-spacing: -0.02em; }
-    \\  .empty p { margin: 10px 0 0; color: var(--muted); font-size: 15px; }
+    \\  .empty { margin: auto; text-align: center; padding: 48px 20px 72px; }
+    \\  .empty h1 { margin: 0; font-size: 34px; font-weight: 600; letter-spacing: -0.02em; color: var(--text); }
+    \\  .empty p { margin: 10px 0 0; color: var(--muted); font-size: 16px; }
     \\  .suggestions { margin-top: 28px; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
     \\  .suggestion {
-    \\    border: 1px solid var(--line); background: var(--surface); color: var(--text);
-    \\    padding: 10px 14px; border-radius: 999px; font: inherit; font-size: 13px; cursor: pointer;
+    \\    border: 1px solid var(--line); background: transparent; color: var(--text);
+    \\    padding: 10px 14px; border-radius: 999px; font: inherit; font-size: 13px; cursor: pointer; transition: background .15s;
     \\  }
     \\  .suggestion:hover { background: var(--soft); }
     \\
     \\  .msg { display: flex; flex-direction: column; }
     \\  .msg.user { align-items: flex-end; }
     \\  .msg.bot { align-items: flex-start; }
-    \\  .bubble { max-width: min(760px, 92%); white-space: pre-wrap; word-wrap: break-word; font-size: 15px; line-height: 1.75; }
+    \\  .bubble { max-width: min(48rem, 92%); white-space: pre-wrap; word-wrap: break-word; font-size: 15px; line-height: 1.75; }
     \\  .msg.user .bubble {
-    \\    background: var(--soft); padding: 10px 15px; border-radius: 16px;
+    \\    background: var(--user-bubble); padding: 10px 16px; border-radius: 18px; color: var(--text);
     \\  }
-    \\  .msg.bot .bubble { padding: 0 2px; }
+    \\  .msg.bot .bubble { padding: 0 2px; color: var(--text); }
     \\  .meta { margin-top: 10px; font-size: 12px; color: var(--muted); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
     \\  .copy-msg { border: 0; background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px; padding: 0; }
-    \\  .copy-msg:hover { color: var(--text); }
+    \\  .copy-msg:hover { color: var(--text); text-decoration: underline; }
     \\
-    \\  .composer-wrap { padding: 8px 20px 24px; position: sticky; bottom: 0; background: linear-gradient(to top, var(--bg) 75%, transparent); }
+    \\  .composer-wrap { padding: 10px 20px 24px; position: sticky; bottom: 0; background: linear-gradient(to top, var(--bg) 72%, transparent); }
     \\  .composer {
-    \\    max-width: 860px; margin: 0 auto; background: var(--surface); border: 1px solid var(--line);
-    \\    border-radius: 24px; box-shadow: 0 1px 2px rgba(0,0,0,.03);
+    \\    max-width: 52rem; margin: 0 auto; background: var(--surface); border: 1px solid var(--line);
+    \\    border-radius: 24px; box-shadow: 0 1px 2px rgba(0,0,0,.04); transition: border-color .15s, box-shadow .15s;
     \\  }
+    \\  .composer:focus-within { border-color: color-mix(in srgb, var(--muted) 35%, var(--line)); box-shadow: 0 2px 8px rgba(0,0,0,.06); }
     \\  .composer form { padding: 14px 14px 10px 18px; }
     \\  #q {
     \\    width: 100%; min-width: 0; border: 0; outline: none; resize: none; background: transparent; color: var(--text);
-    \\    font: inherit; font-size: 15px; line-height: 1.5; min-height: 24px; max-height: 180px; padding: 0;
+    \\    font: inherit; font-size: 15px; line-height: 1.6; min-height: 24px; max-height: 200px; padding: 2px 0;
     \\  }
     \\  #q::placeholder { color: #9ca3af; }
     \\  .composer-bar {
     \\    display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px;
     \\  }
-    \\  .left-tools { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+    \\  .left-tools { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; min-width: 0; }
     \\  .model-chip {
-    \\    display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 8px;
-    \\    color: var(--muted); font-size: 13px;
+    \\    display: inline-flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 8px;
+    \\    color: var(--muted); font-size: 13px; white-space: nowrap;
     \\  }
     \\  .send {
-    \\    width: 34px; height: 34px; border: 0; border-radius: 10px; background: var(--accent); color: var(--bg);
-    \\    cursor: pointer; display: grid; place-items: center; flex: 0 0 34px;
+    \\    width: 34px; height: 34px; border: 0; border-radius: 999px; background: var(--accent); color: var(--accent-fg);
+    \\    cursor: pointer; display: grid; place-items: center; flex: 0 0 34px; transition: opacity .15s, transform .05s;
     \\  }
-    \\  .send:hover { opacity: .9; }
-    \\  .send:disabled { opacity: .4; cursor: default; }
-    \\  .footnote { max-width: 860px; margin: 10px auto 0; text-align: center; font-size: 12px; color: var(--muted); }
+    \\  .send:hover { opacity: .88; }
+    \\  .send:active { transform: scale(.97); }
+    \\  .send:disabled { opacity: .35; cursor: default; }
+    \\  .footnote { max-width: 52rem; margin: 10px auto 0; text-align: center; font-size: 12px; color: var(--muted); }
     \\
     \\  @media (max-width: 640px) {
     \\    .main, .composer-wrap { padding-left: 14px; padding-right: 14px; }
@@ -682,7 +692,7 @@ const chat_page =
     \\        <div class="composer-bar">
     \\          <div class="left-tools">
     \\            <span class="model-chip">
-    \\              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+    \\              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
     \\              gx_ai-local
     \\            </span>
     \\          </div>
@@ -728,7 +738,6 @@ const chat_page =
     \\  const msg = document.createElement('div');
     \\  msg.className = 'msg ' + role;
     \\
-    \\
     \\  const bubble = document.createElement('div');
     \\  bubble.className = 'bubble';
     \\  const content = document.createElement('div');
@@ -764,7 +773,7 @@ const chat_page =
     \\
     \\function autoGrow() {
     \\  input.style.height = 'auto';
-    \\  input.style.height = Math.min(input.scrollHeight, 180) + 'px';
+    \\  input.style.height = Math.min(input.scrollHeight, 200) + 'px';
     \\}
     \\input.addEventListener('input', autoGrow);
     \\input.addEventListener('keydown', (e) => {
