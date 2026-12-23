@@ -46,9 +46,45 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     const data_path = try std.fmt.allocPrint(allocator, "data/{s}.json", .{safe});
     try writeFileIfMissing(io, data_path, sample);
 
+    // README with train/run commands
+    const readme = try std.fmt.allocPrint(allocator,
+        \\# {s}
+        \\
+        \\Local gx_ai project.
+        \\
+        \\## Train
+        \\
+        \\```sh
+        \\gx_ai train --data data --out models/{s}.model
+        \\```
+        \\
+        \\## Run
+        \\
+        \\```sh
+        \\gx_ai serve --model models/{s}.model
+        \\```
+        \\
+        \\The web UI is served at the host/port configured in `.env` (default http://127.0.0.1:8080).
+        \\
+        \\## Add your own data
+        \\
+        \\Put JSON files in `data/` (many files are allowed):
+        \\
+        \\```json
+        \\[
+        \\  {{"q": "Your question", "a": "Your answer"}}
+        \\]
+        \\```
+        \\
+        \\Then retrain with the command above.
+        \\
+    , .{ name, safe, safe });
+    try writeFileIfMissing(io, "README.md", readme);
+
     std.debug.print("Initialized gx_ai project.\n", .{});
     std.debug.print("  .env\n", .{});
     std.debug.print("  {s}\n", .{data_path});
+    std.debug.print("  README.md\n", .{});
     std.debug.print("  models/\n", .{});
     std.debug.print("\nNext:\n  gx_ai train --data data --out models/{s}.model\n  gx_ai serve --model models/{s}.model\n", .{ safe, safe });
 }
