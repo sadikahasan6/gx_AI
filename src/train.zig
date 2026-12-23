@@ -1,5 +1,5 @@
 //! Trainer for the local QA model.
-//! Reads training data from JSON files and saves a separate .model file.
+//! Reads training data from JSON, JSONL, TXT or CSV files and saves a separate .model file.
 
 const std = @import("std");
 const qa = @import("qa.zig");
@@ -37,25 +37,28 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var facts = std.ArrayList(qa.Fact).empty;
     defer facts.deinit(allocator);
 
-    var loaded_external = false;
     if (data_path) |p| {
         try loadPath(allocator, io, p, &facts);
-        loaded_external = true;
     } else {
         // default: use ./data if present, else built-in facts
         std.Io.Dir.cwd().access(io, default_data_dir, .{}) catch {
             std.debug.print("No --data given and no ./{s} dir found; using built-in facts ({d}).\n", .{ default_data_dir, default_facts.len });
             for (default_facts) |f| try facts.append(allocator, f);
-            loaded_external = false;
+            try dedupeFacts(allocator, &facts);
             try trainAndSave(allocator, io, facts.items, out_path);
             return;
         };
         try loadPath(allocator, io, default_data_dir, &facts);
-        loaded_external = true;
     }
 
     if (facts.items.len == 0) {
-        std.debug.print("No training facts found. Add JSON files to {s}/ or pass --data.\n", .{data_path orelse default_data_dir});
+        std.debug.print("No training facts found. Add data files to {s}/ or pass --data.\n", .{data_path orelse default_data_dir});
+        return error.NoFacts;
+    }
+
+    try dedupeFacts(allocator, &facts);
+    if (facts.items.len == 0) {
+        std.debug.print("No training facts left after deduplication.\n", .{});
         return error.NoFacts;
     }
 
@@ -90,11 +93,34 @@ fn trainAndSave(allocator: std.mem.Allocator, io: std.Io, facts: []const qa.Fact
     std.debug.print("Training accuracy: {d}/{d}. Saved model to {s}\n", .{ correct, facts.len, out_path });
 }
 
+const Stats = struct {
+    files: usize = 0,
+    added: usize = 0,
+    skipped: usize = 0,
+};
+
+const Format = enum { json, jsonl, txt, csv };
+
+fn formatOf(path: []const u8) ?Format {
+    const ext = std.fs.path.extension(path);
+    if (std.mem.eql(u8, ext, ".json")) return .json;
+    if (std.mem.eql(u8, ext, ".jsonl") or std.mem.eql(u8, ext, ".ndjson")) return .jsonl;
+    if (std.mem.eql(u8, ext, ".txt")) return .txt;
+    if (std.mem.eql(u8, ext, ".csv")) return .csv;
+    return null;
+}
+
 pub fn loadPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact)) !void {
+    var stats = Stats{};
+    try loadPathStats(allocator, io, path, facts, &stats);
+    std.debug.print("Parsed {d} facts from {d} file(s) ({d} skipped).\n", .{ stats.added, stats.files, stats.skipped });
+}
+
+fn loadPathStats(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact), stats: *Stats) !void {
     // Try as directory first.
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch {
         // Not a dir: treat as file.
-        try loadJsonFile(allocator, io, path, facts);
+        try loadFile(allocator, io, path, facts, stats);
         return;
     };
     defer dir.close(io);
@@ -108,7 +134,7 @@ pub fn loadPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, fact
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+        if (formatOf(entry.name) == null) continue;
         try names.append(allocator, try allocator.dupe(u8, entry.name));
     }
 
@@ -121,50 +147,270 @@ pub fn loadPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, fact
     for (names.items) |name| {
         const full = try std.fs.path.join(allocator, &.{ path, name });
         defer allocator.free(full);
-        try loadJsonFile(allocator, io, full, facts);
+        try loadFile(allocator, io, full, facts, stats);
     }
 }
 
-fn loadJsonFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact)) !void {
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024)) catch |err| {
+fn loadFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact), stats: *Stats) !void {
+    const format = formatOf(path) orelse {
+        std.debug.print("Skipping unsupported file: {s} (use .json, .jsonl, .txt or .csv)\n", .{path});
+        stats.skipped += 1;
+        return;
+    };
+    stats.files += 1;
+    switch (format) {
+        .json => try loadJsonFile(allocator, io, path, facts, stats),
+        .jsonl => try loadJsonlFile(allocator, io, path, facts, stats),
+        .txt => try loadTxtFile(allocator, io, path, facts, stats),
+        .csv => try loadCsvFile(allocator, io, path, facts, stats),
+    }
+}
+
+fn readData(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024)) catch |err| {
         std.debug.print("Could not read {s}: {s}\n", .{ path, @errorName(err) });
         return err;
     };
+}
+
+fn addFact(allocator: std.mem.Allocator, facts: *std.ArrayList(qa.Fact), q: []const u8, a: []const u8) !bool {
+    const tq = std.mem.trim(u8, q, " \t\r\n");
+    const ta = std.mem.trim(u8, a, " \t\r\n");
+    if (tq.len == 0 or ta.len == 0) return false;
+    try facts.append(allocator, .{
+        .q = try allocator.dupe(u8, tq),
+        .a = try allocator.dupe(u8, ta),
+    });
+    return true;
+}
+
+fn loadJsonFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact), stats: *Stats) !void {
+    const data = try readData(allocator, io, path);
     defer allocator.free(data);
 
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch |err| {
-        std.debug.print("Invalid JSON in {s}: {s}\n", .{ path, @errorName(err) });
-        return err;
+        std.debug.print("{s}: invalid JSON: {s}\n", .{ path, @errorName(err) });
+        stats.skipped += 1;
+        return;
     };
     defer parsed.deinit();
 
     switch (parsed.value) {
         .array => |arr| {
-            for (arr.items) |item| {
-                try appendFactFromValue(allocator, item, facts);
+            for (arr.items, 0..) |item, idx| {
+                if (try addFactFromValue(allocator, item, facts)) {
+                    stats.added += 1;
+                } else {
+                    std.debug.print("{s}: entry {d}: skipped (expected {{\"q\": \"...\", \"a\": \"...\"}})\n", .{ path, idx });
+                    stats.skipped += 1;
+                }
             }
         },
         .object => {
             // allow {"facts":[...]}
             if (parsed.value.object.get("facts")) |v| {
                 if (v == .array) {
-                    for (v.array.items) |item| try appendFactFromValue(allocator, item, facts);
+                    for (v.array.items, 0..) |item, idx| {
+                        if (try addFactFromValue(allocator, item, facts)) {
+                            stats.added += 1;
+                        } else {
+                            std.debug.print("{s}: facts[{d}]: skipped (expected {{\"q\": \"...\", \"a\": \"...\"}})\n", .{ path, idx });
+                            stats.skipped += 1;
+                        }
+                    }
+                    return;
                 }
             }
+            std.debug.print("{s}: expected a JSON array or {{\"facts\": [...]}}\n", .{path});
+            stats.skipped += 1;
         },
-        else => return error.InvalidFactsFormat,
+        else => {
+            std.debug.print("{s}: expected a JSON array or {{\"facts\": [...]}}\n", .{path});
+            stats.skipped += 1;
+        },
     }
 }
 
-fn appendFactFromValue(allocator: std.mem.Allocator, item: std.json.Value, facts: *std.ArrayList(qa.Fact)) !void {
-    if (item != .object) return;
+fn loadJsonlFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact), stats: *Stats) !void {
+    const data = try readData(allocator, io, path);
+    defer allocator.free(data);
+
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    var line_no: usize = 0;
+    while (lines.next()) |raw| {
+        line_no += 1;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
+            std.debug.print("{s}:{d}: invalid JSON, skipped\n", .{ path, line_no });
+            stats.skipped += 1;
+            continue;
+        };
+        defer parsed.deinit();
+        if (try addFactFromValue(allocator, parsed.value, facts)) {
+            stats.added += 1;
+        } else {
+            std.debug.print("{s}:{d}: skipped (expected {{\"q\": \"...\", \"a\": \"...\"}})\n", .{ path, line_no });
+            stats.skipped += 1;
+        }
+    }
+}
+
+fn loadTxtFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact), stats: *Stats) !void {
+    const data = try readData(allocator, io, path);
+    defer allocator.free(data);
+
+    var question: ?[]const u8 = null;
+    var q_line: usize = 0;
+    var answer: std.ArrayList(u8) = .empty;
+    defer answer.deinit(allocator);
+
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    var line_no: usize = 0;
+    while (lines.next()) |raw| {
+        line_no += 1;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) {
+            if (question != null) {
+                if (try addFact(allocator, facts, question.?, answer.items)) {
+                    stats.added += 1;
+                } else {
+                    std.debug.print("{s}:{d}: question without answer, skipped\n", .{ path, q_line });
+                    stats.skipped += 1;
+                }
+                question = null;
+                answer.clearRetainingCapacity();
+            }
+            continue;
+        }
+        if (std.ascii.startsWithIgnoreCase(line, "Q:")) {
+            if (question != null) {
+                if (try addFact(allocator, facts, question.?, answer.items)) {
+                    stats.added += 1;
+                } else {
+                    std.debug.print("{s}:{d}: question without answer, skipped\n", .{ path, q_line });
+                    stats.skipped += 1;
+                }
+                answer.clearRetainingCapacity();
+            }
+            question = std.mem.trim(u8, line[2..], " \t");
+            q_line = line_no;
+        } else if (std.ascii.startsWithIgnoreCase(line, "A:")) {
+            if (question == null) {
+                std.debug.print("{s}:{d}: answer without question, skipped\n", .{ path, line_no });
+                stats.skipped += 1;
+                continue;
+            }
+            if (answer.items.len > 0) try answer.append(allocator, ' ');
+            try answer.appendSlice(allocator, std.mem.trim(u8, line[2..], " \t"));
+        } else if (std.mem.indexOf(u8, line, "=>")) |sep| {
+            // one-line "question => answer"
+            if (try addFact(allocator, facts, line[0..sep], line[sep + 2 ..])) {
+                stats.added += 1;
+            } else {
+                std.debug.print("{s}:{d}: skipped (empty question or answer)\n", .{ path, line_no });
+                stats.skipped += 1;
+            }
+        } else if (question != null) {
+            // continuation of a multi-line answer
+            if (answer.items.len > 0) try answer.append(allocator, ' ');
+            try answer.appendSlice(allocator, line);
+        } else {
+            std.debug.print("{s}:{d}: skipped (expected \"Q: ...\" / \"A: ...\" or \"question => answer\")\n", .{ path, line_no });
+            stats.skipped += 1;
+        }
+    }
+    if (question != null) {
+        if (try addFact(allocator, facts, question.?, answer.items)) {
+            stats.added += 1;
+        } else {
+            std.debug.print("{s}:{d}: question without answer, skipped\n", .{ path, q_line });
+            stats.skipped += 1;
+        }
+    }
+}
+
+fn loadCsvFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact), stats: *Stats) !void {
+    const data = try readData(allocator, io, path);
+    defer allocator.free(data);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const tmp = arena_state.allocator();
+
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    var line_no: usize = 0;
+    var saw_header = false;
+    while (lines.next()) |raw| {
+        line_no += 1;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        _ = arena_state.reset(.retain_capacity);
+        var fields: std.ArrayList([]const u8) = .empty;
+        parseCsvLine(tmp, line, &fields) catch {
+            std.debug.print("{s}:{d}: invalid CSV, skipped\n", .{ path, line_no });
+            stats.skipped += 1;
+            continue;
+        };
+        if (fields.items.len < 2) {
+            std.debug.print("{s}:{d}: expected at least 2 columns (question, answer), skipped\n", .{ path, line_no });
+            stats.skipped += 1;
+            continue;
+        }
+        if (!saw_header) {
+            saw_header = true;
+            const f0 = fields.items[0];
+            if (std.ascii.eqlIgnoreCase(f0, "q") or std.ascii.eqlIgnoreCase(f0, "question")) continue;
+        }
+        if (try addFact(allocator, facts, fields.items[0], fields.items[1])) {
+            stats.added += 1;
+        } else {
+            std.debug.print("{s}:{d}: skipped (empty question or answer)\n", .{ path, line_no });
+            stats.skipped += 1;
+        }
+    }
+}
+
+fn parseCsvLine(allocator: std.mem.Allocator, line: []const u8, fields: *std.ArrayList([]const u8)) !void {
+    var i: usize = 0;
+    while (i <= line.len) {
+        // skip leading spaces
+        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+        if (i < line.len and line[i] == '"') {
+            i += 1;
+            var buf: std.ArrayList(u8) = .empty;
+            while (i < line.len) : (i += 1) {
+                if (line[i] == '"') {
+                    if (i + 1 < line.len and line[i + 1] == '"') {
+                        try buf.append(allocator, '"');
+                        i += 1;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    try buf.append(allocator, line[i]);
+                }
+            }
+            try fields.append(allocator, buf.items);
+            // skip until comma
+            while (i < line.len and line[i] != ',') : (i += 1) {}
+        } else {
+            const start = i;
+            while (i < line.len and line[i] != ',') : (i += 1) {}
+            try fields.append(allocator, std.mem.trim(u8, line[start..i], " \t"));
+        }
+        if (i >= line.len) break;
+        i += 1; // skip comma
+    }
+}
+
+fn addFactFromValue(allocator: std.mem.Allocator, item: std.json.Value, facts: *std.ArrayList(qa.Fact)) !bool {
+    if (item != .object) return false;
     const obj = item.object;
-    const q = getString(obj, "q") orelse getString(obj, "question") orelse return;
-    const a = getString(obj, "a") orelse getString(obj, "answer") orelse return;
-    try facts.append(allocator, .{
-        .q = try allocator.dupe(u8, q),
-        .a = try allocator.dupe(u8, a),
-    });
+    const q = getString(obj, "q") orelse getString(obj, "question") orelse return false;
+    const a = getString(obj, "a") orelse getString(obj, "answer") orelse return false;
+    return addFact(allocator, facts, q, a);
 }
 
 fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -173,6 +419,32 @@ fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
         .string => |s| s,
         else => null,
     };
+}
+
+fn dedupeFacts(allocator: std.mem.Allocator, facts: *std.ArrayList(qa.Fact)) !void {
+    var seen = std.StringHashMap([]const u8).init(allocator);
+    defer seen.deinit();
+
+    var out: usize = 0;
+    var duplicates: usize = 0;
+    var conflicts: usize = 0;
+    for (facts.items) |f| {
+        const gop = try seen.getOrPut(f.q);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = f.a;
+            facts.items[out] = f;
+            out += 1;
+        } else if (std.mem.eql(u8, gop.value_ptr.*, f.a)) {
+            duplicates += 1;
+        } else {
+            conflicts += 1;
+            std.debug.print("Warning: conflicting answers for \"{s}\":\n  kept:   {s}\n  ignored: {s}\n", .{ f.q, gop.value_ptr.*, f.a });
+        }
+    }
+    facts.shrinkRetainingCapacity(out);
+    if (duplicates > 0 or conflicts > 0) {
+        std.debug.print("Deduplicated: {d} duplicate(s) removed, {d} conflicting answer(s) ignored.\n", .{ duplicates, conflicts });
+    }
 }
 
 fn argError(msg: []const u8) error{InvalidArgument} {
@@ -186,13 +458,14 @@ fn printUsage() void {
         \\  gx_ai train [--data <file-or-dir>] [--out <model.model>]
         \\
         \\Options:
-        \\  --data <path>   JSON file or directory of .json files (default: ./data, fallback: built-in facts)
+        \\  --data <path>   Data file or directory (default: ./data, fallback: built-in facts)
         \\  --out <path>    Output model file (default: {s})
         \\
-        \\JSON format:
-        \\  [
-        \\    {{"q": "Question", "a": "Answer"}}
-        \\  ]
+        \\Supported formats:
+        \\  .json    [{{"q": "Question", "a": "Answer"}}] or {{"facts": [...]}}
+        \\  .jsonl   one {{"q": "...", "a": "..."}} per line
+        \\  .txt     "Q: question" / "A: answer" blocks, or "question => answer" lines
+        \\  .csv     question,answer (header optional; quoted fields supported)
         \\
     , .{default_model_path});
 }
