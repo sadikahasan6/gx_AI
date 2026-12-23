@@ -50,9 +50,37 @@ const facts = [_]Fact{
     .{ .q = "Why do stars twinkle", .a = "Moving air in Earth's atmosphere bends starlight, so stars seem to twinkle." },
     .{ .q = "What is sound", .a = "Sound is a wave of pressure that moves through air, water, or solid objects." },
     .{ .q = "What is a computer", .a = "A computer is a machine that stores and works on information by following sets of steps." },
+    .{ .q = "Why is the Sun hot", .a = "The Sun is hot because its huge gravity squeezes the gas inside it and starts nuclear fusion." },
+    .{ .q = "What is a star", .a = "A star is a huge ball of hot gas that makes its own light." },
+    .{ .q = "How old is the Earth", .a = "Earth is about 4.5 billion years old." },
+    .{ .q = "What is the largest planet", .a = "Jupiter is the largest planet in our solar system." },
+    .{ .q = "What is the smallest planet", .a = "Mercury is the smallest planet in our solar system." },
+    .{ .q = "Why does the sea look blue", .a = "Water takes in red light more than blue light, so deep sea water looks blue." },
+    .{ .q = "What is wind", .a = "Wind is air that moves from a place with high pressure to a place with low pressure." },
+    .{ .q = "How does rain form", .a = "Water vapor rises, cools, and forms drops in clouds. The drops fall as rain." },
+    .{ .q = "What is a cloud", .a = "A cloud is many tiny water drops or bits of ice floating in the air." },
+    .{ .q = "What is a volcano", .a = "A volcano is an opening in Earth's surface where hot rock and gas can come out." },
+    .{ .q = "What is an earthquake", .a = "An earthquake is a sudden shake of the ground caused by movement of rock below Earth." },
+    .{ .q = "What is a fossil", .a = "A fossil is the remains or mark of an old living thing kept in rock." },
+    .{ .q = "How do you stay safe in the sun", .a = "Wear a hat, stay in shade, and drink water so you do not get too hot." },
+    .{ .q = "What is the water cycle", .a = "Water moves from the sea to the air, forms clouds, falls as rain, and flows back to the sea." },
+    .{ .q = "How do you save energy", .a = "Turn off lights and devices when you do not use them." },
+    .{ .q = "What is a balanced diet", .a = "A balanced diet has fruits, vegetables, grains, protein, and some fat." },
+    .{ .q = "How much water should I drink", .a = "Drink water when you are thirsty, and drink more when you are hot or active." },
+    .{ .q = "What is a chemical reaction", .a = "A chemical reaction is a change where atoms join in new ways to make new substances." },
+    .{ .q = "What are the states of matter", .a = "Solid, liquid, and gas are the three common states of matter." },
+    .{ .q = "What is a rainbow", .a = "A rainbow forms when sunlight enters water drops and splits into colors." },
+    .{ .q = "Why do we dream", .a = "Dreams happen when the brain is active during sleep. The exact reason is not fully known." },
+    .{ .q = "What is a computer program", .a = "A computer program is a set of steps that tells a computer what to do." },
+    .{ .q = "What does AI mean", .a = "AI means artificial intelligence: computer systems that do tasks that usually need human thinking." },
+    .{ .q = "How can I learn faster", .a = "Practice a little each day, test yourself, and sleep well." },
+    .{ .q = "What is time", .a = "Time is the order in which events happen." },
+    .{ .q = "What is mass", .a = "Mass is the amount of matter in an object." },
+    .{ .q = "What is weight", .a = "Weight is the force of gravity on an object." },
+    .{ .q = "What is a gas", .a = "A gas is a state of matter with no fixed shape or fixed size." },
 };
 
-const feature_count = 256;
+const feature_count = 512;
 const class_count = facts.len;
 const train_epochs = 300;
 const learning_rate: f64 = 0.2;
