@@ -537,6 +537,9 @@ const chat_page =
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
     \\<title>gx_ai</title>
+    \\<script>
+    \\  (function(){try{var t=localStorage.getItem('gx_theme');var d=t?t==='dark':window.matchMedia('(prefers-color-scheme: dark)').matches;document.documentElement.classList.toggle('dark',d);}catch(e){}})();
+    \\</script>
     \\<style>
     \\  :root {
     \\    --bg: #f7f8fa;
@@ -551,8 +554,7 @@ const chat_page =
     \\    --user-text: #ffffff;
     \\    --shadow: 0 1px 2px rgba(0,0,0,.04), 0 8px 24px rgba(0,0,0,.04);
     \\  }
-    \\  @media (prefers-color-scheme: dark) {
-    \\    :root {
+    \\  html.dark {
     \\      --bg: #17181c;
     \\      --panel: #1e1f24;
     \\      --panel-2: #23242a;
@@ -563,8 +565,7 @@ const chat_page =
     \\      --accent-soft: #252a3d;
     \\      --user: #4d6bfe;
     \\      --user-text: #ffffff;
-    \\      --shadow: 0 1px 2px rgba(0,0,0,.2), 0 10px 28px rgba(0,0,0,.22);
-    \\    }
+    \\    --shadow: 0 1px 2px rgba(0,0,0,.2), 0 10px 28px rgba(0,0,0,.22);
     \\  }
     \\  * { box-sizing: border-box; }
     \\  html, body { height: 100%; }
@@ -574,10 +575,8 @@ const chat_page =
     \\  ::-webkit-scrollbar-track { background: transparent; }
     \\  ::-webkit-scrollbar-thumb { background: #c9ced8; border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
     \\  ::-webkit-scrollbar-thumb:hover { background: #9aa3b2; border: 2px solid transparent; background-clip: padding-box; }
-    \\  @media (prefers-color-scheme: dark) {
-    \\    ::-webkit-scrollbar-thumb { background: #4a4f5a; border: 2px solid transparent; background-clip: padding-box; }
-    \\    ::-webkit-scrollbar-thumb:hover { background: #6b7280; border: 2px solid transparent; background-clip: padding-box; }
-    \\  }
+    \\  html.dark ::-webkit-scrollbar-thumb { background: #4a4f5a; border: 2px solid transparent; background-clip: padding-box; }
+    \\  html.dark ::-webkit-scrollbar-thumb:hover { background: #6b7280; border: 2px solid transparent; background-clip: padding-box; }
     \\  * { scrollbar-width: thin; scrollbar-color: #9aa3b2 transparent; }
     \\
     \\  .app { min-height: 100vh; display: grid; grid-template-rows: auto 1fr auto; }
@@ -615,7 +614,7 @@ const chat_page =
     \\  }
     \\  .avatar.bot { background: linear-gradient(135deg, #4d6bfe, #7c8cff); color: #fff; }
     \\  .avatar.user { background: #dbe2ea; color: #374151; }
-    \\  @media (prefers-color-scheme: dark) { .avatar.user { background: #3a3f4a; color: #e5e7eb; } }
+    \\  html.dark .avatar.user { background: #3a3f4a; color: #e5e7eb; }
     \\  .bubble {
     \\    max-width: min(760px, calc(100% - 60px));
     \\    padding: 0;
@@ -701,6 +700,7 @@ const chat_page =
     \\    <div class="topbar-inner">
     \\      <div class="brand"><div class="logo">G</div>gx_ai <small>local</small></div>
     \\      <div class="top-actions">
+    \\        <button class="chip" id="themeToggle" type="button" aria-label="Toggle theme">Dark mode</button>
     \\        <button class="chip" id="newChat" type="button">New chat</button>
     \\      </div>
     \\    </div>
@@ -740,6 +740,23 @@ const chat_page =
     \\const input = document.getElementById('q');
     \\const send = document.getElementById('send');
     \\const welcome = document.getElementById('welcome');
+    \\
+    \\// theme
+    \\const themeBtn = document.getElementById('themeToggle');
+    \\function applyTheme(mode) {
+    \\  document.documentElement.classList.toggle('dark', mode === 'dark');
+    \\  themeBtn.textContent = mode === 'dark' ? 'Light mode' : 'Dark mode';
+    \\}
+    \\(function() {
+    \\  const saved = localStorage.getItem('gx_theme');
+    \\  const mode = saved || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    \\  applyTheme(mode);
+    \\})();
+    \\themeBtn.addEventListener('click', () => {
+    \\  const next = document.documentElement.classList.contains('dark') ? 'light' : 'dark';
+    \\  localStorage.setItem('gx_theme', next);
+    \\  applyTheme(next);
+    \\});
     \\
     \\function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
     \\
