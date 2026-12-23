@@ -1,0 +1,175 @@
+const std = @import("std");
+
+/// Very small byte-pair encoding tokenizer.
+/// Starts from 256 byte tokens, then learns merge rules from text.
+pub const BpeTokenizer = struct {
+    allocator: std.mem.Allocator,
+    // merge pair -> new token id
+    merges: std.ArrayList(Merge),
+    // token id -> bytes
+    vocab: std.ArrayList([]u8),
+
+    pub const Merge = struct { a: u32, b: u32 };
+
+    pub fn init(allocator: std.mem.Allocator) !BpeTokenizer {
+        var vocab = std.ArrayList([]u8).empty;
+        errdefer {
+            for (vocab.items) |b| allocator.free(b);
+            vocab.deinit(allocator);
+        }
+        for (0..256) |i| {
+            const b = try allocator.alloc(u8, 1);
+            b[0] = @intCast(i);
+            try vocab.append(allocator, b);
+        }
+        return .{ .allocator = allocator, .merges = .empty, .vocab = vocab };
+    }
+
+    pub fn deinit(self: *BpeTokenizer) void {
+        for (self.vocab.items) |b| self.allocator.free(b);
+        self.vocab.deinit(self.allocator);
+        self.merges.deinit(self.allocator);
+    }
+
+    pub fn vocabSize(self: *const BpeTokenizer) usize {
+        return self.vocab.items.len;
+    }
+
+    pub fn train(self: *BpeTokenizer, text: []const u8, max_vocab: usize) !void {
+        if (max_vocab <= 256) return;
+        var ids = std.ArrayList(u32).empty;
+        defer ids.deinit(self.allocator);
+        for (text) |b| try ids.append(self.allocator, b);
+
+        while (self.vocab.items.len < max_vocab) {
+            const pair = mostFrequentPair(ids.items) orelse break;
+            const new_id: u32 = @intCast(self.vocab.items.len);
+            try self.merges.append(self.allocator, .{ .a = pair.a, .b = pair.b });
+
+            const merged = try std.mem.concat(self.allocator, u8, &.{ self.vocab.items[pair.a], self.vocab.items[pair.b] });
+            try self.vocab.append(self.allocator, merged);
+
+            // apply merge
+            var out = std.ArrayList(u32).empty;
+            defer out.deinit(self.allocator);
+            var i: usize = 0;
+            while (i < ids.items.len) {
+                if (i + 1 < ids.items.len and ids.items[i] == pair.a and ids.items[i + 1] == pair.b) {
+                    try out.append(self.allocator, new_id);
+                    i += 2;
+                } else {
+                    try out.append(self.allocator, ids.items[i]);
+                    i += 1;
+                }
+            }
+            std.mem.swap(std.ArrayList(u32), &ids, &out);
+        }
+    }
+
+    fn mostFrequentPair(ids: []const u32) ?Merge {
+        // small/simple O(n*m) scan; fine for toy corpora
+        var best_a: u32 = 0;
+        var best_b: u32 = 0;
+        var best_count: usize = 0;
+        var i: usize = 0;
+        while (i + 1 < ids.len) : (i += 1) {
+            const a = ids[i];
+            const b = ids[i + 1];
+            var count: usize = 0;
+            var j: usize = 0;
+            while (j + 1 < ids.len) : (j += 1) {
+                if (ids[j] == a and ids[j + 1] == b) count += 1;
+            }
+            if (count > best_count) {
+                best_count = count;
+                best_a = a;
+                best_b = b;
+            }
+        }
+        if (best_count < 2) return null;
+        return .{ .a = best_a, .b = best_b };
+    }
+
+    pub fn encode(self: *const BpeTokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u16 {
+        var ids = std.ArrayList(u32).empty;
+        defer ids.deinit(allocator);
+        for (text) |b| try ids.append(allocator, b);
+
+        for (self.merges.items, 0..) |m, mi| {
+            const new_id: u32 = @intCast(256 + mi);
+            var out = std.ArrayList(u32).empty;
+            defer out.deinit(allocator);
+            var i: usize = 0;
+            while (i < ids.items.len) {
+                if (i + 1 < ids.items.len and ids.items[i] == m.a and ids.items[i + 1] == m.b) {
+                    try out.append(allocator, new_id);
+                    i += 2;
+                } else {
+                    try out.append(allocator, ids.items[i]);
+                    i += 1;
+                }
+            }
+            std.mem.swap(std.ArrayList(u32), &ids, &out);
+        }
+
+        const out = try allocator.alloc(u16, ids.items.len);
+        for (ids.items, 0..) |id, idx| {
+            if (id > std.math.maxInt(u16)) return error.TokenTooLarge;
+            out[idx] = @intCast(id);
+        }
+        return out;
+    }
+
+    pub fn decode(self: *const BpeTokenizer, allocator: std.mem.Allocator, tokens: []const u16) ![]u8 {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        for (tokens) |t| {
+            if (t >= self.vocab.items.len) return error.InvalidToken;
+            try out.appendSlice(allocator, self.vocab.items[t]);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn save(self: *const BpeTokenizer, io: std.Io, path: []const u8) !void {
+        var file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer file.close(io);
+        var buffer: [4096]u8 = undefined;
+        var fw = file.writer(io, &buffer);
+        const w = &fw.interface;
+        try w.writeAll("GXBPEv1\x00");
+        try writeU32(w, @intCast(self.merges.items.len));
+        for (self.merges.items) |m| {
+            try writeU32(w, m.a);
+            try writeU32(w, m.b);
+        }
+        try w.flush();
+    }
+
+    pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !BpeTokenizer {
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024));
+        defer allocator.free(data);
+        if (data.len < 12 or !std.mem.eql(u8, data[0..8], "GXBPEv1\x00")) return error.InvalidFile;
+        const count = std.mem.readInt(u32, data[8..12], .little);
+        var tok = try BpeTokenizer.init(allocator);
+        errdefer tok.deinit();
+        var off: usize = 12;
+        for (0..count) |_| {
+            if (off + 8 > data.len) return error.InvalidFile;
+            const a = std.mem.readInt(u32, data[off..][0..4], .little);
+            const b = std.mem.readInt(u32, data[off + 4 ..][0..4], .little);
+            off += 8;
+            if (a >= tok.vocab.items.len or b >= tok.vocab.items.len) return error.InvalidFile;
+            const merged = try std.mem.concat(allocator, u8, &.{ tok.vocab.items[a], tok.vocab.items[b] });
+            try tok.vocab.append(allocator, merged);
+            try tok.merges.append(allocator, .{ .a = a, .b = b });
+        }
+        if (off != data.len) return error.InvalidFile;
+        return tok;
+    }
+};
+
+fn writeU32(w: *std.Io.Writer, v: u32) !void {
+    var bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, v, .little);
+    try w.writeAll(&bytes);
+}

@@ -6,7 +6,10 @@ pub const facts = @import("facts.zig");
 pub const server = @import("server.zig");
 pub const train = @import("train.zig");
 pub const tokenizer = @import("tokenizer.zig");
+pub const bpe = @import("bpe.zig");
 pub const init_cmd = @import("init_cmd.zig");
+pub const lm = @import("lm.zig");
+pub const lm_cmd = @import("lm_cmd.zig");
 
 test {
     _ = @import("qa.zig");
@@ -14,4 +17,6 @@ test {
     _ = @import("server.zig");
     _ = @import("train.zig");
     _ = @import("tokenizer.zig");
+    _ = @import("bpe.zig");
+    _ = @import("lm.zig");
 }

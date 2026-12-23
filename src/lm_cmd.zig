@@ -1,0 +1,219 @@
+//! Tiny transformer language model demo / teaching tool.
+//!
+//! Train on the built-in English sample or your own text file, save the model,
+//! then load it later to generate text.
+//!
+//! Examples:
+//!   zig build lm -Doptimize=ReleaseFast
+//!   zig build lm -Doptimize=ReleaseFast -- --corpus notes.txt --steps 2000 --save model.bin
+//!   zig build lm -Doptimize=ReleaseFast -- --load model.bin --prompt "The law of motion" --gen 120
+
+const std = @import("std");
+const LanguageModel = @import("lm.zig").LanguageModel;
+const LanguageModelConfig = @import("lm.zig").Config;
+const ByteTokenizer = @import("tokenizer.zig").ByteTokenizer;
+
+const builtin_corpus =
+    \\English is a language used for everyday conversation and learning.
+    \\Science studies nature by asking questions and testing ideas.
+    \\A force can change the motion of an object.
+    \\Energy is the ability to do work.
+    \\Water freezes at zero degrees Celsius and boils at one hundred degrees Celsius.
+    \\The Earth moves around the Sun once each year.
+    \\Plants use light to make food in a process called photosynthesis.
+    \\A good explanation is clear, simple, and based on evidence.
+    \\Practice helps you learn new words and new ideas.
+    \\Hello. How can I help you today?
+    \\I can explain a topic step by step.
+    \\The answer depends on the facts we know.
+    \\
+;
+
+const Options = struct {
+    corpus_path: ?[]const u8 = null,
+    save_path: ?[]const u8 = null,
+    load_path: ?[]const u8 = null,
+    prompt: []const u8 = "Hello",
+    steps: usize = 600,
+    gen: usize = 120,
+    temperature: f64 = 0.8,
+    context_len: usize = 32,
+    embed_dim: usize = 48,
+    n_heads: usize = 4,
+    n_layers: usize = 2,
+    mlp_dim: usize = 96,
+    learning_rate: f64 = 0.01,
+};
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(allocator);
+    return run(init, allocator, args[1..]);
+}
+
+pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
+    const io = init.io;
+    const opts = parseArgs(args) catch |err| {
+        if (err == error.Help) return;
+        printUsage();
+        return err;
+    };
+
+    var prng = std.Random.DefaultPrng.init(42);
+    const rng = prng.random();
+
+    var model = if (opts.load_path) |path| blk: {
+        var loaded = try LanguageModel.load(allocator, io, path);
+        std.debug.print("Loaded model from {s} ({d} parameters)\n", .{ path, loaded.parameterCount() });
+        break :blk loaded;
+    } else blk: {
+        const cfg = LanguageModelConfig{
+            .vocab_size = ByteTokenizer.vocab_size,
+            .context_len = opts.context_len,
+            .embed_dim = opts.embed_dim,
+            .n_heads = opts.n_heads,
+            .n_layers = opts.n_layers,
+            .mlp_dim = opts.mlp_dim,
+            .learning_rate = opts.learning_rate,
+        };
+        var fresh = try LanguageModel.init(allocator, cfg, rng);
+        std.debug.print("Created model: {d} parameters\n", .{fresh.parameterCount()});
+        break :blk fresh;
+    };
+    defer model.deinit();
+
+    // Train when creating a new model, or when the user explicitly provides a corpus.
+    const should_train = opts.load_path == null or opts.corpus_path != null;
+    if (should_train) {
+        const corpus = if (opts.corpus_path) |path|
+            try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024))
+        else
+            builtin_corpus;
+
+        const tokens = try ByteTokenizer.encode(allocator, corpus);
+        defer allocator.free(tokens);
+
+        const block = model.config.context_len;
+        if (tokens.len <= block) {
+            std.debug.print("Corpus is too small: need more than {d} bytes/tokens.\n", .{block});
+            return error.CorpusTooSmall;
+        }
+
+        std.debug.print("Training on {d} tokens for {d} steps (context {d})...\n", .{ tokens.len, opts.steps, block });
+        for (0..opts.steps) |step| {
+            const max_start = tokens.len - block - 1;
+            const start = rng.uintLessThan(usize, max_start + 1);
+            const loss = try model.trainStep(tokens[start .. start + block], tokens[start + 1 .. start + block + 1]);
+            if (step == 0 or (step + 1) % 100 == 0 or step + 1 == opts.steps) {
+                std.debug.print("step {d:>5}  loss {d:.4}\n", .{ step + 1, loss });
+            }
+        }
+    } else {
+        std.debug.print("Skipping training (loaded model, no --corpus given).\n", .{});
+    }
+
+    if (opts.save_path) |path| {
+        try model.save(io, path);
+        std.debug.print("Saved model to {s}\n", .{path});
+    }
+
+    const generated = try model.generateText(allocator, opts.prompt, opts.gen, opts.temperature, rng);
+    defer allocator.free(generated);
+    std.debug.print("\nPrompt: {s}\n---\n{s}\n", .{ opts.prompt, generated });
+}
+
+fn parseArgs(args: []const []const u8) !Options {
+    var opts = Options{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            printUsage();
+            return error.Help;
+        } else if (std.mem.eql(u8, arg, "--corpus")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.corpus_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--save")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.save_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--load")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.load_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--prompt")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.prompt = args[i];
+        } else if (std.mem.eql(u8, arg, "--steps")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.steps = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--gen")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.gen = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--temp")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.temperature = try std.fmt.parseFloat(f64, args[i]);
+        } else if (std.mem.eql(u8, arg, "--context")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.context_len = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--embed")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.embed_dim = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--heads")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.n_heads = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--layers")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.n_layers = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--mlp")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.mlp_dim = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--lr")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.learning_rate = try std.fmt.parseFloat(f64, args[i]);
+        } else {
+            std.debug.print("Unknown argument: {s}\n", .{arg});
+            return error.UnknownArgument;
+        }
+    }
+    return opts;
+}
+
+fn printUsage() void {
+    std.debug.print(
+        \\Usage: zig build lm -Doptimize=ReleaseFast -- [options]
+        \\
+        \\Options:
+        \\  --corpus <path>   Train on a UTF-8 text file (default: built-in sample)
+        \\  --save <path>     Save trained model to a binary file
+        \\  --load <path>     Load a saved model instead of creating a new one
+        \\  --prompt <text>   Prompt to generate from (default: "Hello")
+        \\  --steps <n>       Training steps (default: 600)
+        \\  --gen <n>         Bytes/tokens to generate (default: 120)
+        \\  --temp <x>        Sampling temperature, 0=greedy (default: 0.8)
+        \\  --context <n>     Context length for a new model (default: 32)
+        \\  --embed <n>       Embedding size for a new model (default: 48)
+        \\  --heads <n>       Attention heads for a new model (default: 4)
+        \\  --layers <n>      Transformer layers for a new model (default: 2)
+        \\  --mlp <n>         MLP hidden size for a new model (default: 96)
+        \\  --lr <x>          Learning rate for a new model (default: 0.01)
+        \\  --help            Show this help
+        \\
+        \\Examples:
+        \\  zig build lm -Doptimize=ReleaseFast
+        \\  zig build lm -Doptimize=ReleaseFast -- --corpus notes.txt --steps 3000 --save lm.bin
+        \\  zig build lm -Doptimize=ReleaseFast -- --load lm.bin --prompt "Science is" --gen 160
+        \\
+    , .{});
+}
