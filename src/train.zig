@@ -83,7 +83,7 @@ fn trainAndSave(allocator: std.mem.Allocator, io: std.Io, facts: []const qa.Fact
         std.Io.Dir.cwd().createDirPath(io, dir) catch {};
     }
 
-    model.save(io, out_path) catch |err| {
+    qa.saveBundle(&model, io, out_path, facts) catch |err| {
         std.debug.print("Could not save model to '{s}': {s}\n", .{ out_path, @errorName(err) });
         return err;
     };

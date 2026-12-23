@@ -116,18 +116,20 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
 
     var answerer: Answerer = undefined;
     const selected_model_path = model_path orelse default_model_path;
-    if (qa.Model.load(allocator, io, selected_model_path)) |model| {
-        if (model.class_count != facts.len) {
+    if (qa.loadBundle(allocator, io, selected_model_path)) |bundle| {
+        var b = bundle;
+        const facts_from_model = b.facts.len > 0;
+        const use_facts: []const qa.Fact = if (facts_from_model) b.facts else facts;
+        if (b.model.class_count != use_facts.len) {
             std.debug.print(
-                "Model file '{s}' has {d} classes, but loaded facts have {d}. Run: gx_ai train --data {s} --out {s}\n",
-                .{ selected_model_path, model.class_count, facts.len, data_path orelse "data", selected_model_path },
+                "Model file '{s}' has {d} classes, but facts have {d}. Retrain with: gx_ai train --data {s} --out {s}\n",
+                .{ selected_model_path, b.model.class_count, use_facts.len, data_path orelse "data", selected_model_path },
             );
-            allocator.free(model.weights);
-            allocator.free(model.bias);
+            b.deinit(allocator);
             return error.FactCountMismatch;
         }
-        std.debug.print("Loaded model from {s} ({d} facts).\n", .{ selected_model_path, model.class_count });
-        answerer = Answerer.fromModel(model, facts);
+        std.debug.print("Loaded model from {s} ({d} facts, {s}).\n", .{ selected_model_path, b.model.class_count, if (facts_from_model) "self-contained" else "external facts" });
+        answerer = Answerer.fromModel(b.model, use_facts);
     } else |err| {
         if (model_path != null) {
             std.debug.print("Could not load model file '{s}': {s}\n", .{ selected_model_path, @errorName(err) });
