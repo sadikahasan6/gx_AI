@@ -811,7 +811,7 @@ const chat_page =
     \\  log.innerHTML = '';
     \\  const w = document.createElement('div');
     \\  w.className = 'welcome'; w.id = 'welcome';
-    \\  w.innerHTML = '<div class="logo-lg">G</div><h1>Hi, I\\'m gx_ai.</h1><p>How can I help you today?</p>';
+    \\  w.innerHTML = '<div class="logo-lg">G</div><h1>Hi, I&apos;m gx_ai.</h1><p>How can I help you today?</p>';
     \\  log.appendChild(w);
     \\  add('bot', 'Hello! Ask me something from your local knowledge.');
     \\  input.focus();
