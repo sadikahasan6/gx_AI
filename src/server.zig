@@ -130,6 +130,11 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var lm_tok_path: ?[]const u8 = envGet(env, "GX_LM_TOK");
     var history_path: ?[]const u8 = envGet(env, "GX_HISTORY_PATH");
     var model_display_name: []const u8 = envGet(env, "GX_MODEL_NAME") orelse model_name;
+    cors_origin = envGet(env, "GX_CORS_ORIGIN");
+    api_token = envGet(env, "GX_API_TOKEN");
+    if (api_token) |t| {
+        if (t.len == 0) api_token = null;
+    }
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -389,13 +394,21 @@ fn writeFile(io: std.Io, dir: []const u8, path: []const u8, bytes: []const u8) !
     try file.writeStreamingAll(io, bytes);
 }
 
+pub fn validSessionId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    for (id) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
+    }
+    return true;
+}
+
 fn currentSessionId(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
     const cp = try currentPathAlloc(allocator, dir);
     defer allocator.free(cp);
     if (readFileMaybe(allocator, io, cp)) |data| {
         defer allocator.free(data);
         const id = std.mem.trim(u8, data, " \t\r\n");
-        if (id.len > 0) return try allocator.dupe(u8, id);
+        if (validSessionId(id)) return try allocator.dupe(u8, id);
     }
     // migrate old single-file history if present
     const old_path = try std.fmt.allocPrint(allocator, "{s}/chat.json", .{dir});
@@ -667,6 +680,23 @@ fn handleRequest(
 ) !void {
     const target = std.mem.sliceTo(request.head.target, '?');
 
+    if (api_token) |token| {
+        if (request.head.method != .OPTIONS and std.mem.startsWith(u8, target, "/v1/")) {
+            var authorized = false;
+            var it = request.iterateHeaders();
+            while (it.next()) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                    const v = std.mem.trim(u8, h.value, " ");
+                    if (std.mem.startsWith(u8, v, "Bearer ") and std.mem.eql(u8, v[7..], token)) authorized = true;
+                }
+            }
+            if (!authorized) {
+                try respond(request, .unauthorized, "application/json", "{\"error\":{\"message\":\"Unauthorized.\",\"type\":\"invalid_request_error\"}}", &.{});
+                return;
+            }
+        }
+    }
+
     if (request.head.method == .OPTIONS) {
         try respond(request, .no_content, "text/plain", "", &.{
             .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
@@ -725,6 +755,7 @@ fn handleRequest(
         const body_reader = request.readerExpectContinue(&body_buf) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
         const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
         const id = jsonGetString(body, "id") orelse { try sendError(request, arena, .bad_request, "Missing id."); return; };
+        if (!validSessionId(id)) { try sendError(request, arena, .bad_request, "Invalid id."); return; }
         const dir = historyDir(state.history_path);
         setCurrentSession(arena, io, dir, id) catch {};
         try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
@@ -736,6 +767,7 @@ fn handleRequest(
         const body_reader = request.readerExpectContinue(&body_buf) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
         const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
         const id = jsonGetString(body, "id") orelse { try sendError(request, arena, .bad_request, "Missing id."); return; };
+        if (!validSessionId(id)) { try sendError(request, arena, .bad_request, "Invalid id."); return; }
         const dir = historyDir(state.history_path);
         deleteSessionFromIndex(arena, io, dir, id) catch {};
         const sp = sessionFileAlloc(arena, dir, id) catch null;
@@ -841,6 +873,9 @@ fn jsonGetString(body: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
+var cors_origin: ?[]const u8 = null;
+var api_token: ?[]const u8 = null;
+
 fn respond(
     request: *std.http.Server.Request,
     status: std.http.Status,
@@ -852,8 +887,10 @@ fn respond(
     var count: usize = 0;
     headers[count] = .{ .name = "content-type", .value = content_type };
     count += 1;
-    headers[count] = .{ .name = "access-control-allow-origin", .value = "*" };
-    count += 1;
+    if (cors_origin) |origin| {
+        headers[count] = .{ .name = "access-control-allow-origin", .value = origin };
+        count += 1;
+    }
     headers[count] = .{ .name = "cache-control", .value = "no-store" };
     count += 1;
     for (extra) |h| {
