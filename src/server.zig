@@ -14,6 +14,8 @@
 const std = @import("std");
 const qa = @import("qa.zig");
 const ByteTokenizer = @import("tokenizer.zig").ByteTokenizer;
+const BpeTokenizer = @import("bpe.zig").BpeTokenizer;
+const LanguageModel = @import("lm.zig").LanguageModel;
 const train = @import("train.zig");
 const default_facts = @import("facts.zig").facts;
 
@@ -22,6 +24,35 @@ pub const default_port: u16 = 8080;
 pub const model_name = "gx_ai-local";
 pub const default_model_path = "asset/gx_ai-local.model";
 pub const fallback_answer = "I don't have a reliable answer for that in my local knowledge yet. Ask a basic science or general question.";
+
+const LmBackend = struct {
+    model: LanguageModel,
+    bpe: ?BpeTokenizer = null,
+
+    fn deinit(self: *LmBackend) void {
+        self.model.deinit();
+        if (self.bpe) |*b| b.deinit();
+    }
+
+    fn generate(self: *LmBackend, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
+        var prng = std.Random.DefaultPrng.init(42);
+        const rng = prng.random();
+        const prompt_tokens = if (self.bpe) |*t|
+            try t.encode(allocator, prompt)
+        else
+            try ByteTokenizer.encode(allocator, prompt);
+        defer allocator.free(prompt_tokens);
+        const out_tokens = try self.model.generate(allocator, prompt_tokens, 80, 0.8, rng);
+        defer allocator.free(out_tokens);
+        if (self.bpe) |*t| return try t.decode(allocator, out_tokens);
+        return try ByteTokenizer.decode(allocator, out_tokens);
+    }
+};
+
+const ServerState = struct {
+    answerer: *const Answerer,
+    lm: ?*LmBackend = null,
+};
 
 /// Trained model that answers questions from one fact list.
 pub const Answerer = struct {
@@ -47,9 +78,14 @@ pub const Answerer = struct {
 
     /// Return the best local answer, or the fallback text when unsure.
     pub fn answer(self: *const Answerer, allocator: std.mem.Allocator, question: []const u8) ![]const u8 {
+        return (try self.tryAnswer(allocator, question)) orelse fallback_answer;
+    }
+
+    /// Return a confident local answer, or null when unsure.
+    pub fn tryAnswer(self: *const Answerer, allocator: std.mem.Allocator, question: []const u8) !?[]const u8 {
         const result = try self.model.predict(allocator, question);
         if (result.confidence < qa.min_confidence or !qa.hasKnownWord(self.facts, question)) {
-            return fallback_answer;
+            return null;
         }
         return self.facts[result.class].a;
     }
@@ -63,6 +99,8 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var port: u16 = if (envGet(env, "GX_PORT")) |p| (std.fmt.parseInt(u16, p, 10) catch default_port) else default_port;
     var model_path: ?[]const u8 = envGet(env, "GX_MODEL_PATH");
     var data_path: ?[]const u8 = envGet(env, "GX_DATA_DIR");
+    var lm_model_path: ?[]const u8 = envGet(env, "GX_LM_MODEL");
+    var lm_tok_path: ?[]const u8 = envGet(env, "GX_LM_TOK");
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -88,6 +126,14 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             i += 1;
             if (i >= args.len) { std.debug.print("Missing value for --data.\n", .{}); return error.MissingValue; }
             data_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--lm-model")) {
+            i += 1;
+            if (i >= args.len) { std.debug.print("Missing value for --lm-model.\n", .{}); return error.MissingValue; }
+            lm_model_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--lm-tok")) {
+            i += 1;
+            if (i >= args.len) { std.debug.print("Missing value for --lm-tok.\n", .{}); return error.MissingValue; }
+            lm_tok_path = args[i];
         } else {
             std.debug.print("Unknown argument: {s}\n", .{arg});
             printUsage();
@@ -141,6 +187,28 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         answerer = Answerer.fromModel(model, facts);
     }
 
+    var lm_backend: ?LmBackend = null;
+    if (lm_model_path) |lmp| {
+        var lm_model = LanguageModel.load(allocator, io, lmp) catch |err| {
+            std.debug.print("Could not load LM model '{s}': {s}\n", .{ lmp, @errorName(err) });
+            return err;
+        };
+        var bpe_tok: ?BpeTokenizer = null;
+        if (lm_tok_path) |tp| {
+            bpe_tok = BpeTokenizer.load(allocator, io, tp) catch |err| {
+                std.debug.print("Could not load LM tokenizer '{s}': {s}\n", .{ tp, @errorName(err) });
+                lm_model.deinit();
+                return err;
+            };
+            std.debug.print("Loaded LM tokenizer from {s} (vocab {d}).\n", .{ tp, bpe_tok.?.vocabSize() });
+        }
+        std.debug.print("Loaded LM model from {s} ({d} params). Hybrid mode enabled.\n", .{ lmp, lm_model.parameterCount() });
+        lm_backend = .{ .model = lm_model, .bpe = bpe_tok };
+    }
+    defer if (lm_backend) |*lm| lm.deinit();
+
+    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null };
+
     var address = std.Io.net.IpAddress.parse(host, port) catch |err| {
         std.debug.print("Invalid host address '{s}': {s}\n", .{ host, @errorName(err) });
         return err;
@@ -157,14 +225,14 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             std.debug.print("Accept failed: {s}\n", .{@errorName(err)});
             continue;
         };
-        handleConnection(io, stream, allocator, &answerer) catch |err| {
+        handleConnection(io, stream, allocator, &state) catch |err| {
             std.debug.print("Request failed: {s}\n", .{@errorName(err)});
         };
         stream.close(io);
     }
 }
 
-fn handleConnection(io: std.Io, stream: std.Io.net.Stream, gpa: std.mem.Allocator, answerer: *const Answerer) !void {
+fn handleConnection(io: std.Io, stream: std.Io.net.Stream, gpa: std.mem.Allocator, state: *const ServerState) !void {
     var recv_buf: [16 * 1024]u8 = undefined;
     var send_buf: [16 * 1024]u8 = undefined;
     var reader = stream.reader(io, &recv_buf);
@@ -178,7 +246,7 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, gpa: std.mem.Allocato
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    handleRequest(io, &request, arena_state.allocator(), answerer) catch |err| {
+    handleRequest(io, &request, arena_state.allocator(), state) catch |err| {
         std.debug.print("Handler error: {s}\n", .{@errorName(err)});
     };
 }
@@ -187,7 +255,7 @@ fn handleRequest(
     io: std.Io,
     request: *std.http.Server.Request,
     arena: std.mem.Allocator,
-    answerer: *const Answerer,
+    state: *const ServerState,
 ) !void {
     const target = std.mem.sliceTo(request.head.target, '?');
 
@@ -231,12 +299,20 @@ fn handleRequest(
         };
 
         const started = std.Io.Clock.Timestamp.now(io, .awake);
-        const answer = try answerer.answer(arena, chat.question);
+        var answer: []const u8 = fallback_answer;
+        var used_lm = false;
+        if (try state.answerer.tryAnswer(arena, chat.question)) |qa_answer| {
+            answer = qa_answer;
+        } else if (state.lm) |lm| {
+            answer = lm.generate(arena, chat.question) catch fallback_answer;
+            used_lm = true;
+        }
         const answer_ns = started.raw.untilNow(io, .awake).toNanoseconds();
         // This project uses a byte tokenizer: one byte is one token.
         const prompt_tokens = (try ByteTokenizer.encode(arena, chat.question)).len;
         const completion_tokens = (try ByteTokenizer.encode(arena, answer)).len;
-        const json = try buildChatResponse(arena, chat.model, answer, prompt_tokens, completion_tokens, answer_ns);
+        const model_label = if (used_lm) "gx_ai-lm" else chat.model;
+        const json = try buildChatResponse(arena, model_label, answer, prompt_tokens, completion_tokens, answer_ns);
         try respond(request, .ok, "application/json", json, &.{});
         return;
     }
@@ -414,10 +490,12 @@ fn printUsage() void {
         \\  gx_ai train [--data <dir>] [--out <model.model>]
         \\
         \\Options:
-        \\  --model <path>   Trained model file (default: asset/gx_ai-local.model or .env GX_MODEL_PATH)
-        \\  --data <path>    JSON facts file/dir (default: ./data or .env GX_DATA_DIR)
-        \\  --host <ip>      Bind address (default: 127.0.0.1 or .env GX_HOST)
-        \\  --port <port>    Port (default: 8080 or .env GX_PORT)
+        \\  --model <path>      Trained QA model file (default: asset/gx_ai-local.model or .env GX_MODEL_PATH)
+        \\  --data <path>       JSON facts file/dir (default: ./data or .env GX_DATA_DIR)
+        \\  --lm-model <path>   Optional LM model for hybrid fallback (or .env GX_LM_MODEL)
+        \\  --lm-tok <path>     Optional BPE tokenizer for LM (or .env GX_LM_TOK)
+        \\  --host <ip>         Bind address (default: 127.0.0.1 or .env GX_HOST)
+        \\  --port <port>       Port (default: 8080 or .env GX_PORT)
         \\
         \\Endpoints:
         \\  GET  /                      Web chat page
