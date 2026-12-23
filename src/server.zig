@@ -522,12 +522,17 @@ fn clearHistory(state: *const ServerState, io: std.Io) void {
     saveHistoryById(a, io, dir, id, &.{}) catch {};
 }
 
-fn buildLmPrompt(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, question: []const u8) ![]const u8 {
+fn buildLmPrompt(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, question: []const u8, facts_context: []const u8) ![]const u8 {
     const dir = historyDir(history_path);
     const id = currentSessionId(allocator, io, dir) catch return question;
     const msgs = loadHistoryById(allocator, io, dir, id) catch return question;
     var out: std.ArrayList(u8) = .empty;
-    const start_idx: usize = if (msgs.len > 8) msgs.len - 8 else 0;
+    if (facts_context.len > 0) {
+        try out.appendSlice(allocator, "Known facts:\n");
+        try out.appendSlice(allocator, facts_context);
+        try out.appendSlice(allocator, "\n");
+    }
+    const start_idx: usize = if (msgs.len > 6) msgs.len - 6 else 0;
     for (msgs[start_idx..]) |m| {
         try out.appendSlice(allocator, if (std.mem.eql(u8, m.role, "user")) "User: " else "Assistant: ");
         try out.appendSlice(allocator, m.content);
@@ -687,12 +692,42 @@ fn handleRequest(
         const started = std.Io.Clock.Timestamp.now(io, .awake);
         var answer: []const u8 = fallback_answer;
         var used_lm = false;
-        if (try state.answerer.tryAnswer(arena, chat.question)) |qa_answer| {
-            answer = qa_answer;
+        const ranked = state.answerer.model.rank(arena, chat.question) catch null;
+        defer if (ranked) |r| arena.free(r);
+        const qa_answer = try state.answerer.tryAnswer(arena, chat.question);
+        if (qa_answer) |a| {
+            answer = a;
         } else if (state.lm) |lm| {
-            const prompt = buildLmPrompt(arena, io, state.history_path, chat.question) catch chat.question;
-            answer = lm.generate(arena, prompt) catch fallback_answer;
+            var facts_ctx: std.ArrayList(u8) = .empty;
+            if (ranked) |r| {
+                var n: usize = 0;
+                for (r) |item| {
+                    if (n >= 3) break;
+                    if (item.score < 0.08) break;
+                    if (item.class >= state.answerer.facts.len) continue;
+                    const f = state.answerer.facts[item.class];
+                    try facts_ctx.appendSlice(arena, "- Q: ");
+                    try facts_ctx.appendSlice(arena, f.q);
+                    try facts_ctx.appendSlice(arena, "\n  A: ");
+                    try facts_ctx.appendSlice(arena, f.a);
+                    try facts_ctx.appendSlice(arena, "\n");
+                    n += 1;
+                }
+            }
+            const prompt = buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items) catch chat.question;
+            answer = lm.generate(arena, prompt) catch blk: {
+                // grounded fallback: if LM fails, return best QA fact when somewhat relevant
+                if (ranked) |r| {
+                    if (r[0].score >= 0.12 and r[0].class < state.answerer.facts.len) break :blk state.answerer.facts[r[0].class].a;
+                }
+                break :blk fallback_answer;
+            };
             used_lm = true;
+        } else if (ranked) |r| {
+            // no LM: if there's a weak but best QA match with known words, prefer it over generic fallback
+            if (r[0].score >= 0.12 and r[0].class < state.answerer.facts.len and qa.hasKnownWord(state.answerer.facts, chat.question)) {
+                answer = state.answerer.facts[r[0].class].a;
+            }
         }
         const answer_ns = started.raw.untilNow(io, .awake).toNanoseconds();
         // This project uses a byte tokenizer: one byte is one token.

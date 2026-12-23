@@ -66,15 +66,23 @@ pub const Model = struct {
     }
 
     pub fn predict(self: *const Model, allocator: std.mem.Allocator, question: []const u8) !struct { class: usize, confidence: f64 } {
+        const ranked = try self.rank(allocator, question);
+        defer allocator.free(ranked);
+        return .{ .class = ranked[0].class, .confidence = ranked[0].score };
+    }
+
+    pub const Ranked = struct { class: usize, score: f64 };
+    pub fn rank(self: *const Model, allocator: std.mem.Allocator, question: []const u8) ![]Ranked {
         const features = featureVector(question);
         const probs = try allocator.alloc(f64, self.class_count);
         defer allocator.free(probs);
         self.softmax(&features, probs);
-        var best: usize = 0;
-        for (probs[1..], 1..) |p, i| {
-            if (p > probs[best]) best = i;
-        }
-        return .{ .class = best, .confidence = probs[best] };
+        const out = try allocator.alloc(Ranked, self.class_count);
+        for (out, 0..) |*o, i| o.* = .{ .class = i, .score = probs[i] };
+        std.mem.sort(Ranked, out, {}, struct {
+            fn lessThan(_: void, a: Ranked, b: Ranked) bool { return a.score > b.score; }
+        }.lessThan);
+        return out;
     }
 
     fn softmax(self: *const Model, features: *const Sparse, out: []f64) void {
