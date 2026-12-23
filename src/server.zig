@@ -56,6 +56,7 @@ const ServerState = struct {
     lm: ?*LmBackend = null,
     history_path: ?[]const u8 = null,
     model_name: []const u8 = "gx_ai-local",
+    top_k: usize = 3,
 };
 
 /// Trained model that answers questions from one fact list.
@@ -83,6 +84,11 @@ pub const Answerer = struct {
     /// Return the best local answer, or the fallback text when unsure.
     pub fn answer(self: *const Answerer, allocator: std.mem.Allocator, question: []const u8) ![]const u8 {
         return (try self.tryAnswer(allocator, question)) orelse fallback_answer;
+    }
+
+    /// Rank facts for a question (classifier probability blended with word overlap).
+    pub fn retrieve(self: *const Answerer, allocator: std.mem.Allocator, question: []const u8, top_k: usize) ![]qa.Model.Retrieval {
+        return self.model.retrieve(allocator, self.facts, question, top_k);
     }
 
     /// Return a confident local answer, or null when unsure.
@@ -130,6 +136,8 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var lm_tok_path: ?[]const u8 = envGet(env, "GX_LM_TOK");
     var history_path: ?[]const u8 = envGet(env, "GX_HISTORY_PATH");
     var model_display_name: []const u8 = envGet(env, "GX_MODEL_NAME") orelse model_name;
+    var top_k: usize = if (envGet(env, "GX_TOP_K")) |v| (std.fmt.parseInt(usize, v, 10) catch 3) else 3;
+    if (top_k == 0) top_k = 1;
     cors_origin = envGet(env, "GX_CORS_ORIGIN");
     api_token = envGet(env, "GX_API_TOKEN");
     if (api_token) |t| {
@@ -313,7 +321,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             model_display_name = if (std.mem.endsWith(u8, base, ".model")) base[0 .. base.len - ".model".len] else base;
         }
     }
-    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history, .model_name = model_display_name };
+    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history, .model_name = model_display_name, .top_k = top_k };
     std.debug.print("History: {s}\n", .{resolved_history});
     std.debug.print("Model name: {s}\n", .{model_display_name});
 
@@ -803,40 +811,38 @@ fn handleRequest(
         const started = std.Io.Clock.Timestamp.now(io, .awake);
         var answer: []const u8 = fallback_answer;
         var used_lm = false;
-        const ranked = state.answerer.model.rank(arena, chat.question) catch null;
-        defer if (ranked) |r| arena.free(r);
+        const retrieved = state.answerer.retrieve(arena, chat.question, state.top_k) catch null;
+        defer if (retrieved) |r| arena.free(r);
         const qa_answer = try state.answerer.tryAnswer(arena, chat.question);
         if (qa_answer) |a| {
             answer = a;
         } else if (state.lm) |lm| {
             var facts_ctx: std.ArrayList(u8) = .empty;
-            if (ranked) |r| {
-                var n: usize = 0;
+            if (retrieved) |r| {
                 for (r) |item| {
-                    if (n >= 3) break;
-                    if (item.score < 0.08) break;
                     if (item.class >= state.answerer.facts.len) continue;
                     const f = state.answerer.facts[item.class];
+                    // skip facts whose answer is already in the context
+                    if (std.mem.indexOf(u8, facts_ctx.items, f.a) != null) continue;
                     try facts_ctx.appendSlice(arena, "- Q: ");
                     try facts_ctx.appendSlice(arena, f.q);
                     try facts_ctx.appendSlice(arena, "\n  A: ");
                     try facts_ctx.appendSlice(arena, f.a);
                     try facts_ctx.appendSlice(arena, "\n");
-                    n += 1;
                 }
             }
             const prompt = buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items) catch chat.question;
             answer = lm.generate(arena, prompt) catch blk: {
-                // grounded fallback: if LM fails, return best QA fact when somewhat relevant
-                if (ranked) |r| {
-                    if (r[0].score >= 0.12 and r[0].class < state.answerer.facts.len) break :blk state.answerer.facts[r[0].class].a;
+                // grounded fallback: if LM fails, return the best retrieved fact
+                if (retrieved) |r| {
+                    if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len) break :blk state.answerer.facts[r[0].class].a;
                 }
                 break :blk fallback_answer;
             };
             used_lm = true;
-        } else if (ranked) |r| {
-            // no LM: if there's a weak but best QA match with known words, prefer it over generic fallback
-            if (r[0].score >= 0.12 and r[0].class < state.answerer.facts.len and qa.hasKnownWord(state.answerer.facts, chat.question)) {
+        } else if (retrieved) |r| {
+            // no LM: prefer the best retrieved fact over the generic fallback
+            if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len and qa.hasKnownWord(state.answerer.facts, chat.question)) {
                 answer = state.answerer.facts[r[0].class].a;
             }
         }

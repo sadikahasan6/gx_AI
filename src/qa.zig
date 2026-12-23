@@ -85,6 +85,102 @@ pub const Model = struct {
         return out;
     }
 
+    /// A fact candidate with its combined score (classifier probability + lexical overlap).
+    pub const Retrieval = struct {
+        class: usize,
+        score: f64,
+        prob: f64,
+        lexical: f64,
+    };
+
+    /// Rank facts for a question using the classifier probability blended with
+    /// word overlap against the fact question/answer. Returns up to `top_k`
+    /// candidates that have at least some signal.
+    pub fn retrieve(
+        self: *const Model,
+        allocator: std.mem.Allocator,
+        facts: []const Fact,
+        question: []const u8,
+        top_k: usize,
+    ) ![]Retrieval {
+        const ranked = try self.rank(allocator, question);
+        defer allocator.free(ranked);
+        const max_prob: f64 = if (ranked.len > 0) ranked[0].score else 0;
+
+        var term_buf: [32][]const u8 = undefined;
+        const terms = tokenizeTerms(question, &term_buf);
+
+        var out: std.ArrayList(Retrieval) = .empty;
+        errdefer out.deinit(allocator);
+        for (ranked) |r| {
+            const lexical: f64 = if (terms.len == 0 or r.class >= facts.len) 0 else lexicalScore(facts[r.class], terms);
+            const prob_norm: f64 = if (max_prob > 0) r.score / max_prob else 0;
+            const score = 0.55 * prob_norm + 0.45 * lexical;
+            try out.append(allocator, .{ .class = r.class, .score = score, .prob = r.score, .lexical = lexical });
+        }
+        std.mem.sort(Retrieval, out.items, {}, struct {
+            fn lessThan(_: void, a: Retrieval, b: Retrieval) bool { return a.score > b.score; }
+        }.lessThan);
+
+        var n: usize = 0;
+        for (out.items) |item| {
+            if (n >= top_k) break;
+            // require either word overlap or a confident classifier match
+            if (item.lexical < 0.15 and item.prob < min_confidence) continue;
+            out.items[n] = item;
+            n += 1;
+        }
+        out.shrinkRetainingCapacity(n);
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn tokenizeTerms(question: []const u8, buf: *[32][]const u8) []const []const u8 {
+        var n: usize = 0;
+        var it = std.mem.tokenizeAny(u8, question, " \t\r\n.,!?;:'\"()[]{}<>/\\-_|");
+        while (it.next()) |word| {
+            if (n >= buf.len) break;
+            if (word.len < 2) continue;
+            if (isRetrievalStopWord(word)) continue;
+            buf[n] = word;
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    fn isRetrievalStopWord(word: []const u8) bool {
+        const stops = [_][]const u8{
+            "what", "who",  "where", "when", "why",  "how",   "is",   "are",   "was",  "were",
+            "the",  "a",    "an",    "of",   "to",   "in",    "on",   "for",   "and",  "or",
+            "do",   "does", "did",   "can",  "could", "you",  "your", "i",     "me",   "my",
+            "it",   "this", "that",  "there", "give", "tell", "about", "define", "explain", "please",
+        };
+        for (stops) |s| {
+            if (std.ascii.eqlIgnoreCase(word, s)) return true;
+        }
+        return false;
+    }
+
+    fn lexicalScore(fact: Fact, terms: []const []const u8) f64 {
+        if (terms.len == 0) return 0;
+        var hits: f64 = 0;
+        for (terms) |term| {
+            if (containsToken(fact.q, term)) {
+                hits += 1;
+            } else if (containsToken(fact.a, term)) {
+                hits += 0.25;
+            }
+        }
+        return hits / @as(f64, @floatFromInt(terms.len));
+    }
+
+    fn containsToken(haystack: []const u8, needle: []const u8) bool {
+        var it = std.mem.tokenizeAny(u8, haystack, " \t\r\n.,!?;:'\"()[]{}<>/\\-_|");
+        while (it.next()) |word| {
+            if (std.ascii.eqlIgnoreCase(word, needle)) return true;
+        }
+        return false;
+    }
+
     fn softmax(self: *const Model, features: *const Sparse, out: []f64) void {
         var max_logit: f64 = -1e308;
         for (0..self.class_count) |c| {
