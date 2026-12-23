@@ -139,6 +139,19 @@ fn readF64(data: []const u8, offset: *usize) f64 {
     return @bitCast(bits);
 }
 
+fn writeF32(writer: *std.Io.Writer, value: f32) !void {
+    var bytes: [@sizeOf(f32)]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, @bitCast(value), .little);
+    try writer.writeAll(&bytes);
+}
+
+fn readF32(data: []const u8, offset: *usize) f64 {
+    const bits = std.mem.readInt(u32, data[offset.*..][0..@sizeOf(f32)], .little);
+    offset.* += @sizeOf(f32);
+    const v: f32 = @bitCast(bits);
+    return @floatCast(v);
+}
+
 pub const ModelBundle = struct {
     model: Model,
     facts: []Fact,
@@ -154,7 +167,7 @@ pub const ModelBundle = struct {
     }
 };
 
-/// Save model + facts into one self-contained file (v2).
+/// Save model + facts into one self-contained file (v3, f32 weights).
 pub fn saveBundle(self: *const Model, io: std.Io, path: []const u8, facts: []const Fact) !void {
     if (self.class_count > std.math.maxInt(u32)) return error.ModelTooLarge;
     if (facts.len != self.class_count) return error.FactCountMismatch;
@@ -165,15 +178,15 @@ pub fn saveBundle(self: *const Model, io: std.Io, path: []const u8, facts: []con
     const w = &file_writer.interface;
 
     var header: [save_header_len]u8 = @splat(0);
-    @memcpy(header[0..11], "gx_ai-qa-v2");
+    @memcpy(header[0..11], "gx_ai-qa-v3");
     std.mem.writeInt(u32, header[12..16], @intCast(self.class_count), .little);
     std.mem.writeInt(u32, header[16..20], @intCast(feature_count), .little);
     try w.writeAll(&header);
 
     for (self.weights) |row| {
-        for (row) |value| try writeF64(w, value);
+        for (row) |value| try writeF32(w, @floatCast(value));
     }
-    for (self.bias) |value| try writeF64(w, value);
+    for (self.bias) |value| try writeF32(w, @floatCast(value));
 
     for (facts) |f| {
         if (f.q.len > std.math.maxInt(u32) or f.a.len > std.math.maxInt(u32)) return error.FactTooLarge;
@@ -187,31 +200,32 @@ pub fn saveBundle(self: *const Model, io: std.Io, path: []const u8, facts: []con
     try w.flush();
 }
 
-/// Load a self-contained model bundle (v2). Falls back to v1 (weights only).
+/// Load a self-contained model bundle (v3 f32, v2 f64, v1 weights-only).
 pub fn loadBundle(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !ModelBundle {
     const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_model_file_bytes));
     defer allocator.free(data);
     if (data.len < save_header_len) return error.InvalidFile;
+    const is_v3 = std.mem.eql(u8, data[0..11], "gx_ai-qa-v3");
     const is_v2 = std.mem.eql(u8, data[0..11], "gx_ai-qa-v2");
     const is_v1 = std.mem.eql(u8, data[0..save_tag.len], save_tag);
-    if (!is_v2 and !is_v1) return error.InvalidFile;
+    if (!is_v3 and !is_v2 and !is_v1) return error.InvalidFile;
 
     const class_count: usize = std.mem.readInt(u32, data[12..16], .little);
     const stored_features = std.mem.readInt(u32, data[16..20], .little);
     if (stored_features != feature_count or class_count == 0) return error.InvalidFile;
 
-    const model = try readWeightsFrom(allocator, data, class_count, is_v2);
+    const model = try readWeightsFrom(allocator, data, class_count, is_v2 or is_v3, is_v1 or is_v2);
     errdefer {
         allocator.free(model.weights);
         allocator.free(model.bias);
     }
 
-    if (!is_v2) {
+    if (is_v1) {
         return .{ .model = model, .facts = try allocator.alloc(Fact, 0) };
     }
 
     const value_count = std.math.mul(usize, class_count, feature_count + 1) catch return error.InvalidFile;
-    const value_bytes = std.math.mul(usize, value_count, @sizeOf(f64)) catch return error.InvalidFile;
+    const value_bytes = std.math.mul(usize, value_count, if (is_v3) @sizeOf(f32) else @sizeOf(f64)) catch return error.InvalidFile;
     var offset = std.math.add(usize, save_header_len, value_bytes) catch return error.InvalidFile;
 
     const facts = try allocator.alloc(Fact, class_count);
@@ -237,11 +251,12 @@ pub fn loadBundle(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !M
     return .{ .model = model, .facts = facts };
 }
 
-fn readWeightsFrom(allocator: std.mem.Allocator, data: []const u8, class_count: usize, v2: bool) !Model {
+fn readWeightsFrom(allocator: std.mem.Allocator, data: []const u8, class_count: usize, has_facts: bool, weights_f64: bool) !Model {
     const value_count = std.math.mul(usize, class_count, feature_count + 1) catch return error.InvalidFile;
-    const value_bytes = std.math.mul(usize, value_count, @sizeOf(f64)) catch return error.InvalidFile;
+    const scalar_size: usize = if (weights_f64) @sizeOf(f64) else @sizeOf(f32);
+    const value_bytes = std.math.mul(usize, value_count, scalar_size) catch return error.InvalidFile;
     const min_len = std.math.add(usize, save_header_len, value_bytes) catch return error.InvalidFile;
-    if (v2) {
+    if (has_facts) {
         if (data.len < min_len) return error.InvalidFile;
     } else {
         if (data.len != min_len) return error.InvalidFile;
@@ -250,9 +265,9 @@ fn readWeightsFrom(allocator: std.mem.Allocator, data: []const u8, class_count: 
     errdefer { allocator.free(model.weights); allocator.free(model.bias); }
     var offset: usize = save_header_len;
     for (model.weights) |*row| {
-        for (row) |*value| value.* = readF64(data, &offset);
+        for (row) |*value| value.* = if (weights_f64) readF64(data, &offset) else readF32(data, &offset);
     }
-    for (model.bias) |*value| value.* = readF64(data, &offset);
+    for (model.bias) |*value| value.* = if (weights_f64) readF64(data, &offset) else readF32(data, &offset);
     return model;
 }
 
@@ -260,24 +275,7 @@ fn readFrom(allocator: std.mem.Allocator, data: []const u8) !Model {
     if (data.len < save_header_len) return error.InvalidFile;
     if (!std.mem.eql(u8, data[0..save_tag.len], save_tag)) return error.InvalidFile;
     const class_count: usize = std.mem.readInt(u32, data[12..16], .little);
-    const stored_features = std.mem.readInt(u32, data[16..20], .little);
-    if (stored_features != feature_count or class_count == 0) return error.InvalidFile;
-    const value_count = std.math.mul(usize, class_count, feature_count + 1) catch return error.InvalidFile;
-    const value_bytes = std.math.mul(usize, value_count, @sizeOf(f64)) catch return error.InvalidFile;
-    const expected_len = std.math.add(usize, save_header_len, value_bytes) catch return error.InvalidFile;
-    if (data.len != expected_len) return error.InvalidFile;
-
-    const model = try Model.init(allocator, class_count);
-    errdefer {
-        allocator.free(model.weights);
-        allocator.free(model.bias);
-    }
-    var offset: usize = save_header_len;
-    for (model.weights) |*row| {
-        for (row) |*value| value.* = readF64(data, &offset);
-    }
-    for (model.bias) |*value| value.* = readF64(data, &offset);
-    return model;
+    return readWeightsFrom(allocator, data, class_count, false, true);
 }
 
 /// Entry point for a standalone helper binary. Reads the question from the
