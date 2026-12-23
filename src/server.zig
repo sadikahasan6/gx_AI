@@ -614,6 +614,9 @@ const chat_page =
     \\  }
     \\  .msg.bot .bubble { padding: 0 2px; color: var(--text); }
     \\  .meta { margin-top: 10px; font-size: 12px; color: var(--muted); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    \\  .meta-pills { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    \\  .meta-pill { display: inline-flex; gap: 5px; align-items: center; padding: 2px 6px; border-radius: 6px; background: transparent; color: var(--muted); }
+    \\  .meta-pill svg { flex: 0 0 auto; opacity: .9; }
     \\  .copy-msg { border: 0; background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px; padding: 0; }
     \\  .copy-msg:hover { color: var(--text); text-decoration: underline; }
     \\
@@ -827,12 +830,21 @@ const chat_page =
     \\    pending.content.textContent = text;
     \\    const meta = pending.msg.querySelector('.meta');
     \\    if (data.timings && meta) {
-    \\      const info = data.usage.prompt_tokens + ' in · ' + data.usage.completion_tokens + ' out · '
-    \\        + data.timings.answer_ms.toFixed(2) + ' ms · '
-    \\        + data.timings.tokens_per_second.toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' tok/s';
-    \\      const span = document.createElement('span');
-    \\      span.textContent = info;
-    \\      meta.insertBefore(span, meta.firstChild);
+    \\      const mk = (svg, text) => {
+    \\        const s = document.createElement('span');
+    \\        s.className = 'meta-pill';
+    \\        s.innerHTML = svg + '<span>' + text + '</span>';
+    \\        return s;
+    \\      };
+    \\      const iTok = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7" cy="12" r="3"/><path d="M10 9v6"/><circle cx="17" cy="12" r="3"/><path d="M14 7v8"/><path d="M22 17v1c0 .5-.5 1-1 1H3c-.5 0-1-.5-1-1v-1"/></svg>';
+    \\      const iClk = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>';
+    \\      const iSpd = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>';
+    \\      const wrap = document.createElement('span');
+    \\      wrap.className = 'meta-pills';
+    \\      wrap.appendChild(mk(iTok, data.usage.prompt_tokens + ' in · ' + data.usage.completion_tokens + ' out'));
+    \\      wrap.appendChild(mk(iClk, data.timings.answer_ms.toFixed(2) + ' ms'));
+    \\      wrap.appendChild(mk(iSpd, data.timings.tokens_per_second.toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' tok/s'));
+    \\      meta.insertBefore(wrap, meta.firstChild);
     \\    }
     \\  } catch (err) {
     \\    pending.content.textContent = 'Request failed: ' + err;
