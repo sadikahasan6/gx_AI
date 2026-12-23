@@ -12,6 +12,7 @@ const std = @import("std");
 const LanguageModel = @import("lm.zig").LanguageModel;
 const LanguageModelConfig = @import("lm.zig").Config;
 const ByteTokenizer = @import("tokenizer.zig").ByteTokenizer;
+const BpeTokenizer = @import("bpe.zig").BpeTokenizer;
 
 const builtin_corpus =
     \\English is a language used for everyday conversation and learning.
@@ -33,6 +34,7 @@ const Options = struct {
     corpus_path: ?[]const u8 = null,
     save_path: ?[]const u8 = null,
     load_path: ?[]const u8 = null,
+    tok_path: ?[]const u8 = null,
     prompt: []const u8 = "Hello",
     steps: usize = 600,
     gen: usize = 120,
@@ -43,6 +45,9 @@ const Options = struct {
     n_layers: usize = 2,
     mlp_dim: usize = 96,
     learning_rate: f64 = 0.01,
+    vocab_size: usize = 512,
+    use_bpe: bool = false,
+    save_every: usize = 0,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -62,13 +67,39 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var prng = std.Random.DefaultPrng.init(42);
     const rng = prng.random();
 
+    const corpus = if (opts.corpus_path) |path|
+        try loadCorpus(allocator, io, path)
+    else
+        try allocator.dupe(u8, builtin_corpus);
+
+    var bpe: ?BpeTokenizer = null;
+    defer if (bpe) |*t| t.deinit();
+    if (opts.tok_path) |tp| {
+        bpe = BpeTokenizer.load(allocator, io, tp) catch null;
+        if (bpe) |*t| {
+            std.debug.print("Loaded BPE tokenizer from {s} (vocab {d})\n", .{ tp, t.vocabSize() });
+        }
+    }
+    if (bpe == null and opts.use_bpe) {
+        var t = try BpeTokenizer.init(allocator);
+        try t.train(corpus, opts.vocab_size);
+        std.debug.print("Trained BPE tokenizer (vocab {d})\n", .{t.vocabSize()});
+        bpe = t;
+        if (opts.tok_path) |tp| {
+            try bpe.?.save(io, tp);
+            std.debug.print("Saved tokenizer to {s}\n", .{tp});
+        }
+    }
+
+    const vocab_size: usize = if (bpe) |*t| t.vocabSize() else ByteTokenizer.vocab_size;
+
     var model = if (opts.load_path) |path| blk: {
         var loaded = try LanguageModel.load(allocator, io, path);
         std.debug.print("Loaded model from {s} ({d} parameters)\n", .{ path, loaded.parameterCount() });
         break :blk loaded;
     } else blk: {
         const cfg = LanguageModelConfig{
-            .vocab_size = ByteTokenizer.vocab_size,
+            .vocab_size = vocab_size,
             .context_len = opts.context_len,
             .embed_dim = opts.embed_dim,
             .n_heads = opts.n_heads,
@@ -77,25 +108,23 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             .learning_rate = opts.learning_rate,
         };
         var fresh = try LanguageModel.init(allocator, cfg, rng);
-        std.debug.print("Created model: {d} parameters\n", .{fresh.parameterCount()});
+        std.debug.print("Created model: {d} parameters (vocab {d})\n", .{ fresh.parameterCount(), vocab_size });
         break :blk fresh;
     };
     defer model.deinit();
 
-    // Train when creating a new model, or when the user explicitly provides a corpus.
     const should_train = opts.load_path == null or opts.corpus_path != null;
+
+    const tokens = if (bpe) |*t|
+        try t.encode(allocator, corpus)
+    else
+        try ByteTokenizer.encode(allocator, corpus);
+    defer allocator.free(tokens);
+
     if (should_train) {
-        const corpus = if (opts.corpus_path) |path|
-            try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024))
-        else
-            builtin_corpus;
-
-        const tokens = try ByteTokenizer.encode(allocator, corpus);
-        defer allocator.free(tokens);
-
         const block = model.config.context_len;
         if (tokens.len <= block) {
-            std.debug.print("Corpus is too small: need more than {d} bytes/tokens.\n", .{block});
+            std.debug.print("Corpus is too small: need more than {d} tokens.\n", .{block});
             return error.CorpusTooSmall;
         }
 
@@ -107,6 +136,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             if (step == 0 or (step + 1) % 100 == 0 or step + 1 == opts.steps) {
                 std.debug.print("step {d:>5}  loss {d:.4}\n", .{ step + 1, loss });
             }
+            if (opts.save_every > 0 and opts.save_path != null and (step + 1) % opts.save_every == 0) {
+                try model.save(io, opts.save_path.?);
+                std.debug.print("  checkpoint saved to {s}\n", .{opts.save_path.?});
+            }
         }
     } else {
         std.debug.print("Skipping training (loaded model, no --corpus given).\n", .{});
@@ -116,8 +149,24 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         try model.save(io, path);
         std.debug.print("Saved model to {s}\n", .{path});
     }
+    if (opts.tok_path) |tp| {
+        if (bpe) |*t| {
+            try t.save(io, tp);
+            std.debug.print("Saved tokenizer to {s}\n", .{tp});
+        }
+    }
 
-    const generated = try model.generateText(allocator, opts.prompt, opts.gen, opts.temperature, rng);
+    const prompt_tokens = if (bpe) |*t|
+        try t.encode(allocator, opts.prompt)
+    else
+        try ByteTokenizer.encode(allocator, opts.prompt);
+    defer allocator.free(prompt_tokens);
+    const out_tokens = try model.generate(allocator, prompt_tokens, opts.gen, opts.temperature, rng);
+    defer allocator.free(out_tokens);
+    const generated = if (bpe) |*t|
+        try t.decode(allocator, out_tokens)
+    else
+        try ByteTokenizer.decode(allocator, out_tokens);
     defer allocator.free(generated);
     std.debug.print("\nPrompt: {s}\n---\n{s}\n", .{ opts.prompt, generated });
 }
@@ -142,6 +191,20 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             opts.load_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--tok")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.tok_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--bpe")) {
+            opts.use_bpe = true;
+        } else if (std.mem.eql(u8, arg, "--vocab")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.vocab_size = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--save-every")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.save_every = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--prompt")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
@@ -188,6 +251,40 @@ fn parseArgs(args: []const []const u8) !Options {
         }
     }
     return opts;
+}
+
+fn loadCorpus(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    if (std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true })) |d| {
+        var dir = d;
+        defer dir.close(io);
+        var names = std.ArrayList([]u8).empty;
+        defer { for (names.items) |n| allocator.free(n); names.deinit(allocator); }
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            const is_txt = std.mem.endsWith(u8, entry.name, ".txt") or std.mem.endsWith(u8, entry.name, ".md");
+            if (!is_txt) continue;
+            try names.append(allocator, try allocator.dupe(u8, entry.name));
+        }
+        std.mem.sort([]u8, names.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool { return std.mem.order(u8, a, b) == .lt; }
+        }.lt);
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        for (names.items) |name| {
+            const full = try std.fs.path.join(allocator, &.{ path, name });
+            defer allocator.free(full);
+            const data = std.Io.Dir.cwd().readFileAlloc(io, full, allocator, .limited(8 * 1024 * 1024)) catch continue;
+            defer allocator.free(data);
+            try out.appendSlice(allocator, data);
+            try out.append(allocator, '\n');
+        }
+        if (out.items.len == 0) return error.EmptyCorpus;
+        std.debug.print("Loaded corpus from dir {s} ({d} files, {d} bytes)\n", .{ path, names.items.len, out.items.len });
+        return out.toOwnedSlice(allocator);
+    } else |_| {
+        return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024));
+    }
 }
 
 fn printUsage() void {
