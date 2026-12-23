@@ -801,7 +801,10 @@ const chat_page =
     \\}
     \\input.addEventListener('input', autoGrow);
     \\input.addEventListener('keydown', (e) => {
-    \\  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
+    \\  if (e.key === 'Enter' && !e.shiftKey) {
+    \\    e.preventDefault();
+    \\    if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit', {cancelable:true, bubbles:true}));
+    \\  }
     \\});
     \\
     \\document.getElementById('newChat').addEventListener('click', () => {
