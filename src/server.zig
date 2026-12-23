@@ -230,7 +230,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     defer if (lm_backend) |*lm| lm.deinit();
 
     const resolved_history = history_path orelse "history/chat.json";
-    ensureHistoryDir(io, resolved_history);
+    ensureDir(io, historyDir(resolved_history));
     const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history };
     std.debug.print("History: {s}\n", .{resolved_history});
 
@@ -278,14 +278,83 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, gpa: std.mem.Allocato
 
 const ChatMsg = struct { role: []const u8, content: []const u8 };
 
-fn ensureHistoryDir(io: std.Io, path: ?[]const u8) void {
-    const p = path orelse return;
-    if (std.fs.path.dirname(p)) |dir| std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+fn historyDir(path: ?[]const u8) []const u8 {
+    const p = path orelse "history/chat.json";
+    // if path points to a .json file, use its parent dir
+    if (std.mem.endsWith(u8, p, ".json")) return std.fs.path.dirname(p) orelse "history";
+    return p;
 }
 
-fn loadHistory(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]ChatMsg {
-    const p = path orelse return try allocator.alloc(ChatMsg, 0);
-    const data = std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(1024 * 1024)) catch return try allocator.alloc(ChatMsg, 0);
+fn ensureDir(io: std.Io, dir: []const u8) void {
+    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+}
+
+fn sessionFileAlloc(allocator: std.mem.Allocator, dir: []const u8, id: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/sessions/{s}.json", .{ dir, id });
+}
+fn sessionsIndexPathAlloc(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/sessions/index.json", .{dir});
+}
+fn currentPathAlloc(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/sessions/current.txt", .{dir});
+}
+
+fn readFileMaybe(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024)) catch null;
+}
+
+fn writeFile(io: std.Io, dir: []const u8, path: []const u8, bytes: []const u8) !void {
+    ensureDir(io, dir);
+    if (std.fs.path.dirname(path)) |d| ensureDir(io, d);
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
+}
+
+fn currentSessionId(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
+    const cp = try currentPathAlloc(allocator, dir);
+    defer allocator.free(cp);
+    if (readFileMaybe(allocator, io, cp)) |data| {
+        defer allocator.free(data);
+        const id = std.mem.trim(u8, data, " \t\r\n");
+        if (id.len > 0) return try allocator.dupe(u8, id);
+    }
+    // migrate old single-file history if present
+    const old_path = try std.fmt.allocPrint(allocator, "{s}/chat.json", .{dir});
+    defer allocator.free(old_path);
+    const new_id = try makeSessionId(allocator, io);
+    try setCurrentSession(allocator, io, dir, new_id);
+    if (readFileMaybe(allocator, io, old_path)) |old_data| {
+        defer allocator.free(old_data);
+        const sp = try sessionFileAlloc(allocator, dir, new_id);
+        defer allocator.free(sp);
+        try writeFile(io, dir, sp, old_data);
+        const title = firstUserTitle(allocator, old_data) catch try allocator.dupe(u8, "Previous chat");
+        try upsertSessionIndex(allocator, io, dir, new_id, title);
+    } else {
+        const sp = try sessionFileAlloc(allocator, dir, new_id);
+        defer allocator.free(sp);
+        try writeFile(io, dir, sp, "[]\n");
+        try upsertSessionIndex(allocator, io, dir, new_id, "New chat");
+    }
+    return new_id;
+}
+
+fn setCurrentSession(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, id: []const u8) !void {
+    const cp = try currentPathAlloc(allocator, dir);
+    defer allocator.free(cp);
+    try writeFile(io, dir, cp, id);
+}
+
+fn makeSessionId(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+    const ts = std.Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds();
+    return std.fmt.allocPrint(allocator, "s{d}", .{ts});
+}
+
+fn loadHistoryById(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, id: []const u8) ![]ChatMsg {
+    const sp = try sessionFileAlloc(allocator, dir, id);
+    defer allocator.free(sp);
+    const data = readFileMaybe(allocator, io, sp) orelse return try allocator.alloc(ChatMsg, 0);
     defer allocator.free(data);
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch return try allocator.alloc(ChatMsg, 0);
     defer parsed.deinit();
@@ -302,9 +371,7 @@ fn loadHistory(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]C
     return out.toOwnedSlice(allocator);
 }
 
-fn saveHistory(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8, msgs: []const ChatMsg) !void {
-    const p = path orelse return;
-    ensureHistoryDir(io, p);
+fn saveHistoryById(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, id: []const u8, msgs: []const ChatMsg) !void {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     const w = &out.writer;
@@ -320,35 +387,145 @@ fn saveHistory(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8, msgs
     try w.writeAll("]\n");
     const bytes = try out.toOwnedSlice();
     defer allocator.free(bytes);
-    var file = try std.Io.Dir.cwd().createFile(io, p, .{ .truncate = true });
-    defer file.close(io);
-    try file.writeStreamingAll(io, bytes);
+    const sp = try sessionFileAlloc(allocator, dir, id);
+    defer allocator.free(sp);
+    try writeFile(io, dir, sp, bytes);
+}
+
+fn firstUserTitle(allocator: std.mem.Allocator, json_bytes: []const u8) ![]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch return try allocator.dupe(u8, "New chat");
+    defer parsed.deinit();
+    if (parsed.value != .array) return try allocator.dupe(u8, "New chat");
+    for (parsed.value.array.items) |item| {
+        if (item != .object) continue;
+        const role_v = item.object.get("role") orelse continue;
+        const content_v = item.object.get("content") orelse continue;
+        if (role_v != .string or content_v != .string) continue;
+        if (!std.mem.eql(u8, role_v.string, "user")) continue;
+        const text = std.mem.trim(u8, content_v.string, " \t\r\n");
+        const max: usize = @min(text.len, 40);
+        if (max == 0) break;
+        return try allocator.dupe(u8, text[0..max]);
+    }
+    return try allocator.dupe(u8, "New chat");
+}
+
+const SessionMeta = struct { id: []const u8, title: []const u8 };
+
+fn readSessionsIndex(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) ![]SessionMeta {
+    const ip = try sessionsIndexPathAlloc(allocator, dir);
+    defer allocator.free(ip);
+    const data = readFileMaybe(allocator, io, ip) orelse return try allocator.alloc(SessionMeta, 0);
+    defer allocator.free(data);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch return try allocator.alloc(SessionMeta, 0);
+    defer parsed.deinit();
+    if (parsed.value != .array) return try allocator.alloc(SessionMeta, 0);
+    var out: std.ArrayList(SessionMeta) = .empty;
+    for (parsed.value.array.items) |item| {
+        if (item != .object) continue;
+        const idv = item.object.get("id") orelse continue;
+        const tv = item.object.get("title") orelse continue;
+        if (idv != .string or tv != .string) continue;
+        try out.append(allocator, .{ .id = try allocator.dupe(u8, idv.string), .title = try allocator.dupe(u8, tv.string) });
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn writeSessionsIndex(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, items: []const SessionMeta) !void {
+    const ip = try sessionsIndexPathAlloc(allocator, dir);
+    defer allocator.free(ip);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("[");
+    for (items, 0..) |it, i| {
+        if (i != 0) try w.writeByte(',');
+        try w.writeAll("{\"id\":"); try writeJsonString(w, it.id);
+        try w.writeAll(",\"title\":"); try writeJsonString(w, it.title);
+        try w.writeByte('}');
+    }
+    try w.writeAll("]\n");
+    const bytes = try out.toOwnedSlice();
+    defer allocator.free(bytes);
+    try writeFile(io, dir, ip, bytes);
+}
+
+fn upsertSessionIndex(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, id: []const u8, title: []const u8) !void {
+    const items = try readSessionsIndex(allocator, io, dir);
+    var list: std.ArrayList(SessionMeta) = .empty;
+    try list.append(allocator, .{ .id = try allocator.dupe(u8, id), .title = try allocator.dupe(u8, title) });
+    for (items) |it| {
+        if (std.mem.eql(u8, it.id, id)) continue;
+        try list.append(allocator, it);
+    }
+    try writeSessionsIndex(allocator, io, dir, list.items);
+}
+
+fn deleteSessionFromIndex(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, id: []const u8) !void {
+    const ip = try sessionsIndexPathAlloc(allocator, dir);
+    defer allocator.free(ip);
+    const data = readFileMaybe(allocator, io, ip) orelse return;
+    defer allocator.free(data);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .array) return;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("[");
+    var first = true;
+    for (parsed.value.array.items) |item| {
+        if (item != .object) continue;
+        const idv = item.object.get("id") orelse continue;
+        if (idv != .string) continue;
+        if (std.mem.eql(u8, idv.string, id)) continue;
+        const tv = item.object.get("title") orelse continue;
+        if (tv != .string) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        try w.writeAll("{\"id\":"); try writeJsonString(w, idv.string);
+        try w.writeAll(",\"title\":"); try writeJsonString(w, tv.string);
+        try w.writeByte('}');
+    }
+    try w.writeAll("]\n");
+    const bytes = try out.toOwnedSlice();
+    defer allocator.free(bytes);
+    try writeFile(io, dir, ip, bytes);
 }
 
 fn appendHistory(state: *const ServerState, io: std.Io, user: []const u8, assistant: []const u8) void {
-    const path = state.history_path orelse return;
+    const dir = historyDir(state.history_path);
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const msgs = loadHistory(a, io, path) catch return;
+    const id = currentSessionId(a, io, dir) catch return;
+    const msgs = loadHistoryById(a, io, dir, id) catch return;
     var list: std.ArrayList(ChatMsg) = .empty;
     list.appendSlice(a, msgs) catch return;
+    const was_empty = list.items.len == 0;
     list.append(a, .{ .role = "user", .content = user }) catch return;
     list.append(a, .{ .role = "assistant", .content = assistant }) catch return;
-    const start_idx: usize = if (list.items.len > 100) list.items.len - 100 else 0;
-    saveHistory(a, io, path, list.items[start_idx..]) catch return;
+    const start_idx: usize = if (list.items.len > 200) list.items.len - 200 else 0;
+    saveHistoryById(a, io, dir, id, list.items[start_idx..]) catch return;
+    if (was_empty) {
+        const title = if (user.len > 40) user[0..40] else user;
+        upsertSessionIndex(a, io, dir, id, title) catch {};
+    }
 }
 
 fn clearHistory(state: *const ServerState, io: std.Io) void {
-    const path = state.history_path orelse return;
-    ensureHistoryDir(io, path);
-    var file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch return;
-    defer file.close(io);
-    file.writeStreamingAll(io, "[]\n") catch {};
+    const dir = historyDir(state.history_path);
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const id = currentSessionId(a, io, dir) catch return;
+    saveHistoryById(a, io, dir, id, &.{}) catch {};
 }
 
 fn buildLmPrompt(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, question: []const u8) ![]const u8 {
-    const msgs = loadHistory(allocator, io, history_path) catch return question;
+    const dir = historyDir(history_path);
+    const id = currentSessionId(allocator, io, dir) catch return question;
+    const msgs = loadHistoryById(allocator, io, dir, id) catch return question;
     var out: std.ArrayList(u8) = .empty;
     const start_idx: usize = if (msgs.len > 8) msgs.len - 8 else 0;
     for (msgs[start_idx..]) |m| {
@@ -363,11 +540,14 @@ fn buildLmPrompt(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]cons
 }
 
 fn historyJson(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]const u8 {
-    const p = path orelse return try allocator.dupe(u8, "{\"messages\":[]}");
-    const msgs = loadHistory(allocator, io, p) catch return try allocator.dupe(u8, "{\"messages\":[]}");
+    const dir = historyDir(path);
+    const id = try currentSessionId(allocator, io, dir);
+    const msgs = loadHistoryById(allocator, io, dir, id) catch return try allocator.dupe(u8, "{\"messages\":[]}");
     var out: std.Io.Writer.Allocating = .init(allocator);
     const w = &out.writer;
-    try w.writeAll("{\"messages\":[");
+    try w.writeAll("{\"id\":");
+    try writeJsonString(w, id);
+    try w.writeAll(",\"messages\":[");
     for (msgs, 0..) |m, i| {
         if (i != 0) try w.writeByte(',');
         try w.writeAll("{\"role\":");
@@ -377,6 +557,22 @@ fn historyJson(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]c
         try w.writeByte('}');
     }
     try w.writeAll("]}");
+    return out.toOwnedSlice();
+}
+
+fn sessionsJson(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]const u8 {
+    const dir = historyDir(path);
+    const id = try currentSessionId(allocator, io, dir);
+    const ip = try sessionsIndexPathAlloc(allocator, dir);
+    defer allocator.free(ip);
+    const data = readFileMaybe(allocator, io, ip) orelse "[]\n";
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    const w = &out.writer;
+    try w.writeAll("{\"current\":");
+    try writeJsonString(w, id);
+    try w.writeAll(",\"sessions\":");
+    try w.writeAll(std.mem.trim(u8, data, " \t\r\n"));
+    try w.writeAll("}");
     return out.toOwnedSlice();
 }
 
@@ -423,6 +619,55 @@ fn handleRequest(
         return;
     }
 
+    if (request.head.method == .GET and std.mem.eql(u8, target, "/v1/sessions")) {
+        const json = try sessionsJson(arena, io, state.history_path);
+        try respond(request, .ok, "application/json", json, &.{});
+        return;
+    }
+
+    if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/sessions/new")) {
+        const dir = historyDir(state.history_path);
+        const id = makeSessionId(arena, io) catch { try sendError(request, arena, .internal_server_error, "Could not create session."); return; };
+        const sp = sessionFileAlloc(arena, dir, id) catch { try sendError(request, arena, .internal_server_error, "Could not create session."); return; };
+        writeFile(io, dir, sp, "[]\n") catch {};
+        setCurrentSession(arena, io, dir, id) catch {};
+        upsertSessionIndex(arena, io, dir, id, "New chat") catch {};
+        try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
+        return;
+    }
+
+    if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/sessions/open")) {
+        var body_buf: [1024]u8 = undefined;
+        const body_reader = request.readerExpectContinue(&body_buf) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
+        const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
+        const id = jsonGetString(body, "id") orelse { try sendError(request, arena, .bad_request, "Missing id."); return; };
+        const dir = historyDir(state.history_path);
+        setCurrentSession(arena, io, dir, id) catch {};
+        try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
+        return;
+    }
+
+    if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/sessions/delete")) {
+        var body_buf: [1024]u8 = undefined;
+        const body_reader = request.readerExpectContinue(&body_buf) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
+        const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
+        const id = jsonGetString(body, "id") orelse { try sendError(request, arena, .bad_request, "Missing id."); return; };
+        const dir = historyDir(state.history_path);
+        deleteSessionFromIndex(arena, io, dir, id) catch {};
+        const sp = sessionFileAlloc(arena, dir, id) catch null;
+        if (sp) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
+        // if deleted current, make a new one
+        const cur = currentSessionId(arena, io, dir) catch null;
+        if (cur) |cid| {
+            if (std.mem.eql(u8, cid, id)) {
+                const nid = makeSessionId(arena, io) catch null;
+                if (nid) |n| { setCurrentSession(arena, io, dir, n) catch {}; upsertSessionIndex(arena, io, dir, n, "New chat") catch {}; }
+            }
+        }
+        try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
+        return;
+    }
+
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/chat/completions")) {
         var body_buf: [4096]u8 = undefined;
         const body_reader = request.readerExpectContinue(&body_buf) catch {
@@ -461,6 +706,25 @@ fn handleRequest(
     }
 
     try sendError(request, arena, .not_found, "Not found.");
+}
+
+fn jsonGetString(body: []const u8, key: []const u8) ?[]const u8 {
+    // very small extractor for {"key":"value"}
+    var buf: [128]u8 = undefined;
+    const needle = std.fmt.bufPrint(&buf, "\"{s}\"", .{key}) catch return null;
+    const k = std.mem.indexOf(u8, body, needle) orelse return null;
+    const after = body[k + needle.len ..];
+    const colon = std.mem.indexOfScalar(u8, after, ':') orelse return null;
+    var i: usize = colon + 1;
+    while (i < after.len and (after[i] == ' ' or after[i] == '\t' or after[i] == '\n' or after[i] == '\r')) : (i += 1) {}
+    if (i >= after.len or after[i] != '"') return null;
+    i += 1;
+    const start = i;
+    while (i < after.len) : (i += 1) {
+        if (after[i] == '\\') { i += 1; continue; }
+        if (after[i] == '"') return after[start..i];
+    }
+    return null;
 }
 
 fn respond(
@@ -668,18 +932,39 @@ const chat_page =
     \\  (function(){try{var t=localStorage.getItem('gx_theme');var d=t?t==='dark':window.matchMedia('(prefers-color-scheme: dark)').matches;document.documentElement.classList.toggle('dark',d);}catch(e){}})();
     \\</script>
     \\<style>
-    \\  :root { --bg:#fcfcfc; --surface:#fff; --text:#171717; --muted:#737373; --line:#e5e5e5; --soft:#f2f2f2; --user-bubble:rgba(0,0,0,.05); --accent:#171717; --accent-fg:#fff; }
-    \\  html.dark { --bg:#171717; --surface:#212121; --text:#ececec; --muted:#a3a3a3; --line:#333; --soft:#2a2a2a; --user-bubble:rgba(255,255,255,.08); --accent:#f5f5f5; --accent-fg:#171717; }
+    \\  :root { --bg:#fcfcfc; --surface:#fff; --side:#f7f7f7; --text:#171717; --muted:#737373; --line:#e5e5e5; --soft:#f2f2f2; --user-bubble:rgba(0,0,0,.05); --accent:#171717; --accent-fg:#fff; }
+    \\  html.dark { --bg:#171717; --surface:#212121; --side:#1b1b1b; --text:#ececec; --muted:#a3a3a3; --line:#333; --soft:#2a2a2a; --user-bubble:rgba(255,255,255,.08); --accent:#f5f5f5; --accent-fg:#171717; }
     \\  *{box-sizing:border-box} html,body{height:100%}
     \\  body{margin:0;font:15px/1.7 ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
     \\  ::-webkit-scrollbar{width:10px;height:10px} ::-webkit-scrollbar-track{background:transparent}
     \\  ::-webkit-scrollbar-thumb{background:#d4d4d4;border-radius:999px;border:2px solid transparent;background-clip:padding-box}
     \\  html.dark ::-webkit-scrollbar-thumb{background:#444;border:2px solid transparent;background-clip:padding-box}
     \\  *{scrollbar-width:thin;scrollbar-color:#a3a3a3 transparent}
-    \\  .app{min-height:100vh;display:flex;flex-direction:column}
-    \\  .topbar{height:56px;display:flex;align-items:center;justify-content:space-between;padding:0 16px;position:sticky;top:0;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);z-index:10}
-    \\  .brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px;color:var(--text)}
+    \\  .app{min-height:100vh;display:flex}
+    \\  .sidebar{width:280px;flex:0 0 280px;background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:100vh;position:sticky;top:0}
+    \\  .side-top{padding:14px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+    \\  .side-brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px}
     \\  .logo-img{height:26px;width:auto;display:block} html.dark .logo-img{filter:brightness(1.15) saturate(.9)}
+    \\  .side-actions{padding:0 12px 10px}
+    \\  .new-chat-btn{width:100%;display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);background:transparent;color:var(--text);border-radius:10px;font:inherit;font-size:14px;cursor:pointer}
+    \\  .new-chat-btn:hover{background:var(--soft)}
+    \\  .side-section{padding:10px 16px 6px;font-size:12px;color:var(--muted);font-weight:500}
+    \\  .sessions{flex:1;overflow-y:auto;padding:0 8px 12px;display:flex;flex-direction:column;gap:2px}
+    \\  .session-item{display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:10px;cursor:pointer;color:var(--text);font-size:14px}
+    \\  .session-item:hover{background:var(--soft)}
+    \\  .session-item.active{background:var(--soft)}
+    \\  .session-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    \\  .session-del{border:0;background:transparent;color:var(--muted);cursor:pointer;padding:4px;border-radius:6px;display:none}
+    \\  .session-item:hover .session-del{display:inline-grid;place-items:center}
+    \\  .session-del:hover{color:#dc2626;background:rgba(220,38,38,.08)}
+    \\  .side-foot{padding:12px;border-top:1px solid var(--line);display:flex;gap:6px}
+    \\  .side-icon-btn{width:36px;height:36px;border:0;background:transparent;color:var(--muted);border-radius:10px;cursor:pointer;display:inline-grid;place-items:center}
+    \\  .side-icon-btn:hover{background:var(--soft);color:var(--text)}
+    \\  .main-wrap{flex:1;min-width:0;display:flex;flex-direction:column}
+    \\  .topbar{height:56px;display:flex;align-items:center;justify-content:space-between;padding:0 16px;position:sticky;top:0;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);z-index:10}
+    \\  .topbar-left{display:flex;align-items:center;gap:10px}
+    \\  .menu-btn{display:none}
+    \\  .model-top{font-size:13px;color:var(--muted)}
     \\  .actions{display:flex;align-items:center;gap:4px}
     \\  .icon-btn{width:36px;height:36px;border:0;background:transparent;color:var(--muted);border-radius:10px;cursor:pointer;display:inline-grid;place-items:center}
     \\  .icon-btn:hover{background:var(--soft);color:var(--text)}
@@ -701,7 +986,7 @@ const chat_page =
     \\  .meta-pill{display:inline-flex;gap:5px;align-items:center;padding:2px 4px;border-radius:6px;color:var(--muted);font-size:12px}
     \\  .meta-pill svg{flex:0 0 auto;opacity:.85}
     \\  .actions-row{margin-top:8px;display:flex;gap:8px;align-items:center;opacity:.85}
-    \\  .msg.user .actions-row{justify-content:flex-end} .user-actions{margin-top:6px;padding-right:2px}
+    \\  .msg.user .actions-row{justify-content:flex-end}.user-actions{margin-top:6px;padding-right:2px}
     \\  .action-btn{border:0;background:transparent;color:var(--muted);cursor:pointer;padding:4px;display:inline-grid;place-items:center;border-radius:6px}
     \\  .action-btn:hover{color:var(--text);background:var(--soft)}
     \\  .composer-wrap{padding:10px 20px 24px;position:sticky;bottom:0;background:linear-gradient(to top,var(--bg) 72%,transparent)}
@@ -727,50 +1012,69 @@ const chat_page =
     \\  .setting-title{font-weight:500}.setting-desc{color:var(--muted);font-size:13px;margin-top:4px}.setting-meta{color:var(--muted);font-size:13px}
     \\  .btn-danger{border:1px solid #dc2626;background:transparent;color:#dc2626;padding:8px 12px;border-radius:10px;font:inherit;font-size:13px;cursor:pointer}
     \\  .btn-danger:hover{background:rgba(220,38,38,.08)}
+    \\  @media (max-width:900px){
+    \\    .sidebar{position:fixed;left:0;top:0;bottom:0;z-index:40;transform:translateX(-105%);transition:transform .18s ease;box-shadow:none}
+    \\    .sidebar.open{transform:translateX(0);box-shadow:0 10px 40px rgba(0,0,0,.2)}
+    \\    .menu-btn{display:inline-grid}
+    \\    .side-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.25);z-index:35}
+    \\    .side-overlay.open{display:block}
+    \\  }
     \\  @media (max-width:640px){.main,.composer-wrap{padding-left:14px;padding-right:14px}.empty h1{font-size:28px}.bubble{max-width:96%}}
     \\</style>
     \\</head>
     \\<body>
     \\<div class="app">
-    \\  <header class="topbar">
-    \\    <div class="brand"><img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiI+CiAgPGRlZnM+CiAgICA8c3R5bGU+CiAgICAgIC5jbHMtMXtmb250LWZhbWlseTpDYXJsaXRvLCBzYW5zLXNlcmlmO2ZvbnQtc2l6ZToyMDBweDtmaWxsOiMwMDU3NTF9CiAgICAgIC5jbHMtMntmaWxsOiMwMDhhYzJ9CiAgICAgIC5jbHMtM3tmaWxsOiNhMzA4NDJ9CiAgICAgIC5jbHMtNHtmaWxsOiMwMDdkYTN9CiAgICA8L3N0eWxlPgogIDwvZGVmcz4KICA8dGl0bGU+QXJ0Ym9hcmQgMTwvdGl0bGU+CiAgPGcgaWQ9IkxheWVyXzEiIGRhdGEtbmFtZT0iTGF5ZXIgMSI+CiAgICA8dGV4dCB0cmFuc2Zvcm09Im1hdHJpeCgxLjUwMSAwIDAgMS43MDIgMjkuMzcxIDM1NS40NDMpIiB4PSIwIiB5PSIwIiB4bWw6c3BhY2U9InByZXNlcnZlIiBjbGFzcz0iY2xzLTEiPjx0c3BhbiB4PSIwIiB5PSIwIj5nPC90c3Bhbj48dHNwYW4geD0iOTQuMTQxIiB5PSIwIiBjbGFzcz0iY2xzLTIiPig8L3RzcGFuPjx0c3BhbiB4PSIxNTQuNzg1IiB5PSIwIiBjbGFzcz0iY2xzLTMiPng8L3RzcGFuPjx0c3BhbiB4PSIyNDEuNDA2IiB5PSIwIiBjbGFzcz0iY2xzLTQiPik8L3RzcGFuPjwvdGV4dD4KICA8L2c+Cjwvc3ZnPgo=" alt="gx_ai" class="logo-img"><span>gx_ai</span></div>
-    \\    <div class="actions">
-    \\      <button class="icon-btn" id="themeToggle" type="button" aria-label="Toggle theme" title="Toggle theme">
+    \\  <aside class="sidebar" id="sidebar">
+    \\    <div class="side-top">
+    \\      <div class="side-brand"><img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiI+CiAgPGRlZnM+CiAgICA8c3R5bGU+CiAgICAgIC5jbHMtMXtmb250LWZhbWlseTpDYXJsaXRvLCBzYW5zLXNlcmlmO2ZvbnQtc2l6ZToyMDBweDtmaWxsOiMwMDU3NTF9CiAgICAgIC5jbHMtMntmaWxsOiMwMDhhYzJ9CiAgICAgIC5jbHMtM3tmaWxsOiNhMzA4NDJ9CiAgICAgIC5jbHMtNHtmaWxsOiMwMDdkYTN9CiAgICA8L3N0eWxlPgogIDwvZGVmcz4KICA8dGl0bGU+QXJ0Ym9hcmQgMTwvdGl0bGU+CiAgPGcgaWQ9IkxheWVyXzEiIGRhdGEtbmFtZT0iTGF5ZXIgMSI+CiAgICA8dGV4dCB0cmFuc2Zvcm09Im1hdHJpeCgxLjUwMSAwIDAgMS43MDIgMjkuMzcxIDM1NS40NDMpIiB4PSIwIiB5PSIwIiB4bWw6c3BhY2U9InByZXNlcnZlIiBjbGFzcz0iY2xzLTEiPjx0c3BhbiB4PSIwIiB5PSIwIj5nPC90c3Bhbj48dHNwYW4geD0iOTQuMTQxIiB5PSIwIiBjbGFzcz0iY2xzLTIiPig8L3RzcGFuPjx0c3BhbiB4PSIxNTQuNzg1IiB5PSIwIiBjbGFzcz0iY2xzLTMiPng8L3RzcGFuPjx0c3BhbiB4PSIyNDEuNDA2IiB5PSIwIiBjbGFzcz0iY2xzLTQiPik8L3RzcGFuPjwvdGV4dD4KICA8L2c+Cjwvc3ZnPgo=" alt="gx_ai" class="logo-img"><span>gx_ai</span></div>
+    \\    </div>
+    \\    <div class="side-actions"><button class="new-chat-btn" id="newChatSide" type="button"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>New chat</button></div>
+    \\    <div class="side-section">Recent chats</div>
+    \\    <div class="sessions" id="sessions"></div>
+    \\    <div class="side-foot">
+    \\      <button class="side-icon-btn" id="themeToggle" type="button" aria-label="Toggle theme" title="Toggle theme">
     \\        <svg id="iconSun" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
     \\        <svg id="iconMoon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="display:none"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
     \\      </button>
-    \\      <button class="icon-btn" id="newChat" type="button" aria-label="New chat" title="New chat">
-    \\        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
-    \\      </button>
-    \\      <button class="icon-btn" id="settingsBtn" type="button" aria-label="Settings" title="Settings">
+    \\      <button class="side-icon-btn" id="settingsBtn" type="button" aria-label="Settings" title="Settings">
     \\        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 1-2.1-.27l-.13-.13a2 2 0 0 0-2.83 0l-.31.31a2 2 0 0 0 0 2.83l.13.13a2 2 0 0 1 .27 2.1l-.09.15a2 2 0 0 1-1.74 1H2a2 2 0 0 0-2 2v.44a2 2 0 0 0 2 2h.18a2 2 0 0 1 1.74 1l.09.15a2 2 0 0 1-.27 2.1l-.13.13a2 2 0 0 0 0 2.83l.31.31a2 2 0 0 0 2.83 0l.13-.13a2 2 0 0 1 2.1-.27l.15.09a2 2 0 0 1 1 1.74V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 1 2.1.27l.13.13a2 2 0 0 0 2.83 0l.31-.31a2 2 0 0 0 0-2.83l-.13-.13a2 2 0 0 1-.27-2.1l.09-.15a2 2 0 0 1 1.74-1H22a2 2 0 0 0 2-2v-.44a2 2 0 0 0-2-2h-.18a2 2 0 0 1-1.74-1l-.09-.15a2 2 0 0 1 .27-2.1l.13-.13a2 2 0 0 0 0-2.83l-.31-.31a2 2 0 0 0-2.83 0l-.13.13a2 2 0 0 1-2.1.27l-.15-.09a2 2 0 0 1-1-1.74V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
     \\      </button>
     \\    </div>
-    \\  </header>
-    \\  <main class="main">
-    \\    <div id="log">
-    \\      <div class="empty" id="welcome">
-    \\        <h1>Hello there</h1>
-    \\        <p>How can I help you today?</p>
-    \\        <div class="suggestions">
-    \\          <button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button>
-    \\          <button class="suggestion" type="button" data-q="What is energy?">What is energy?</button>
-    \\          <button class="suggestion" type="button" data-q="Hello">Hello</button>
+    \\  </aside>
+    \\  <div class="side-overlay" id="sideOverlay"></div>
+    \\  <div class="main-wrap">
+    \\    <header class="topbar">
+    \\      <div class="topbar-left">
+    \\        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+    \\        <span class="model-top" id="modelTop">local model</span>
+    \\      </div>
+    \\      <div class="actions"></div>
+    \\    </header>
+    \\    <main class="main">
+    \\      <div id="log">
+    \\        <div class="empty" id="welcome">
+    \\          <h1>Hello there</h1>
+    \\          <p>How can I help you today?</p>
+    \\          <div class="suggestions">
+    \\            <button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button>
+    \\            <button class="suggestion" type="button" data-q="What is energy?">What is energy?</button>
+    \\            <button class="suggestion" type="button" data-q="Hello">Hello</button>
+    \\          </div>
     \\        </div>
     \\      </div>
+    \\    </main>
+    \\    <div class="composer-wrap">
+    \\      <div class="composer">
+    \\        <form id="form">
+    \\          <textarea id="q" rows="1" placeholder="Type a message..." autofocus></textarea>
+    \\          <div class="composer-bar">
+    \\            <div class="left-tools"><span class="model-chip"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg><span id="modelName">gx_ai-local</span></span></div>
+    \\            <button id="send" class="send" type="submit" aria-label="Send"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg></button>
+    \\          </div>
+    \\        </form>
+    \\      </div>
+    \\      <div class="footnote">gx_ai can make mistakes. Check important info.</div>
     \\    </div>
-    \\  </main>
-    \\  <div class="composer-wrap">
-    \\    <div class="composer">
-    \\      <form id="form">
-    \\        <textarea id="q" rows="1" placeholder="Type a message..." autofocus></textarea>
-    \\        <div class="composer-bar">
-    \\          <div class="left-tools"><span class="model-chip"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg><span id="modelName">gx_ai-local</span></span></div>
-    \\          <button id="send" class="send" type="submit" aria-label="Send"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg></button>
-    \\        </div>
-    \\      </form>
-    \\    </div>
-    \\    <div class="footnote">gx_ai can make mistakes. Check important info.</div>
     \\  </div>
     \\</div>
     \\<div class="modal-backdrop" id="settingsModal">
@@ -778,7 +1082,7 @@ const chat_page =
     \\    <div class="modal-head"><h2>Settings</h2><button class="icon-btn" id="closeSettings" type="button" aria-label="Close"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
     \\    <div class="modal-body">
     \\      <div class="setting-row"><div><div class="setting-title">Chat history</div><div class="setting-desc">Saved locally in this project's <code>history/</code> folder. gx_ai uses recent messages for context.</div></div></div>
-    \\      <div class="setting-row"><div class="setting-meta" id="historyMeta">Loading...</div><button class="btn-danger" id="clearHistoryBtn" type="button">Delete history</button></div>
+    \\      <div class="setting-row"><div class="setting-meta" id="historyMeta">Loading...</div><button class="btn-danger" id="clearHistoryBtn" type="button">Delete current chat</button></div>
     \\    </div>
     \\  </div>
     \\</div>
@@ -789,6 +1093,8 @@ const chat_page =
     \\const send = document.getElementById('send');
     \\const themeBtn = document.getElementById('themeToggle');
     \\const modelNameEl = document.getElementById('modelName');
+    \\const modelTop = document.getElementById('modelTop');
+    \\const sessionsEl = document.getElementById('sessions');
     \\function applyTheme(mode){ const dark = mode==='dark'; document.documentElement.classList.toggle('dark', dark); document.getElementById('iconSun').style.display = dark?'none':'block'; document.getElementById('iconMoon').style.display = dark?'block':'none'; themeBtn.title = dark?'Switch to light mode':'Switch to dark mode'; }
     \\(function(){ const saved = localStorage.getItem('gx_theme'); applyTheme(saved || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')); })();
     \\themeBtn.addEventListener('click', () => { const next = document.documentElement.classList.contains('dark') ? 'light' : 'dark'; localStorage.setItem('gx_theme', next); applyTheme(next); });
@@ -811,7 +1117,6 @@ const chat_page =
     \\  const msg = document.createElement('div'); msg.className = 'msg ' + role;
     \\  const bubble = document.createElement('div'); bubble.className = 'bubble';
     \\  const content = document.createElement('div'); content.className = 'content'; content.textContent = text; bubble.appendChild(content);
-    \\
     \\  if (role === 'bot') {
     \\    const meta = document.createElement('div'); meta.className = 'meta';
     \\    if (metaInfo) {
@@ -855,16 +1160,27 @@ const chat_page =
     \\function showWelcome(){ log.innerHTML=''; const w=document.createElement('div'); w.className='empty'; w.id='welcome'; w.innerHTML='<h1>Hello there</h1><p>How can I help you today?</p><div class="suggestions"><button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button><button class="suggestion" type="button" data-q="What is energy?">What is energy?</button><button class="suggestion" type="button" data-q="Hello">Hello</button></div>'; log.appendChild(w); wireSuggestions(); }
     \\function wireSuggestions(){ log.querySelectorAll('.suggestion').forEach(btn=>{ btn.addEventListener('click', ()=>{ input.value = btn.getAttribute('data-q') || btn.textContent; if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true})); }); }); }
     \\wireSuggestions();
-    \\async function refreshHistoryMeta(){ try{ const r=await fetch('/v1/history'); const d=await r.json(); const n=(d.messages||[]).length; document.getElementById('historyMeta').textContent = n + ' message' + (n===1?'':'s') + ' saved'; }catch(e){ document.getElementById('historyMeta').textContent='History unavailable'; } }
+    \\
+    \\async function refreshHistoryMeta(){ try{ const r=await fetch('/v1/history'); const d=await r.json(); const n=(d.messages||[]).length; document.getElementById('historyMeta').textContent = n + ' message' + (n===1?'':'s') + ' in current chat'; }catch(e){ document.getElementById('historyMeta').textContent='History unavailable'; } }
     \\async function loadHistory(){ try{ const r=await fetch('/v1/history'); const d=await r.json(); const msgs=d.messages||[]; if(!msgs.length){ showWelcome(); return; } log.innerHTML=''; for(const m of msgs){ if(m.role==='user'||m.role==='assistant') add(m.role==='user'?'user':'bot', m.content||''); } log.scrollTop = log.scrollHeight; }catch(e){} }
-    \\document.getElementById('newChat').addEventListener('click', async ()=>{ try{ await fetch('/v1/history/clear',{method:'POST'});}catch(e){} showWelcome(); input.focus(); refreshHistoryMeta(); });
+    \\async function loadSessions(){ try{ const r=await fetch('/v1/sessions'); const d=await r.json(); sessionsEl.innerHTML=''; const cur=d.current; (d.sessions||[]).forEach(s=>{ const item=document.createElement('div'); item.className='session-item'+(s.id===cur?' active':''); const title=document.createElement('div'); title.className='session-title'; title.textContent=s.title||'New chat'; title.title=s.title||'New chat'; title.onclick=async()=>{ await fetch('/v1/sessions/open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:s.id})}); await loadSessions(); await loadHistory(); closeSidebar(); };
+    \\  const del=document.createElement('button'); del.className='session-del'; del.type='button'; del.title='Delete'; del.innerHTML='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>'; del.onclick=async(e)=>{ e.stopPropagation(); await fetch('/v1/sessions/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:s.id})}); await loadSessions(); await loadHistory(); };
+    \\  item.appendChild(title); item.appendChild(del); sessionsEl.appendChild(item); }); }catch(e){} }
+    \\async function newChat(){ await fetch('/v1/sessions/new',{method:'POST'}); await loadSessions(); showWelcome(); input.focus(); refreshHistoryMeta(); closeSidebar(); }
+    \\document.getElementById('newChatSide').addEventListener('click', newChat);
     \\const settingsModal=document.getElementById('settingsModal');
     \\document.getElementById('settingsBtn').addEventListener('click', ()=>{ settingsModal.classList.add('open'); refreshHistoryMeta(); });
     \\document.getElementById('closeSettings').addEventListener('click', ()=>settingsModal.classList.remove('open'));
     \\settingsModal.addEventListener('click', (e)=>{ if(e.target===settingsModal) settingsModal.classList.remove('open'); });
-    \\document.getElementById('clearHistoryBtn').addEventListener('click', async ()=>{ try{ await fetch('/v1/history/clear',{method:'POST'});}catch(e){} showWelcome(); refreshHistoryMeta(); });
-    \\fetch('/v1/models').then(r=>r.json()).then(d=>{ const id=d?.data?.[0]?.id; if(id) modelNameEl.textContent=id; }).catch(()=>{});
-    \\loadHistory();
+    \\document.getElementById('clearHistoryBtn').addEventListener('click', async ()=>{ await fetch('/v1/history/clear',{method:'POST'}); showWelcome(); refreshHistoryMeta(); await loadSessions(); });
+    \\
+    \\const sidebar=document.getElementById('sidebar'); const overlay=document.getElementById('sideOverlay');
+    \\function closeSidebar(){ sidebar.classList.remove('open'); overlay.classList.remove('open'); }
+    \\document.getElementById('menuBtn').addEventListener('click', ()=>{ sidebar.classList.toggle('open'); overlay.classList.toggle('open'); });
+    \\overlay.addEventListener('click', closeSidebar);
+    \\
+    \\fetch('/v1/models').then(r=>r.json()).then(d=>{ const id=d?.data?.[0]?.id; if(id){ modelNameEl.textContent=id; modelTop.textContent=id; } }).catch(()=>{});
+    \\loadSessions(); loadHistory();
     \\form.addEventListener('submit', async (event) => {
     \\  event.preventDefault();
     \\  const question = input.value.trim(); if (!question) return;
@@ -875,7 +1191,7 @@ const chat_page =
     \\    const res = await fetch('/v1/chat/completions', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ model: modelNameEl.textContent || 'gx_ai-local', messages:[{role:'user', content: question}] }) });
     \\    const data = await res.json();
     \\    pending.content.textContent = data.choices?.[0]?.message?.content || data.error?.message || 'No answer.';
-    \\    if (data.model) modelNameEl.textContent = data.model;
+    \\    if (data.model) { modelNameEl.textContent = data.model; modelTop.textContent = data.model; }
     \\    const botMeta = pending.msg.querySelector('.meta');
     \\    if (data.timings && botMeta) {
     \\      const wrap = document.createElement('span'); wrap.className='meta-pills';
@@ -893,7 +1209,7 @@ const chat_page =
     \\      wrap.appendChild(mkPill(I.spd, data.timings.tokens_per_second.toLocaleString(undefined,{maximumFractionDigits:1}) + ' tok/s'));
     \\      userMsg.meta.appendChild(wrap);
     \\    }
-    \\    refreshHistoryMeta();
+    \\    refreshHistoryMeta(); loadSessions();
     \\  } catch (err) { pending.content.textContent = 'Request failed: ' + err; }
     \\  finally { send.disabled = false; input.focus(); }
     \\});
