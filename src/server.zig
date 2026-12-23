@@ -588,6 +588,7 @@ const chat_page =
     \\  .meta-pill svg { flex: 0 0 auto; opacity: .85; }
     \\  .actions-row { margin-top: 8px; display: flex; gap: 8px; align-items: center; opacity: .85; }
     \\  .msg.user .actions-row { justify-content: flex-end; }
+    \\  .user-actions { margin-top: 6px; padding-right: 2px; }
     \\  .action-btn { border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 4px; display: inline-grid; place-items: center; border-radius: 6px; }
     \\  .action-btn:hover { color: var(--text); background: var(--soft); }
     \\  .composer-wrap { padding: 10px 20px 24px; position: sticky; bottom: 0; background: linear-gradient(to top, var(--bg) 72%, transparent); }
@@ -713,11 +714,14 @@ const chat_page =
     \\    actions.appendChild(iconBtn('Delete', I.del, () => { msg.remove(); if (!log.querySelector('.msg')) showWelcome(); }));
     \\    bubble.appendChild(actions);
     \\  } else {
-    \\    const actions = document.createElement('div'); actions.className = 'actions-row';
+    \\    msg.appendChild(bubble);
+    \\    const actions = document.createElement('div'); actions.className = 'actions-row user-actions';
     \\    actions.appendChild(iconBtn('Copy', I.copy, async () => { try { await navigator.clipboard.writeText(content.textContent || ''); } catch(e) {} }));
     \\    actions.appendChild(iconBtn('Edit', I.edit, () => { input.value = content.textContent || ''; input.focus(); autoGrow(); }));
     \\    actions.appendChild(iconBtn('Delete', I.del, () => { msg.remove(); if (!log.querySelector('.msg')) showWelcome(); }));
-    \\    bubble.appendChild(actions);
+    \\    msg.appendChild(actions);
+    \\    log.appendChild(msg); log.scrollTop = log.scrollHeight;
+    \\    return { msg, content };
     \\  }
     \\
     \\  msg.appendChild(bubble); log.appendChild(msg); log.scrollTop = log.scrollHeight;
