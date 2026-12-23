@@ -120,12 +120,19 @@ SHELL_PROFILE=""
 case "${SHELL:-}" in
   */zsh)  SHELL_PROFILE="$HOME/.zshrc" ;;
   */bash) SHELL_PROFILE="$HOME/.bashrc" ;;
+  */fish) SHELL_PROFILE="$HOME/.config/fish/config.fish" ;;
   */sh)   SHELL_PROFILE="$HOME/.profile" ;;
 esac
 
-if [ -n "$SHELL_PROFILE" ] && ! grep -q "$INSTALL_DIR" "$SHELL_PROFILE" 2>/dev/null; then
-  printf "\n# gx_ai\nexport PATH=\"%s:\$PATH\"\n" "$INSTALL_DIR" >> "$SHELL_PROFILE"
-  ok "Added $INSTALL_DIR to $SHELL_PROFILE"
+if [ -n "$SHELL_PROFILE" ]; then
+  mkdir -p "$(dirname "$SHELL_PROFILE")"
+  if ! grep -q "$INSTALL_DIR" "$SHELL_PROFILE" 2>/dev/null; then
+    case "${SHELL:-}" in
+      */fish) printf "\n# gx_ai\nfish_add_path %s\n" "$INSTALL_DIR" >> "$SHELL_PROFILE" ;;
+      *) printf "\n# gx_ai\nexport PATH=\"%s:\$PATH\"\n" "$INSTALL_DIR" >> "$SHELL_PROFILE" ;;
+    esac
+    ok "Added $INSTALL_DIR to $SHELL_PROFILE"
+  fi
 fi
 
 printf "\n%b\n" "${GREEN}${BOLD}gx_ai is ready.${RESET}"
