@@ -16,6 +16,7 @@ const qa = @import("qa.zig");
 const ByteTokenizer = @import("tokenizer.zig").ByteTokenizer;
 const BpeTokenizer = @import("bpe.zig").BpeTokenizer;
 const LanguageModel = @import("lm.zig").LanguageModel;
+const lm_bundle = @import("lm_bundle.zig");
 const train = @import("train.zig");
 const default_facts = @import("facts.zig").facts;
 
@@ -189,21 +190,36 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
 
     var lm_backend: ?LmBackend = null;
     if (lm_model_path) |lmp| {
-        var lm_model = LanguageModel.load(allocator, io, lmp) catch |err| {
-            std.debug.print("Could not load LM model '{s}': {s}\n", .{ lmp, @errorName(err) });
-            return err;
-        };
-        var bpe_tok: ?BpeTokenizer = null;
-        if (lm_tok_path) |tp| {
-            bpe_tok = BpeTokenizer.load(allocator, io, tp) catch |err| {
-                std.debug.print("Could not load LM tokenizer '{s}': {s}\n", .{ tp, @errorName(err) });
-                lm_model.deinit();
+        if (lm_bundle.load(allocator, io, lmp)) |bundle| {
+            var b = bundle;
+            if (lm_tok_path) |tp| {
+                // explicit tok overrides bundle tok
+                if (b.tok) |*t| t.deinit();
+                b.tok = BpeTokenizer.load(allocator, io, tp) catch |err| {
+                    std.debug.print("Could not load LM tokenizer '{s}': {s}\n", .{ tp, @errorName(err) });
+                    b.model.deinit();
+                    return err;
+                };
+            }
+            std.debug.print("Loaded LM bundle from {s} ({d} params). Hybrid mode enabled.\n", .{ lmp, b.model.parameterCount() });
+            lm_backend = .{ .model = b.model, .bpe = b.tok };
+        } else |_| {
+            var lm_model = LanguageModel.load(allocator, io, lmp) catch |err| {
+                std.debug.print("Could not load LM model '{s}': {s}\n", .{ lmp, @errorName(err) });
                 return err;
             };
-            std.debug.print("Loaded LM tokenizer from {s} (vocab {d}).\n", .{ tp, bpe_tok.?.vocabSize() });
+            var bpe_tok: ?BpeTokenizer = null;
+            if (lm_tok_path) |tp| {
+                bpe_tok = BpeTokenizer.load(allocator, io, tp) catch |err| {
+                    std.debug.print("Could not load LM tokenizer '{s}': {s}\n", .{ tp, @errorName(err) });
+                    lm_model.deinit();
+                    return err;
+                };
+                std.debug.print("Loaded LM tokenizer from {s} (vocab {d}).\n", .{ tp, bpe_tok.?.vocabSize() });
+            }
+            std.debug.print("Loaded LM model from {s} ({d} params). Hybrid mode enabled.\n", .{ lmp, lm_model.parameterCount() });
+            lm_backend = .{ .model = lm_model, .bpe = bpe_tok };
         }
-        std.debug.print("Loaded LM model from {s} ({d} params). Hybrid mode enabled.\n", .{ lmp, lm_model.parameterCount() });
-        lm_backend = .{ .model = lm_model, .bpe = bpe_tok };
     }
     defer if (lm_backend) |*lm| lm.deinit();
 

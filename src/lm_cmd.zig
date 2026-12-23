@@ -13,6 +13,7 @@ const LanguageModel = @import("lm.zig").LanguageModel;
 const LanguageModelConfig = @import("lm.zig").Config;
 const ByteTokenizer = @import("tokenizer.zig").ByteTokenizer;
 const BpeTokenizer = @import("bpe.zig").BpeTokenizer;
+const lm_bundle = @import("lm_bundle.zig");
 
 const builtin_corpus =
     \\English is a language used for everyday conversation and learning.
@@ -35,6 +36,7 @@ const Options = struct {
     save_path: ?[]const u8 = null,
     load_path: ?[]const u8 = null,
     tok_path: ?[]const u8 = null,
+    bundle_path: ?[]const u8 = null,
     prompt: []const u8 = "Hello",
     steps: usize = 600,
     gen: usize = 120,
@@ -74,10 +76,30 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
 
     var bpe: ?BpeTokenizer = null;
     defer if (bpe) |*t| t.deinit();
-    if (opts.tok_path) |tp| {
-        bpe = BpeTokenizer.load(allocator, io, tp) catch null;
-        if (bpe) |*t| {
-            std.debug.print("Loaded BPE tokenizer from {s} (vocab {d})\n", .{ tp, t.vocabSize() });
+    var loaded_model: ?LanguageModel = null;
+
+    // Load bundle if --load points to a bundle, or --bundle given for loading.
+    const bundle_load_path = opts.load_path orelse opts.bundle_path;
+    if (bundle_load_path) |bp| {
+        if (lm_bundle.load(allocator, io, bp)) |bundle| {
+            loaded_model = bundle.model;
+            bpe = bundle.tok;
+            std.debug.print("Loaded LM bundle from {s} ({d} parameters, vocab {d})\n", .{
+                bp,
+                loaded_model.?.parameterCount(),
+                if (bpe) |*t| t.vocabSize() else ByteTokenizer.vocab_size,
+            });
+        } else |_| {
+            // not a bundle; fall back below
+        }
+    }
+
+    if (bpe == null) {
+        if (opts.tok_path) |tp| {
+            bpe = BpeTokenizer.load(allocator, io, tp) catch null;
+            if (bpe) |*t| {
+                std.debug.print("Loaded BPE tokenizer from {s} (vocab {d})\n", .{ tp, t.vocabSize() });
+            }
         }
     }
     if (bpe == null and opts.use_bpe) {
@@ -93,7 +115,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
 
     const vocab_size: usize = if (bpe) |*t| t.vocabSize() else ByteTokenizer.vocab_size;
 
-    var model = if (opts.load_path) |path| blk: {
+    var model = if (loaded_model) |m| m else if (opts.load_path) |path| blk: {
         var loaded = try LanguageModel.load(allocator, io, path);
         std.debug.print("Loaded model from {s} ({d} parameters)\n", .{ path, loaded.parameterCount() });
         break :blk loaded;
@@ -136,15 +158,24 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             if (step == 0 or (step + 1) % 100 == 0 or step + 1 == opts.steps) {
                 std.debug.print("step {d:>5}  loss {d:.4}\n", .{ step + 1, loss });
             }
-            if (opts.save_every > 0 and opts.save_path != null and (step + 1) % opts.save_every == 0) {
-                try model.save(io, opts.save_path.?);
-                std.debug.print("  checkpoint saved to {s}\n", .{opts.save_path.?});
+            if (opts.save_every > 0 and (step + 1) % opts.save_every == 0) {
+                if (opts.bundle_path) |bp| {
+                    try lm_bundle.save(allocator, io, bp, &model, if (bpe) |*t| t else null);
+                    std.debug.print("  checkpoint saved to {s}\n", .{bp});
+                } else if (opts.save_path) |sp| {
+                    try model.save(io, sp);
+                    std.debug.print("  checkpoint saved to {s}\n", .{sp});
+                }
             }
         }
     } else {
         std.debug.print("Skipping training (loaded model, no --corpus given).\n", .{});
     }
 
+    if (opts.bundle_path) |bp| {
+        try lm_bundle.save(allocator, io, bp, &model, if (bpe) |*t| t else null);
+        std.debug.print("Saved LM bundle to {s}\n", .{bp});
+    }
     if (opts.save_path) |path| {
         try model.save(io, path);
         std.debug.print("Saved model to {s}\n", .{path});
@@ -205,6 +236,10 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             opts.save_every = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--bundle")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.bundle_path = args[i];
         } else if (std.mem.eql(u8, arg, "--prompt")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
