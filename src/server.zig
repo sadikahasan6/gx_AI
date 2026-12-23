@@ -600,10 +600,9 @@ const chat_page =
     \\  .msg { display: flex; flex-direction: column; }
     \\  .msg.user { align-items: flex-end; }
     \\  .msg.bot { align-items: flex-start; }
-    \\  .msg .label { font-size: 12px; color: var(--muted); margin-bottom: 8px; padding: 0 2px; }
     \\  .bubble { max-width: min(760px, 92%); white-space: pre-wrap; word-wrap: break-word; font-size: 15px; line-height: 1.75; }
     \\  .msg.user .bubble {
-    \\    background: var(--soft); padding: 12px 16px; border-radius: 18px;
+    \\    background: var(--soft); padding: 10px 15px; border-radius: 16px;
     \\  }
     \\  .msg.bot .bubble { padding: 0 2px; }
     \\  .meta { margin-top: 10px; font-size: 12px; color: var(--muted); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
@@ -729,10 +728,6 @@ const chat_page =
     \\  const msg = document.createElement('div');
     \\  msg.className = 'msg ' + role;
     \\
-    \\  const label = document.createElement('div');
-    \\  label.className = 'label';
-    \\  label.textContent = role === 'user' ? 'You' : 'gx_ai';
-    \\  msg.appendChild(label);
     \\
     \\  const bubble = document.createElement('div');
     \\  bubble.className = 'bubble';
