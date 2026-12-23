@@ -159,12 +159,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
                 std.debug.print("step {d:>5}  loss {d:.4}\n", .{ step + 1, loss });
             }
             if (opts.save_every > 0 and (step + 1) % opts.save_every == 0) {
-                if (opts.bundle_path) |bp| {
-                    try lm_bundle.save(allocator, io, bp, &model, if (bpe) |*t| t else null);
-                    std.debug.print("  checkpoint saved to {s}\n", .{bp});
-                } else if (opts.save_path) |sp| {
-                    try model.save(io, sp);
-                    std.debug.print("  checkpoint saved to {s}\n", .{sp});
+                const cp = opts.bundle_path orelse opts.save_path;
+                if (cp) |p| {
+                    try lm_bundle.save(allocator, io, p, &model, if (bpe) |*t| t else null);
+                    std.debug.print("  checkpoint saved to {s}\n", .{p});
                 }
             }
         }
@@ -172,14 +170,13 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         std.debug.print("Skipping training (loaded model, no --corpus given).\n", .{});
     }
 
-    if (opts.bundle_path) |bp| {
-        try lm_bundle.save(allocator, io, bp, &model, if (bpe) |*t| t else null);
-        std.debug.print("Saved LM bundle to {s}\n", .{bp});
-    }
-    if (opts.save_path) |path| {
-        try model.save(io, path);
+    // Save as a single .model bundle by default.
+    const out_path = opts.bundle_path orelse opts.save_path;
+    if (out_path) |path| {
+        try lm_bundle.save(allocator, io, path, &model, if (bpe) |*t| t else null);
         std.debug.print("Saved model to {s}\n", .{path});
     }
+    // Optional: also save separate tokenizer if explicitly requested.
     if (opts.tok_path) |tp| {
         if (bpe) |*t| {
             try t.save(io, tp);
@@ -214,7 +211,7 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             opts.corpus_path = args[i];
-        } else if (std.mem.eql(u8, arg, "--save")) {
+        } else if (std.mem.eql(u8, arg, "--save") or std.mem.eql(u8, arg, "--out")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             opts.save_path = args[i];
