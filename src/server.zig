@@ -536,57 +536,293 @@ const chat_page =
     \\<head>
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1">
-    \\<title>gx_ai chat</title>
+    \\<title>gx_ai</title>
     \\<style>
-    \\  :root { color-scheme: dark; }
+    \\  :root {
+    \\    --bg: #f7f8fa;
+    \\    --panel: #ffffff;
+    \\    --panel-2: #f3f5f8;
+    \\    --text: #1f2937;
+    \\    --muted: #6b7280;
+    \\    --line: #e5e7eb;
+    \\    --accent: #4d6bfe;
+    \\    --accent-soft: #eef2ff;
+    \\    --user: #4d6bfe;
+    \\    --user-text: #ffffff;
+    \\    --shadow: 0 1px 2px rgba(0,0,0,.04), 0 8px 24px rgba(0,0,0,.04);
+    \\  }
+    \\  @media (prefers-color-scheme: dark) {
+    \\    :root {
+    \\      --bg: #17181c;
+    \\      --panel: #1e1f24;
+    \\      --panel-2: #23242a;
+    \\      --text: #ececec;
+    \\      --muted: #9aa0a6;
+    \\      --line: #2f3138;
+    \\      --accent: #5b7cff;
+    \\      --accent-soft: #252a3d;
+    \\      --user: #4d6bfe;
+    \\      --user-text: #ffffff;
+    \\      --shadow: 0 1px 2px rgba(0,0,0,.2), 0 10px 28px rgba(0,0,0,.22);
+    \\    }
+    \\  }
     \\  * { box-sizing: border-box; }
-    \\  body { margin: 0; font: 15px/1.55 system-ui, sans-serif; background: #0e1116; color: #e6e9ef; }
-    \\  main { max-width: 760px; height: 100vh; height: 100dvh; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-    \\  header { display: flex; align-items: baseline; gap: 8px; }
-    \\  h1 { margin: 0; font-size: 16px; }
-    \\  header span { color: #8a93a6; font-size: 12px; }
-    \\  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding: 4px 0; }
-    \\  .user { align-self: flex-end; max-width: 85%; background: #1f2937; padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; }
-    \\  .bot { white-space: pre-wrap; }
-    \\  .meta { margin-top: 4px; font-size: 12px; color: #7c8598; }
-    \\  form { display: flex; gap: 8px; }
-    \\  input { flex: 1; min-width: 0; padding: 10px 12px; border-radius: 8px; border: 1px solid #2a3140; background: #141922; color: inherit; font: inherit; }
-    \\  input:focus { outline: 1px solid #5b8cff; }
-    \\  button { padding: 10px 16px; border: 0; border-radius: 8px; background: #3b6ef5; color: #fff; font: inherit; cursor: pointer; }
-    \\  button:disabled { opacity: .5; cursor: default; }
+    \\  html, body { height: 100%; }
+    \\  body { margin: 0; font: 15px/1.65 Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    \\  /* custom scrollbar */
+    \\  ::-webkit-scrollbar { width: 10px; height: 10px; }
+    \\  ::-webkit-scrollbar-track { background: transparent; }
+    \\  ::-webkit-scrollbar-thumb { background: #c9ced8; border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
+    \\  ::-webkit-scrollbar-thumb:hover { background: #9aa3b2; border: 2px solid transparent; background-clip: padding-box; }
+    \\  @media (prefers-color-scheme: dark) {
+    \\    ::-webkit-scrollbar-thumb { background: #4a4f5a; border: 2px solid transparent; background-clip: padding-box; }
+    \\    ::-webkit-scrollbar-thumb:hover { background: #6b7280; border: 2px solid transparent; background-clip: padding-box; }
+    \\  }
+    \\  * { scrollbar-width: thin; scrollbar-color: #9aa3b2 transparent; }
+    \\
+    \\  .app { min-height: 100vh; display: grid; grid-template-rows: auto 1fr auto; }
+    \\  .topbar {
+    \\    position: sticky; top: 0; z-index: 10;
+    \\    backdrop-filter: blur(10px);
+    \\    background: color-mix(in srgb, var(--bg) 84%, transparent);
+    \\    border-bottom: 1px solid var(--line);
+    \\  }
+    \\  .topbar-inner {
+    \\    max-width: 980px; margin: 0 auto; padding: 14px 20px;
+    \\    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    \\  }
+    \\  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: .2px; }
+    \\  .logo {
+    \\    width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, #4d6bfe, #7c8cff);
+    \\    display: grid; place-items: center; color: white; font-size: 14px; font-weight: 800;
+    \\    box-shadow: 0 4px 12px rgba(77,107,254,.35);
+    \\  }
+    \\  .brand small { color: var(--muted); font-weight: 500; font-size: 12px; margin-left: 4px; }
+    \\  .top-actions { display: flex; align-items: center; gap: 8px; }
+    \\  .chip {
+    \\    border: 1px solid var(--line); background: var(--panel); color: var(--muted);
+    \\    padding: 7px 12px; border-radius: 999px; font-size: 12px; cursor: pointer;
+    \\  }
+    \\  .chip:hover { color: var(--text); border-color: #cfd5df; }
+    \\
+    \\  .chat-wrap { max-width: 980px; width: 100%; margin: 0 auto; padding: 24px 20px 0; display: flex; flex-direction: column; min-height: 0; }
+    \\  #log { flex: 1; overflow-y: auto; padding: 10px 4px 24px; display: flex; flex-direction: column; gap: 22px; }
+    \\  .msg { display: flex; gap: 14px; align-items: flex-start; }
+    \\  .msg.user { justify-content: flex-end; }
+    \\  .avatar {
+    \\    width: 30px; height: 30px; border-radius: 8px; flex: 0 0 30px;
+    \\    display: grid; place-items: center; font-size: 13px; font-weight: 700;
+    \\  }
+    \\  .avatar.bot { background: linear-gradient(135deg, #4d6bfe, #7c8cff); color: #fff; }
+    \\  .avatar.user { background: #dbe2ea; color: #374151; }
+    \\  @media (prefers-color-scheme: dark) { .avatar.user { background: #3a3f4a; color: #e5e7eb; } }
+    \\  .bubble {
+    \\    max-width: min(760px, calc(100% - 60px));
+    \\    padding: 0;
+    \\    white-space: pre-wrap;
+    \\    word-wrap: break-word;
+    \\  }
+    \\  .msg.user .bubble {
+    \\    background: var(--user); color: var(--user-text);
+    \\    padding: 12px 16px; border-radius: 18px 18px 6px 18px;
+    \\    box-shadow: var(--shadow);
+    \\  }
+    \\  .msg.bot .bubble {
+    \\    background: transparent; color: var(--text);
+    \\    padding: 4px 0;
+    \\  }
+    \\  .name { font-size: 13px; font-weight: 600; margin-bottom: 6px; color: var(--text); }
+    \\  .msg.user .name { display: none; }
+    \\  .content { font-size: 15px; }
+    \\  .meta {
+    \\    margin-top: 10px; font-size: 12px; color: var(--muted);
+    \\    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    \\  }
+    \\  .meta .dot { width: 3px; height: 3px; border-radius: 50%; background: #b0b7c3; display: inline-block; }
+    \\  .copy-msg {
+    \\    border: 0; background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px;
+    \\    padding: 0; display: inline-flex; align-items: center; gap: 4px;
+    \\  }
+    \\  .copy-msg:hover { color: var(--text); }
+    \\
+    \\  .welcome {
+    \\    margin: 32px auto 10px; text-align: center; max-width: 640px; padding: 10px 0 20px;
+    \\  }
+    \\  .welcome .logo-lg {
+    \\    width: 44px; height: 44px; border-radius: 14px; margin: 0 auto 16px;
+    \\    background: linear-gradient(135deg, #4d6bfe, #7c8cff);
+    \\    display: grid; place-items: center; color: white; font-size: 20px; font-weight: 800;
+    \\    box-shadow: 0 8px 24px rgba(77,107,254,.28);
+    \\  }
+    \\  .welcome h1 { margin: 0; font-size: 28px; line-height: 1.2; letter-spacing: -.2px; }
+    \\  .welcome p { margin: 10px 0 0; color: var(--muted); font-size: 15px; }
+    \\
+    \\  .composer-wrap {
+    \\    position: sticky; bottom: 0;
+    \\    padding: 10px 20px 24px;
+    \\    background: linear-gradient(to top, var(--bg) 72%, color-mix(in srgb, var(--bg) 0%, transparent));
+    \\  }
+    \\  .composer {
+    \\    max-width: 980px; margin: 0 auto;
+    \\    background: var(--panel); border: 1px solid var(--line); border-radius: 24px;
+    \\    box-shadow: var(--shadow); padding: 10px 12px 10px 16px;
+    \\  }
+    \\  .composer form { display: flex; gap: 10px; align-items: flex-end; }
+    \\  #q {
+    \\    flex: 1; min-width: 0; resize: none; border: 0; outline: none; background: transparent; color: var(--text);
+    \\    font: inherit; line-height: 1.5; padding: 10px 0; max-height: 180px; min-height: 24px;
+    \\  }
+    \\  #q::placeholder { color: #9aa0a6; }
+    \\  .send {
+    \\    width: 38px; height: 38px; border: 0; border-radius: 12px; cursor: pointer;
+    \\    background: var(--accent); color: #fff; display: grid; place-items: center; flex: 0 0 38px;
+    \\    transition: transform .08s ease, opacity .15s ease, background .15s ease;
+    \\  }
+    \\  .send:hover { background: #3f5ee8; }
+    \\  .send:active { transform: scale(.97); }
+    \\  .send:disabled { opacity: .45; cursor: default; }
+    \\  .composer-hint { max-width: 980px; margin: 10px auto 0; text-align: center; font-size: 12px; color: var(--muted); }
+    \\  @media (max-width: 640px) {
+    \\    .topbar-inner, .chat-wrap, .composer-wrap { padding-left: 14px; padding-right: 14px; }
+    \\    .welcome h1 { font-size: 24px; }
+    \\    .bubble { max-width: calc(100% - 44px); }
+    \\  }
     \\</style>
     \\</head>
     \\<body>
-    \\<main>
-    \\  <header><h1>gx_ai</h1><span>local chat · gx_ai-local</span></header>
-    \\  <div id="log">
-    \\    <div class="bot">Hello! Ask me a simple science or general question.</div>
+    \\<div class="app">
+    \\  <header class="topbar">
+    \\    <div class="topbar-inner">
+    \\      <div class="brand"><div class="logo">G</div>gx_ai <small>local</small></div>
+    \\      <div class="top-actions">
+    \\        <button class="chip" id="newChat" type="button">New chat</button>
+    \\      </div>
+    \\    </div>
+    \\  </header>
+    \\
+    \\  <main class="chat-wrap">
+    \\    <div id="log">
+    \\      <div class="welcome" id="welcome">
+    \\        <div class="logo-lg">G</div>
+    \\        <h1>Hi, I'm gx_ai.</h1>
+    \\        <p>How can I help you today?</p>
+    \\      </div>
+    \\      <div class="msg bot">
+    \\        <div class="avatar bot">G</div>
+    \\        <div class="bubble">
+    \\          <div class="name">gx_ai</div>
+    \\          <div class="content">Hello! Ask me something from your local knowledge.</div>
+    \\        </div>
+    \\      </div>
+    \\    </div>
+    \\  </main>
+    \\
+    \\  <div class="composer-wrap">
+    \\    <div class="composer">
+    \\      <form id="form">
+    \\        <textarea id="q" rows="1" placeholder="Message gx_ai" autofocus></textarea>
+    \\        <button id="send" class="send" type="submit" aria-label="Send">
+    \\          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>
+    \\        </button>
+    \\      </form>
+    \\    </div>
+    \\    <div class="composer-hint">gx_ai can make mistakes. Check important info.</div>
     \\  </div>
-    \\  <form id="form">
-    \\    <input id="q" autocomplete="off" placeholder="Message gx_ai..." autofocus>
-    \\    <button id="send" type="submit">Send</button>
-    \\  </form>
-    \\</main>
+    \\</div>
+    \\
     \\<script>
     \\const log = document.getElementById('log');
     \\const form = document.getElementById('form');
     \\const input = document.getElementById('q');
     \\const send = document.getElementById('send');
-    \\function add(cls, text) {
-    \\  const el = document.createElement('div');
-    \\  el.className = cls;
-    \\  el.textContent = text;
-    \\  log.appendChild(el);
+    \\const welcome = document.getElementById('welcome');
+    \\
+    \\function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+    \\
+    \\function add(role, text, metaText) {
+    \\  if (welcome) welcome.style.display = 'none';
+    \\  const msg = document.createElement('div');
+    \\  msg.className = 'msg ' + role;
+    \\
+    \\  if (role === 'bot') {
+    \\    const av = document.createElement('div');
+    \\    av.className = 'avatar bot';
+    \\    av.textContent = 'G';
+    \\    msg.appendChild(av);
+    \\  }
+    \\
+    \\  const bubble = document.createElement('div');
+    \\  bubble.className = 'bubble';
+    \\
+    \\  if (role === 'bot') {
+    \\    const name = document.createElement('div');
+    \\    name.className = 'name';
+    \\    name.textContent = 'gx_ai';
+    \\    bubble.appendChild(name);
+    \\  }
+    \\
+    \\  const content = document.createElement('div');
+    \\  content.className = 'content';
+    \\  content.textContent = text;
+    \\  bubble.appendChild(content);
+    \\
+    \\  if (role === 'bot') {
+    \\    const meta = document.createElement('div');
+    \\    meta.className = 'meta';
+    \\    if (metaText) {
+    \\      const span = document.createElement('span');
+    \\      span.textContent = metaText;
+    \\      meta.appendChild(span);
+    \\    }
+    \\    const copy = document.createElement('button');
+    \\    copy.className = 'copy-msg';
+    \\    copy.type = 'button';
+    \\    copy.textContent = 'Copy';
+    \\    copy.addEventListener('click', async () => {
+    \\      try { await navigator.clipboard.writeText(text); copy.textContent = 'Copied'; setTimeout(()=>copy.textContent='Copy', 1200); }
+    \\      catch(e) { copy.textContent = 'Failed'; setTimeout(()=>copy.textContent='Copy', 1200); }
+    \\    });
+    \\    if (metaText) {
+    \\      const dot = document.createElement('span'); dot.className='dot'; meta.appendChild(dot);
+    \\    }
+    \\    meta.appendChild(copy);
+    \\    bubble.appendChild(meta);
+    \\  }
+    \\
+    \\  msg.appendChild(bubble);
+    \\  log.appendChild(msg);
     \\  log.scrollTop = log.scrollHeight;
-    \\  return el;
+    \\  return { msg, content };
     \\}
+    \\
+    \\function autoGrow() {
+    \\  input.style.height = 'auto';
+    \\  input.style.height = Math.min(input.scrollHeight, 180) + 'px';
+    \\}
+    \\input.addEventListener('input', autoGrow);
+    \\input.addEventListener('keydown', (e) => {
+    \\  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
+    \\});
+    \\
+    \\document.getElementById('newChat').addEventListener('click', () => {
+    \\  log.innerHTML = '';
+    \\  const w = document.createElement('div');
+    \\  w.className = 'welcome'; w.id = 'welcome';
+    \\  w.innerHTML = '<div class="logo-lg">G</div><h1>Hi, I\\'m gx_ai.</h1><p>How can I help you today?</p>';
+    \\  log.appendChild(w);
+    \\  add('bot', 'Hello! Ask me something from your local knowledge.');
+    \\  input.focus();
+    \\});
+    \\
     \\form.addEventListener('submit', async (event) => {
     \\  event.preventDefault();
     \\  const question = input.value.trim();
     \\  if (!question) return;
     \\  input.value = '';
+    \\  autoGrow();
     \\  add('user', question);
     \\  send.disabled = true;
+    \\  const pending = add('bot', 'Thinking...');
     \\  try {
     \\    const res = await fetch('/v1/chat/completions', {
     \\      method: 'POST',
@@ -595,17 +831,20 @@ const chat_page =
     \\    });
     \\    const data = await res.json();
     \\    const text = data.choices?.[0]?.message?.content || data.error?.message || 'No answer.';
-    \\    const el = add('bot', text);
-    \\    if (data.timings) {
-    \\      const meta = document.createElement('div');
-    \\      meta.className = 'meta';
-    \\      meta.textContent = data.usage.prompt_tokens + ' in · ' + data.usage.completion_tokens + ' out · '
+    \\    pending.content.textContent = text;
+    \\    const meta = pending.msg.querySelector('.meta');
+    \\    if (data.timings && meta) {
+    \\      const info = data.usage.prompt_tokens + ' in · ' + data.usage.completion_tokens + ' out · '
     \\        + data.timings.answer_ms.toFixed(2) + ' ms · '
     \\        + data.timings.tokens_per_second.toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' tok/s';
-    \\      el.appendChild(meta);
+    \\      const span = document.createElement('span');
+    \\      span.textContent = info;
+    \\      meta.insertBefore(span, meta.firstChild);
+    \\      const dot = document.createElement('span'); dot.className='dot';
+    \\      meta.insertBefore(dot, meta.children[1] || null);
     \\    }
     \\  } catch (err) {
-    \\    add('bot', 'Request failed: ' + err);
+    \\    pending.content.textContent = 'Request failed: ' + err;
     \\  } finally {
     \\    send.disabled = false;
     \\    input.focus();
@@ -615,7 +854,6 @@ const chat_page =
     \\</body>
     \\</html>
 ;
-
 test "chat request parses messages and model" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
