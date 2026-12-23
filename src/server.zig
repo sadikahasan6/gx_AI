@@ -7,8 +7,9 @@
 //!   POST /v1/chat/completions   OpenAI-compatible chat answer (no streaming)
 //!
 //! Usage:
-//!   gx_ai serve [--host 127.0.0.1] [--port 8080]
+//!   gx_ai serve [--model <path>] [--host 127.0.0.1] [--port 8080]
 //!   zig build serve -- --port 8080
+//!   zig build train -- --out gx_ai-local.model
 
 const std = @import("std");
 const qa = @import("qa.zig");
@@ -18,6 +19,7 @@ const default_facts = @import("facts.zig").facts;
 pub const default_host = "127.0.0.1";
 pub const default_port: u16 = 8080;
 pub const model_name = "gx_ai-local";
+pub const default_model_path = "asset/gx_ai-local.model";
 pub const fallback_answer = "I don't have a reliable answer for that in my local knowledge yet. Ask a basic science or general question.";
 
 /// Trained model that answers questions from one fact list.
@@ -28,6 +30,12 @@ pub const Answerer = struct {
     pub fn init(allocator: std.mem.Allocator, facts: []const qa.Fact) !Answerer {
         var model = try qa.Model.init(allocator, facts.len);
         try model.train(allocator, facts);
+        return .{ .model = model, .facts = facts };
+    }
+
+    /// Use a model loaded from a file. The caller must check that the
+    /// model class count matches `facts.len`.
+    pub fn fromModel(model: qa.Model, facts: []const qa.Fact) Answerer {
         return .{ .model = model, .facts = facts };
     }
 
@@ -51,6 +59,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
 
     var host: []const u8 = default_host;
     var port: u16 = default_port;
+    var model_path: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -74,6 +83,13 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
                 return error.MissingValue;
             }
             host = args[i];
+        } else if (std.mem.eql(u8, arg, "--model")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("Missing value for --model.\n", .{});
+                return error.MissingValue;
+            }
+            model_path = args[i];
         } else {
             std.debug.print("Unknown argument: {s}\n", .{arg});
             printUsage();
@@ -81,8 +97,28 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         }
     }
 
-    std.debug.print("Training local model on {d} facts...\n", .{default_facts.len});
-    var answerer = try Answerer.init(allocator, &default_facts);
+    var answerer: Answerer = undefined;
+    const selected_model_path = model_path orelse default_model_path;
+    if (qa.Model.load(allocator, io, selected_model_path)) |model| {
+        if (model.class_count != default_facts.len) {
+            std.debug.print(
+                "Model file '{s}' has {d} classes, but src/facts.zig has {d} facts. Run: gx_ai train --out {s}\n",
+                .{ selected_model_path, model.class_count, default_facts.len, selected_model_path },
+            );
+            allocator.free(model.weights);
+            allocator.free(model.bias);
+            return error.FactCountMismatch;
+        }
+        std.debug.print("Loaded model from {s} ({d} facts).\n", .{ selected_model_path, model.class_count });
+        answerer = Answerer.fromModel(model, &default_facts);
+    } else |err| {
+        if (model_path != null) {
+            std.debug.print("Could not load model file '{s}': {s}\n", .{ selected_model_path, @errorName(err) });
+            return err;
+        }
+        std.debug.print("No model file found at {s}; training in memory on {d} facts...\n", .{ selected_model_path, default_facts.len });
+        answerer = try Answerer.init(allocator, &default_facts);
+    }
 
     var address = std.Io.net.IpAddress.parse(host, port) catch |err| {
         std.debug.print("Invalid host address '{s}': {s}\n", .{ host, @errorName(err) });
@@ -328,19 +364,23 @@ fn writeJsonString(writer: *std.Io.Writer, text: []const u8) !void {
 fn printUsage() void {
     std.debug.print(
         \\Usage:
-        \\  gx_ai serve [--host 127.0.0.1] [--port 8080]
+        \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--model <path>]
+        \\  gx_ai train [--out <path>]
         \\
-        \\Starts a small web server with:
-        \\  GET  /                      Chat page in the browser
+        \\Options:
+        \\  --model <path>   Load a trained QA model file (default: asset/gx_ai-local.model)
+        \\  --host <ip>      Bind address (default: 127.0.0.1)
+        \\  --port <port>    Port (default: 8080)
+        \\
+        \\Endpoints:
+        \\  GET  /                      Web chat page
         \\  GET  /health                Health check
         \\  GET  /v1/models             OpenAI-compatible model list
-        \\  POST /v1/chat/completions   OpenAI-compatible chat answers (no streaming)
+        \\  POST /v1/chat/completions   OpenAI-compatible chat answers
         \\
         \\Examples:
-        \\  zig build serve -- --port 8080
-        \\  curl http://127.0.0.1:8080/v1/chat/completions \
-        \\    -H "Content-Type: application/json" \
-        \\    -d '{{"messages":[{{"role":"user","content":"Why is the sky blue?"}}]}}'
+        \\  gx_ai train --out asset/gx_ai-local.model
+        \\  gx_ai serve --model asset/gx_ai-local.model --port 8080
         \\
     , .{});
 }

@@ -15,6 +15,11 @@ const train_epochs = 1200;
 const learning_rate: f64 = 0.1;
 pub const min_confidence: f64 = 0.25;
 
+// Model file: tag (11 bytes), 1 pad byte, class count u32, feature count u32.
+const save_tag = "gx_ai-qa-v1";
+const save_header_len = 20;
+const max_model_file_bytes = 64 * 1024 * 1024;
+
 pub const Model = struct {
     class_count: usize,
     weights: [][feature_count]f64,
@@ -89,7 +94,74 @@ pub const Model = struct {
         }
         for (out) |*v| v.* /= total;
     }
+
+    /// Write weights and biases to a binary file.
+    pub fn save(self: *const Model, io: std.Io, path: []const u8) !void {
+        if (self.class_count > std.math.maxInt(u32)) return error.ModelTooLarge;
+        var file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer file.close(io);
+        var buffer: [4096]u8 = undefined;
+        var file_writer = file.writer(io, &buffer);
+        try self.writeTo(&file_writer.interface);
+        try file_writer.interface.flush();
+    }
+
+    /// Load a model from a file written by `save`.
+    /// The caller must check that `class_count` matches its fact list.
+    pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Model {
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_model_file_bytes));
+        defer allocator.free(data);
+        return readFrom(allocator, data);
+    }
+
+    pub fn writeTo(self: *const Model, writer: *std.Io.Writer) !void {
+        var header: [save_header_len]u8 = @splat(0);
+        @memcpy(header[0..save_tag.len], save_tag);
+        std.mem.writeInt(u32, header[12..16], @intCast(self.class_count), .little);
+        std.mem.writeInt(u32, header[16..20], @intCast(feature_count), .little);
+        try writer.writeAll(&header);
+        for (self.weights) |row| {
+            for (row) |value| try writeF64(writer, value);
+        }
+        for (self.bias) |value| try writeF64(writer, value);
+    }
 };
+
+fn writeF64(writer: *std.Io.Writer, value: f64) !void {
+    var bytes: [@sizeOf(f64)]u8 = undefined;
+    std.mem.writeInt(u64, &bytes, @bitCast(value), .little);
+    try writer.writeAll(&bytes);
+}
+
+fn readF64(data: []const u8, offset: *usize) f64 {
+    const bits = std.mem.readInt(u64, data[offset.*..][0..@sizeOf(f64)], .little);
+    offset.* += @sizeOf(f64);
+    return @bitCast(bits);
+}
+
+fn readFrom(allocator: std.mem.Allocator, data: []const u8) !Model {
+    if (data.len < save_header_len) return error.InvalidFile;
+    if (!std.mem.eql(u8, data[0..save_tag.len], save_tag)) return error.InvalidFile;
+    const class_count: usize = std.mem.readInt(u32, data[12..16], .little);
+    const stored_features = std.mem.readInt(u32, data[16..20], .little);
+    if (stored_features != feature_count or class_count == 0) return error.InvalidFile;
+    const value_count = std.math.mul(usize, class_count, feature_count + 1) catch return error.InvalidFile;
+    const value_bytes = std.math.mul(usize, value_count, @sizeOf(f64)) catch return error.InvalidFile;
+    const expected_len = std.math.add(usize, save_header_len, value_bytes) catch return error.InvalidFile;
+    if (data.len != expected_len) return error.InvalidFile;
+
+    const model = try Model.init(allocator, class_count);
+    errdefer {
+        allocator.free(model.weights);
+        allocator.free(model.bias);
+    }
+    var offset: usize = save_header_len;
+    for (model.weights) |*row| {
+        for (row) |*value| value.* = readF64(data, &offset);
+    }
+    for (model.bias) |*value| value.* = readF64(data, &offset);
+    return model;
+}
 
 /// Entry point for a standalone helper binary. Reads the question from the
 /// command line, trains the small model, and writes one answer to stdout.
@@ -296,4 +368,37 @@ test "shared model answers a small fact list" {
 
     try std.testing.expect(hasKnownWord(&test_facts, "Why is the sky blue?"));
     try std.testing.expect(!hasKnownWord(&test_facts, "What is the capital of France?"));
+}
+
+test "model save and load round trip" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const test_facts = [_]Fact{
+        .{ .q = "Why is the sky blue", .a = "Air scatters blue light more than red light." },
+        .{ .q = "What is the speed of light", .a = "About 300,000 kilometers per second." },
+    };
+    var model = try Model.init(std.testing.allocator, test_facts.len);
+    defer {
+        std.testing.allocator.free(model.weights);
+        std.testing.allocator.free(model.bias);
+    }
+    try model.train(std.testing.allocator, &test_facts);
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try model.writeTo(&out.writer);
+    const saved = out.written();
+
+    var loaded = try readFrom(std.testing.allocator, saved);
+    defer {
+        std.testing.allocator.free(loaded.weights);
+        std.testing.allocator.free(loaded.bias);
+    }
+    try std.testing.expectEqual(model.class_count, loaded.class_count);
+    const got = try loaded.predict(arena, "Why is the sky blue?");
+    try std.testing.expectEqualStrings(test_facts[got.class].a, "Air scatters blue light more than red light.");
+
+    try std.testing.expectError(error.InvalidFile, readFrom(std.testing.allocator, "bad"));
+    try std.testing.expectError(error.InvalidFile, readFrom(std.testing.allocator, saved[0 .. saved.len - 1]));
 }

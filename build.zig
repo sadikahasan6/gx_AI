@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
-    // Single binary.
+    // Single binary (CLI + web server).
     const exe = b.addExecutable(.{
         .name = "gx_ai",
         .root_module = b.createModule(.{
@@ -23,50 +23,40 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
-    // `zig build run -- <subcommand> ...`
-    const run_step = b.step("run", "Run gx_ai (use: run -- xor|ask|lm|chat ...)");
+    // `zig build run -- serve ...`
+    const run_step = b.step("run", "Run gx_ai (default: serve)");
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
-    // Convenience: `zig build ask -- "question"`
-    const ask_step = b.step("ask", "Ask the local fact router");
-    const ask_cmd = b.addRunArtifact(exe);
-    ask_cmd.step.dependOn(b.getInstallStep());
-    ask_cmd.addArg("ask");
-    ask_cmd.addPassthruArgs();
-    ask_step.dependOn(&ask_cmd.step);
-
-    // Convenience: `zig build lm -- [options]`
-    const lm_step = b.step("lm", "Train and run the tiny local language model");
-    const lm_cmd = b.addRunArtifact(exe);
-    lm_cmd.step.dependOn(b.getInstallStep());
-    lm_cmd.addArg("lm");
-    lm_cmd.addPassthruArgs();
-    lm_step.dependOn(&lm_cmd.step);
-
-    // Convenience: `zig build chat -- "question"`
-    const chat_step = b.step("chat", "Ask a hosted model (needs ARK_API_KEY and ARK_MODEL)");
-    const chat_cmd = b.addRunArtifact(exe);
-    chat_cmd.step.dependOn(b.getInstallStep());
-    chat_cmd.addArg("chat");
-    chat_cmd.addPassthruArgs();
-    chat_step.dependOn(&chat_cmd.step);
-
-    // Convenience: `zig build serve -- --port 8080`
-    const serve_step = b.step("serve", "Run local llama.cpp-style web server");
+    // `zig build serve -- --host 127.0.0.1 --port 8080 --model asset/gx_ai-local.model`
+    const serve_step = b.step("serve", "Run local web server (CLI + web)");
     const serve_cmd = b.addRunArtifact(exe);
     serve_cmd.step.dependOn(b.getInstallStep());
     serve_cmd.addArg("serve");
     serve_cmd.addPassthruArgs();
     serve_step.dependOn(&serve_cmd.step);
 
+    // `zig build train -- --out asset/gx_ai-local.model`
+    const train_step = b.step("train", "Train the local QA model and save it as a separate .model file");
+    const train_cmd = b.addRunArtifact(exe);
+    train_cmd.step.dependOn(b.getInstallStep());
+    train_cmd.addArg("train");
+    train_cmd.addPassthruArgs();
+    train_step.dependOn(&train_cmd.step);
+
     const mod_tests = b.addTest(.{
         .root_module = mod,
     });
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
+    const exe_tests = b.addTest(.{
+        .root_module = exe.root_module,
+    });
+    const run_exe_tests = b.addRunArtifact(exe_tests);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
+    test_step.dependOn(&run_exe_tests.step);
 }
