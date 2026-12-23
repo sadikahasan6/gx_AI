@@ -14,6 +14,7 @@
 const std = @import("std");
 const qa = @import("qa.zig");
 const ByteTokenizer = @import("tokenizer.zig").ByteTokenizer;
+const train = @import("train.zig");
 const default_facts = @import("facts.zig").facts;
 
 pub const default_host = "127.0.0.1";
@@ -56,10 +57,12 @@ pub const Answerer = struct {
 
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
     const io = init.io;
+    const env = loadEnv(allocator, io, ".env");
 
-    var host: []const u8 = default_host;
-    var port: u16 = default_port;
-    var model_path: ?[]const u8 = null;
+    var host: []const u8 = envGet(env, "GX_HOST") orelse default_host;
+    var port: u16 = if (envGet(env, "GX_PORT")) |p| (std.fmt.parseInt(u16, p, 10) catch default_port) else default_port;
+    var model_path: ?[]const u8 = envGet(env, "GX_MODEL_PATH");
+    var data_path: ?[]const u8 = envGet(env, "GX_DATA_DIR");
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -68,28 +71,23 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             return;
         } else if (std.mem.eql(u8, arg, "--port")) {
             i += 1;
-            if (i >= args.len) {
-                std.debug.print("Missing value for --port.\n", .{});
-                return error.MissingValue;
-            }
+            if (i >= args.len) { std.debug.print("Missing value for --port.\n", .{}); return error.MissingValue; }
             port = std.fmt.parseInt(u16, args[i], 10) catch {
                 std.debug.print("Invalid port: {s}\n", .{args[i]});
                 return error.InvalidPort;
             };
         } else if (std.mem.eql(u8, arg, "--host")) {
             i += 1;
-            if (i >= args.len) {
-                std.debug.print("Missing value for --host.\n", .{});
-                return error.MissingValue;
-            }
+            if (i >= args.len) { std.debug.print("Missing value for --host.\n", .{}); return error.MissingValue; }
             host = args[i];
         } else if (std.mem.eql(u8, arg, "--model")) {
             i += 1;
-            if (i >= args.len) {
-                std.debug.print("Missing value for --model.\n", .{});
-                return error.MissingValue;
-            }
+            if (i >= args.len) { std.debug.print("Missing value for --model.\n", .{}); return error.MissingValue; }
             model_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--data")) {
+            i += 1;
+            if (i >= args.len) { std.debug.print("Missing value for --data.\n", .{}); return error.MissingValue; }
+            data_path = args[i];
         } else {
             std.debug.print("Unknown argument: {s}\n", .{arg});
             printUsage();
@@ -97,27 +95,48 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         }
     }
 
+    // Load facts from external data if provided/found, else use built-in facts.
+    var facts_list = std.ArrayList(qa.Fact).empty;
+    defer facts_list.deinit(allocator);
+    var using_external = false;
+    if (data_path) |p| {
+        try train.loadPath(allocator, io, p, &facts_list);
+        using_external = facts_list.items.len > 0;
+    } else {
+        std.Io.Dir.cwd().access(io, "data", .{}) catch {};
+        if (std.Io.Dir.cwd().openDir(io, "data", .{ .iterate = true })) |d| {
+            var dd = d;
+            dd.close(io);
+            train.loadPath(allocator, io, "data", &facts_list) catch {};
+            using_external = facts_list.items.len > 0;
+        } else |_| {}
+    }
+    const facts: []const qa.Fact = if (using_external) facts_list.items else &default_facts;
+    if (using_external) std.debug.print("Loaded {d} facts from {s}.\n", .{ facts.len, data_path orelse "data" });
+
     var answerer: Answerer = undefined;
     const selected_model_path = model_path orelse default_model_path;
     if (qa.Model.load(allocator, io, selected_model_path)) |model| {
-        if (model.class_count != default_facts.len) {
+        if (model.class_count != facts.len) {
             std.debug.print(
-                "Model file '{s}' has {d} classes, but src/facts.zig has {d} facts. Run: gx_ai train --out {s}\n",
-                .{ selected_model_path, model.class_count, default_facts.len, selected_model_path },
+                "Model file '{s}' has {d} classes, but loaded facts have {d}. Run: gx_ai train --data {s} --out {s}\n",
+                .{ selected_model_path, model.class_count, facts.len, data_path orelse "data", selected_model_path },
             );
             allocator.free(model.weights);
             allocator.free(model.bias);
             return error.FactCountMismatch;
         }
         std.debug.print("Loaded model from {s} ({d} facts).\n", .{ selected_model_path, model.class_count });
-        answerer = Answerer.fromModel(model, &default_facts);
+        answerer = Answerer.fromModel(model, facts);
     } else |err| {
         if (model_path != null) {
             std.debug.print("Could not load model file '{s}': {s}\n", .{ selected_model_path, @errorName(err) });
             return err;
         }
-        std.debug.print("No model file found at {s}; training in memory on {d} facts...\n", .{ selected_model_path, default_facts.len });
-        answerer = try Answerer.init(allocator, &default_facts);
+        std.debug.print("No model file found at {s}; training in memory on {d} facts...\n", .{ selected_model_path, facts.len });
+        var model = try qa.Model.init(allocator, facts.len);
+        try model.train(allocator, facts);
+        answerer = Answerer.fromModel(model, facts);
     }
 
     var address = std.Io.net.IpAddress.parse(host, port) catch |err| {
@@ -361,16 +380,42 @@ fn writeJsonString(writer: *std.Io.Writer, text: []const u8) !void {
     try writer.writeByte('"');
 }
 
+const Env = struct { keys: std.ArrayList([]const u8), vals: std.ArrayList([]const u8) };
+
+fn loadEnv(allocator: std.mem.Allocator, io: std.Io, path: []const u8) Env {
+    var env = Env{ .keys = .empty, .vals = .empty };
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch return env;
+    var it = std.mem.splitScalar(u8, data, '\n');
+    while (it.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        const val = std.mem.trim(u8, line[eq + 1 ..], " \t");
+        env.keys.append(allocator, key) catch {};
+        env.vals.append(allocator, val) catch {};
+    }
+    return env;
+}
+
+fn envGet(env: Env, key: []const u8) ?[]const u8 {
+    for (env.keys.items, 0..) |k, idx| {
+        if (std.mem.eql(u8, k, key)) return env.vals.items[idx];
+    }
+    return null;
+}
+
 fn printUsage() void {
     std.debug.print(
         \\Usage:
-        \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--model <path>]
-        \\  gx_ai train [--out <path>]
+        \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--model <path>] [--data <dir>]
+        \\  gx_ai train [--data <dir>] [--out <model.model>]
         \\
         \\Options:
-        \\  --model <path>   Load a trained QA model file (default: asset/gx_ai-local.model)
-        \\  --host <ip>      Bind address (default: 127.0.0.1)
-        \\  --port <port>    Port (default: 8080)
+        \\  --model <path>   Trained model file (default: asset/gx_ai-local.model or .env GX_MODEL_PATH)
+        \\  --data <path>    JSON facts file/dir (default: ./data or .env GX_DATA_DIR)
+        \\  --host <ip>      Bind address (default: 127.0.0.1 or .env GX_HOST)
+        \\  --port <port>    Port (default: 8080 or .env GX_PORT)
         \\
         \\Endpoints:
         \\  GET  /                      Web chat page

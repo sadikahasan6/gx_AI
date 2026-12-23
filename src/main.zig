@@ -3,8 +3,9 @@ const builtin = @import("builtin");
 const gx_ai = @import("gx_ai");
 const server = gx_ai.server;
 const train = gx_ai.train;
+const init_cmd = gx_ai.init_cmd;
 
-pub const version = "0.0.0";
+pub const version = "0.0.1";
 const install_sh_url = "https://codeberg.org/sadikahasan6/gx_AI/raw/branch/main/install.sh";
 const install_ps1_url = "https://codeberg.org/sadikahasan6/gx_AI/raw/branch/main/install.ps1";
 
@@ -23,6 +24,8 @@ pub fn main(init: std.process.Init) !void {
         return server.run(init, allocator, rest);
     } else if (std.mem.eql(u8, cmd, "train")) {
         return train.run(init, allocator, rest);
+    } else if (std.mem.eql(u8, cmd, "init")) {
+        return init_cmd.run(init, allocator, rest);
     } else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
         std.debug.print("gx_ai {s}\n", .{version});
         return;
@@ -52,8 +55,9 @@ fn printUsage() void {
         \\gx_ai - local AI server (CLI + web)
         \\
         \\Usage:
-        \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--model asset/gx_ai-local.model]
-        \\  gx_ai train [--out asset/gx_ai-local.model]
+        \\  gx_ai init [name]                         Create .env + data/<name>.json + models/
+        \\  gx_ai train [--data data] [--out models/name.model]
+        \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--model models/name.model]
         \\  gx_ai version
         \\  gx_ai upgrade
         \\

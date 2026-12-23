@@ -6,6 +6,7 @@ pub const facts = @import("facts.zig");
 pub const server = @import("server.zig");
 pub const train = @import("train.zig");
 pub const tokenizer = @import("tokenizer.zig");
+pub const init_cmd = @import("init_cmd.zig");
 
 test {
     _ = @import("qa.zig");
