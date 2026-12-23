@@ -3,7 +3,7 @@ set -eu
 
 APP_NAME="gx_ai"
 FOLDER_NAME="gx_ai"
-BASE_URL="${GX_AI_BASE_URL:-https://codeberg.org/sadikahasan6/gx_AI/releases/download/latest}"
+BASE_URL="${GX_AI_BASE_URL:-https://sadikahasan6.codeberg.page/gx_ai/dist}"
 INSTALL_DIR="$HOME/.$FOLDER_NAME/bin"
 MODEL_DIR="$HOME/.$FOLDER_NAME/model"
 
@@ -78,12 +78,29 @@ mkdir -p "$INSTALL_DIR" "$MODEL_DIR"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+FROM_SOURCE=0
 info "Downloading ${BOLD}$TARGET.tar.gz${RESET}"
-download "$TMP_DIR/$TARGET.tar.gz"
-verify_checksum "$TMP_DIR/$TARGET.tar.gz" "$TARGET.tar.gz"
-tar -xzf "$TMP_DIR/$TARGET.tar.gz" -C "$INSTALL_DIR"
-chmod +x "$INSTALL_DIR/$APP_NAME"
-ok "Installed binary to $INSTALL_DIR/$APP_NAME"
+if download "$TMP_DIR/$TARGET.tar.gz" 2>/dev/null && verify_checksum "$TMP_DIR/$TARGET.tar.gz" "$TARGET.tar.gz" 2>/dev/null; then
+  tar -xzf "$TMP_DIR/$TARGET.tar.gz" -C "$INSTALL_DIR"
+  chmod +x "$INSTALL_DIR/$APP_NAME"
+  ok "Installed binary to $INSTALL_DIR/$APP_NAME"
+else
+  info "No release binary found; building from source"
+  command -v git >/dev/null 2>&1 || fail "git is required for source build"
+  command -v zig >/dev/null 2>&1 || fail "zig is required for source build (Zig 0.17.1+)"
+  SRC_DIR="$HOME/.$FOLDER_NAME/src"
+  if [ -d "$SRC_DIR/.git" ]; then
+    git -C "$SRC_DIR" pull --ff-only
+  else
+    rm -rf "$SRC_DIR"
+    git clone "https://codeberg.org/sadikahasan6/gx_AI.git" "$SRC_DIR"
+  fi
+  (cd "$SRC_DIR" && zig build -Doptimize=ReleaseFast)
+  cp "$SRC_DIR/zig-out/bin/gx_ai" "$INSTALL_DIR/$APP_NAME"
+  chmod +x "$INSTALL_DIR/$APP_NAME"
+  FROM_SOURCE=1
+  ok "Built and installed binary to $INSTALL_DIR/$APP_NAME"
+fi
 
 if [ "$OS" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
   xattr -d com.apple.quarantine "$INSTALL_DIR/$APP_NAME" 2>/dev/null || true

@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $AppName = "gx_ai"
 $InstallDir = "$env:USERPROFILE\.gx_ai\bin"
 $ModelDir = "$env:USERPROFILE\.gx_ai\model"
-$BaseUrl = if ($env:GX_AI_BASE_URL) { $env:GX_AI_BASE_URL } else { "https://codeberg.org/sadikahasan6/gx_AI/releases/download/latest" }
+$BaseUrl = if ($env:GX_AI_BASE_URL) { $env:GX_AI_BASE_URL } else { "https://sadikahasan6.codeberg.page/gx_ai/dist" }
 
 if (-not [Environment]::Is64BitOperatingSystem) {
     Write-Error "32-bit Windows is not supported."
