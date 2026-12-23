@@ -17,10 +17,25 @@ const xor_targets = [_][]const f64{
 };
 
 // Binary dataset layout: 8-byte tag, three little-endian u32 counts,
-// then every input value and every target value as little-endian f64.
-const data_header = "GXAIDAT1";
+// then every input value and every target value as little-endian numbers.
+const data_header = "GXAIDAT1"; // f64 values, 8 bytes each
+const data_header_f16 = "GXAIDAT2"; // f16 values, 2 bytes each
 const data_header_len = data_header.len + 3 * @sizeOf(u32);
 const max_data_file_bytes = 64 * 1024 * 1024;
+
+/// Number format used by `Dataset.save`. `f16` uses 2 bytes per value
+/// instead of 8 and rounds each value slightly.
+pub const DataFormat = enum {
+    f64,
+    f16,
+
+    fn bytesPerValue(self: DataFormat) usize {
+        return switch (self) {
+            .f64 => @sizeOf(f64),
+            .f16 => @sizeOf(f16),
+        };
+    }
+};
 
 /// A set of examples to learn from.
 /// `inputs[k]` goes with `targets[k]`; each pair is one example.
@@ -28,9 +43,9 @@ pub const Dataset = struct {
     inputs: []const []const f64,
     targets: []const []const f64,
 
-    /// Save the dataset to a binary file. Values are written as raw bytes,
-    /// so loading needs no text parsing and no rounding.
-    pub fn save(self: Dataset, io: std.Io, path: []const u8) !void {
+    /// Save the dataset to a binary file. Use `.f64` for exact values or
+    /// `.f16` for half the size with small rounding.
+    pub fn save(self: Dataset, io: std.Io, path: []const u8, format: DataFormat) !void {
         if (self.inputs.len != self.targets.len) return error.DatasetSizeMismatch;
         if (self.inputs.len == 0) return error.EmptyDataset;
         if (self.inputs.len > std.math.maxInt(u32)) return error.DatasetTooLarge;
@@ -51,7 +66,11 @@ pub const Dataset = struct {
         const writer = &file_writer.interface;
 
         var header: [data_header_len]u8 = undefined;
-        @memcpy(header[0..8], data_header);
+        const tag = switch (format) {
+            .f64 => data_header,
+            .f16 => data_header_f16,
+        };
+        @memcpy(header[0..8], tag);
         std.mem.writeInt(u32, header[8..12], @intCast(self.inputs.len), .little);
         std.mem.writeInt(u32, header[12..16], @intCast(input_width), .little);
         std.mem.writeInt(u32, header[16..20], @intCast(target_width), .little);
@@ -59,16 +78,10 @@ pub const Dataset = struct {
 
         // Row-major: all inputs first, then all targets.
         for (self.inputs) |row| {
-            for (row) |value| {
-                const bytes = encodeF64(value);
-                try writer.writeAll(&bytes);
-            }
+            for (row) |value| try writeValue(writer, value, format);
         }
         for (self.targets) |row| {
-            for (row) |value| {
-                const bytes = encodeF64(value);
-                try writer.writeAll(&bytes);
-            }
+            for (row) |value| try writeValue(writer, value, format);
         }
         try writer.flush();
     }
@@ -103,7 +116,13 @@ pub const OwnedDataset = struct {
         defer allocator.free(data);
 
         if (data.len < data_header_len) return error.InvalidFile;
-        if (!std.mem.eql(u8, data[0..8], data_header)) return error.InvalidFile;
+        const format: DataFormat = if (std.mem.eql(u8, data[0..8], data_header))
+            .f64
+        else if (std.mem.eql(u8, data[0..8], data_header_f16))
+            .f16
+        else
+            return error.InvalidFile;
+        const value_size = format.bytesPerValue();
 
         const rows = std.mem.readInt(u32, data[8..12], .little);
         const input_cols = std.mem.readInt(u32, data[12..16], .little);
@@ -118,7 +137,7 @@ pub const OwnedDataset = struct {
         const input_count = std.math.mul(usize, row_count, input_width) catch return error.InvalidFile;
         const target_count = std.math.mul(usize, row_count, target_width) catch return error.InvalidFile;
         const value_count = std.math.add(usize, input_count, target_count) catch return error.InvalidFile;
-        const value_bytes = std.math.mul(usize, value_count, @sizeOf(f64)) catch return error.InvalidFile;
+        const value_bytes = std.math.mul(usize, value_count, value_size) catch return error.InvalidFile;
         const expected_len = std.math.add(usize, data_header_len, value_bytes) catch return error.InvalidFile;
         if (data.len != expected_len) return error.InvalidFile;
 
@@ -129,12 +148,12 @@ pub const OwnedDataset = struct {
 
         var offset: usize = data_header_len;
         for (input_data) |*value| {
-            value.* = decodeF64(data, offset);
-            offset += @sizeOf(f64);
+            value.* = decodeValue(data, offset, format);
+            offset += value_size;
         }
         for (target_data) |*value| {
-            value.* = decodeF64(data, offset);
-            offset += @sizeOf(f64);
+            value.* = decodeValue(data, offset, format);
+            offset += value_size;
         }
 
         const input_rows = try allocator.alloc([]const f64, row_count);
@@ -156,15 +175,34 @@ pub const OwnedDataset = struct {
     }
 };
 
-fn encodeF64(value: f64) [@sizeOf(f64)]u8 {
-    var bytes: [@sizeOf(f64)]u8 = undefined;
-    std.mem.writeInt(u64, &bytes, @bitCast(value), .little);
-    return bytes;
+fn writeValue(writer: *std.Io.Writer, value: f64, format: DataFormat) !void {
+    switch (format) {
+        .f64 => {
+            var bytes: [@sizeOf(f64)]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, @bitCast(value), .little);
+            try writer.writeAll(&bytes);
+        },
+        .f16 => {
+            const small: f16 = @floatCast(value);
+            var bytes: [@sizeOf(f16)]u8 = undefined;
+            std.mem.writeInt(u16, &bytes, @bitCast(small), .little);
+            try writer.writeAll(&bytes);
+        },
+    }
 }
 
-fn decodeF64(data: []const u8, offset: usize) f64 {
-    const bits = std.mem.readInt(u64, data[offset..][0..@sizeOf(f64)], .little);
-    return @bitCast(bits);
+fn decodeValue(data: []const u8, offset: usize, format: DataFormat) f64 {
+    return switch (format) {
+        .f64 => blk: {
+            const bits = std.mem.readInt(u64, data[offset..][0..@sizeOf(f64)], .little);
+            break :blk @bitCast(bits);
+        },
+        .f16 => blk: {
+            const bits = std.mem.readInt(u16, data[offset..][0..@sizeOf(f16)], .little);
+            const small: f16 = @bitCast(bits);
+            break :blk @floatCast(small);
+        },
+    };
 }
 
 /// Runs epochs over a dataset and updates the network along the way.
@@ -281,7 +319,7 @@ test "save and load dataset as binary" {
     defer allocator.free(path);
 
     const dataset = Dataset{ .inputs = &xor_inputs, .targets = &xor_targets };
-    try dataset.save(io, path);
+    try dataset.save(io, path, .f64);
 
     // 20-byte header, then 4 * (2 + 1) = 12 numbers of 8 bytes each.
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024));
@@ -310,6 +348,87 @@ test "save and load dataset as binary" {
         const output = try net.forward(input);
         try std.testing.expect(@abs(output[0] - target[0]) < 0.1);
     }
+}
+
+test "save and load dataset as binary f16" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buffer);
+    const dir = dir_buffer[0..dir_len];
+    const path = try std.fmt.allocPrint(allocator, "{s}/xor-f16.bin", .{dir});
+    defer allocator.free(path);
+
+    const dataset = Dataset{ .inputs = &xor_inputs, .targets = &xor_targets };
+    try dataset.save(io, path, .f16);
+
+    // 20-byte header, then 12 numbers of 2 bytes each.
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024));
+    defer allocator.free(bytes);
+    try std.testing.expectEqual(@as(usize, 20 + 12 * 2), bytes.len);
+    try std.testing.expectEqualStrings(data_header_f16, bytes[0..8]);
+
+    var loaded = try OwnedDataset.load(allocator, io, path);
+    defer loaded.deinit();
+    const view = loaded.view();
+    for (dataset.inputs, view.inputs) |want, got| {
+        try std.testing.expectEqualSlices(f64, want, got);
+    }
+    for (dataset.targets, view.targets) |want, got| {
+        try std.testing.expectEqualSlices(f64, want, got);
+    }
+
+    // The loaded f16 dataset can be used to train a new network.
+    var prng = std.Random.DefaultPrng.init(42);
+    var net = try Network.init(allocator, &.{ 2, 4, 1 }, prng.random());
+    defer net.deinit();
+    var trainer = Trainer.init(&net, 0.5, 20_000);
+    _ = try trainer.train(view);
+    for (xor_inputs, xor_targets) |input, target| {
+        const output = try net.forward(input);
+        try std.testing.expect(@abs(output[0] - target[0]) < 0.1);
+    }
+
+    // Values that are not exact in f16 come back close, not equal.
+    const odd_inputs = [_][]const f64{&.{ 0.1, 0.2 }};
+    const odd_targets = [_][]const f64{&.{0.3}};
+    const odd = Dataset{ .inputs = &odd_inputs, .targets = &odd_targets };
+    const odd_path = try std.fmt.allocPrint(allocator, "{s}/odd-f16.bin", .{dir});
+    defer allocator.free(odd_path);
+    try odd.save(io, odd_path, .f16);
+    var odd_loaded = try OwnedDataset.load(allocator, io, odd_path);
+    defer odd_loaded.deinit();
+    try std.testing.expect(@abs(odd_loaded.view().inputs[0][0] - 0.1) < 1e-3);
+    try std.testing.expect(@abs(odd_loaded.view().targets[0][0] - 0.3) < 1e-3);
+
+    // f16 size checks: shorter and longer files must fail.
+    const cut_path = try std.fmt.allocPrint(allocator, "{s}/cut-f16.bin", .{dir});
+    defer allocator.free(cut_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cut_path, .data = bytes[0 .. bytes.len - 1] });
+    try std.testing.expectError(error.InvalidFile, OwnedDataset.load(allocator, io, cut_path));
+
+    const extra = try allocator.alloc(u8, bytes.len + 1);
+    defer allocator.free(extra);
+    @memcpy(extra[0..bytes.len], bytes);
+    extra[bytes.len] = 0;
+    const extra_path = try std.fmt.allocPrint(allocator, "{s}/extra-f16.bin", .{dir});
+    defer allocator.free(extra_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = extra_path, .data = extra });
+    try std.testing.expectError(error.InvalidFile, OwnedDataset.load(allocator, io, extra_path));
+
+    // An f16 header with no values after it must fail too.
+    var short_header: [data_header_len]u8 = undefined;
+    @memcpy(short_header[0..8], data_header_f16);
+    std.mem.writeInt(u32, short_header[8..12], 1, .little);
+    std.mem.writeInt(u32, short_header[12..16], 1, .little);
+    std.mem.writeInt(u32, short_header[16..20], 1, .little);
+    const short_path = try std.fmt.allocPrint(allocator, "{s}/short-f16.bin", .{dir});
+    defer allocator.free(short_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = short_path, .data = &short_header });
+    try std.testing.expectError(error.InvalidFile, OwnedDataset.load(allocator, io, short_path));
 }
 
 test "binary dataset load rejects bad files safely" {
@@ -368,7 +487,7 @@ test "binary dataset load rejects bad files safely" {
     const good_path = try std.fmt.allocPrint(allocator, "{s}/good.bin", .{dir});
     defer allocator.free(good_path);
     const dataset = Dataset{ .inputs = &xor_inputs, .targets = &xor_targets };
-    try dataset.save(io, good_path);
+    try dataset.save(io, good_path, .f64);
     const good_bytes = try std.Io.Dir.cwd().readFileAlloc(io, good_path, allocator, .limited(1024));
     defer allocator.free(good_bytes);
     const extra = try allocator.alloc(u8, good_bytes.len + 1);

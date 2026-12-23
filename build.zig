@@ -140,6 +140,60 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
 
+    // Tiny transformer language model demo (separate from the XOR example).
+    const lm_exe = b.addExecutable(.{
+        .name = "gx_lm",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/lm_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "gx_ai", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(lm_exe);
+    const lm_run = b.addRunArtifact(lm_exe);
+    lm_run.step.dependOn(b.getInstallStep());
+    lm_run.addPassthruArgs();
+    const lm_step = b.step("lm", "Train and run the tiny language model demo");
+    lm_step.dependOn(&lm_run.step);
+
+    // Hosted chat helper over an OpenAI-compatible API.
+    const chat_exe = b.addExecutable(.{
+        .name = "gx_chat",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/chat.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    b.installArtifact(chat_exe);
+    const chat_run = b.addRunArtifact(chat_exe);
+    chat_run.step.dependOn(b.getInstallStep());
+    chat_run.addPassthruArgs();
+    const chat_step = b.step("chat", "Ask a hosted model a question (needs ARK_API_KEY and ARK_MODEL)");
+    chat_step.dependOn(&chat_run.step);
+
+    // Local science helper trained on facts written by hand (no hosted API).
+    const ask_exe = b.addExecutable(.{
+        .name = "gx_ask",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/knowledge.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "gx_ai", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(ask_exe);
+    const ask_run = b.addRunArtifact(ask_exe);
+    ask_run.step.dependOn(b.getInstallStep());
+    ask_run.addPassthruArgs();
+    const ask_step = b.step("ask", "Train and ask the local small science helper");
+    ask_step.dependOn(&ask_run.step);
+
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
     // The Zig build system is entirely implemented in userland, which means

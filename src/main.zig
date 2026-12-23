@@ -1,8 +1,9 @@
 const std = @import("std");
 const gx_ai = @import("gx_ai");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.page_allocator;
+    const io = init.io;
 
     // The random number generator decides the starting knobs.
     // A fixed seed (42) means every run starts with the same knobs,
@@ -60,4 +61,9 @@ pub fn main() !void {
             target[0],
         });
     }
+
+    // Keep a copy of the trained weights in the project folder.
+    const weights_path = "gx_ai-weights.txt";
+    try net.save(io, weights_path);
+    std.debug.print("\nSaved trained weights to {s}\n", .{weights_path});
 }
