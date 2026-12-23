@@ -31,6 +31,8 @@ const builtin_corpus =
     \\
 ;
 
+const Schedule = enum { cosine, linear, constant };
+
 const Options = struct {
     corpus_path: ?[]const u8 = null,
     save_path: ?[]const u8 = null,
@@ -47,9 +49,15 @@ const Options = struct {
     n_layers: usize = 2,
     mlp_dim: usize = 96,
     learning_rate: f64 = 0.01,
+    lr_given: bool = false,
     vocab_size: usize = 512,
     use_bpe: bool = false,
     save_every: usize = 0,
+    threads: usize = 0, // 0 = one per CPU
+    accum: usize = 1,
+    grad_clip: f64 = 1.0,
+    schedule: Schedule = .cosine,
+    warmup: usize = 0, // 0 = 5% of steps
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -65,6 +73,9 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         printUsage();
         return err;
     };
+
+    const threads = if (opts.threads == 0) (std.Thread.getCpuCount() catch 1) else opts.threads;
+    @import("lm.zig").setThreads(threads);
 
     var prng = std.Random.DefaultPrng.init(42);
     const rng = prng.random();
@@ -134,6 +145,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         break :blk fresh;
     };
     defer model.deinit();
+    if (loaded_model != null and opts.lr_given) model.config.learning_rate = opts.learning_rate;
 
     const should_train = opts.load_path == null or opts.corpus_path != null;
 
@@ -143,6 +155,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         try ByteTokenizer.encode(allocator, corpus);
     defer allocator.free(tokens);
 
+    var final_step: usize = 0;
     if (should_train) {
         const block = model.config.context_len;
         if (tokens.len <= block) {
@@ -150,19 +163,48 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             return error.CorpusTooSmall;
         }
 
-        std.debug.print("Training on {d} tokens for {d} steps (context {d})...\n", .{ tokens.len, opts.steps, block });
-        for (0..opts.steps) |step| {
-            const max_start = tokens.len - block - 1;
-            const start = rng.uintLessThan(usize, max_start + 1);
-            const loss = try model.trainStep(tokens[start .. start + block], tokens[start + 1 .. start + block + 1]);
-            if (step == 0 or (step + 1) % 100 == 0 or step + 1 == opts.steps) {
-                std.debug.print("step {d:>5}  loss {d:.4}\n", .{ step + 1, loss });
+        var start_step: usize = 0;
+        if (opts.load_path orelse opts.bundle_path) |resume_path| {
+            if (readProgressStep(allocator, io, resume_path)) |st| {
+                start_step = st;
+                std.debug.print("Resuming from step {d} (target {d}).\n", .{ st, opts.steps });
             }
-            if (opts.save_every > 0 and (step + 1) % opts.save_every == 0) {
-                const cp = opts.bundle_path orelse opts.save_path;
-                if (cp) |p| {
-                    try lm_bundle.save(allocator, io, p, &model, if (bpe) |*t| t else null);
-                    std.debug.print("  checkpoint saved to {s}\n", .{p});
+        }
+        final_step = start_step;
+
+        if (start_step >= opts.steps) {
+            std.debug.print("Already at step {d} (target {d}); nothing to train.\n", .{ start_step, opts.steps });
+        } else {
+            const accum = @max(opts.accum, 1);
+            const warmup = if (opts.warmup > 0) opts.warmup else @max(opts.steps / 20, 1);
+            const base_lr = model.config.learning_rate;
+            std.debug.print(
+                "Training on {d} tokens from step {d} to {d} (context {d}, accum {d}, threads {d}, schedule {s})...\n",
+                .{ tokens.len, start_step, opts.steps, block, accum, threads, @tagName(opts.schedule) },
+            );
+            var step = start_step;
+            while (step < opts.steps) : (step += 1) {
+                model.config.learning_rate = lrAt(base_lr, step, opts.steps, warmup, opts.schedule);
+                model.beginBatch();
+                var loss_sum: f64 = 0;
+                for (0..accum) |_| {
+                    const max_start = tokens.len - block - 1;
+                    const start = rng.uintLessThan(usize, max_start + 1);
+                    loss_sum += try model.accumulateStep(tokens[start .. start + block], tokens[start + 1 .. start + block + 1]);
+                }
+                model.finishBatch(opts.grad_clip);
+                const loss = loss_sum / @as(f64, @floatFromInt(accum));
+                final_step = step + 1;
+                if (step == start_step or (step + 1) % 100 == 0 or step + 1 == opts.steps) {
+                    std.debug.print("step {d:>5}  loss {d:.4}  lr {d:.5}\n", .{ step + 1, loss, model.config.learning_rate });
+                }
+                if (opts.save_every > 0 and (step + 1) % opts.save_every == 0) {
+                    const cp = opts.bundle_path orelse opts.save_path;
+                    if (cp) |p| {
+                        try lm_bundle.save(allocator, io, p, &model, if (bpe) |*t| t else null);
+                        writeProgressStep(allocator, io, p, step + 1);
+                        std.debug.print("  checkpoint saved to {s} (step {d})\n", .{ p, step + 1 });
+                    }
                 }
             }
         }
@@ -174,7 +216,8 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     const out_path = opts.bundle_path orelse opts.save_path;
     if (out_path) |path| {
         try lm_bundle.save(allocator, io, path, &model, if (bpe) |*t| t else null);
-        std.debug.print("Saved model to {s}\n", .{path});
+        if (should_train) writeProgressStep(allocator, io, path, final_step);
+        std.debug.print("Saved model to {s} (step {d})\n", .{ path, final_step });
     }
     // Optional: also save separate tokenizer if explicitly requested.
     if (opts.tok_path) |tp| {
@@ -277,12 +320,76 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             opts.learning_rate = try std.fmt.parseFloat(f64, args[i]);
+            opts.lr_given = true;
+        } else if (std.mem.eql(u8, arg, "--threads")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.threads = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--accum")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.accum = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--grad-clip")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.grad_clip = try std.fmt.parseFloat(f64, args[i]);
+        } else if (std.mem.eql(u8, arg, "--schedule")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.schedule = if (std.mem.eql(u8, args[i], "constant"))
+                .constant
+            else if (std.mem.eql(u8, args[i], "linear"))
+                .linear
+            else if (std.mem.eql(u8, args[i], "cosine"))
+                .cosine
+            else
+                return error.InvalidValue;
+        } else if (std.mem.eql(u8, arg, "--warmup")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.warmup = try std.fmt.parseInt(usize, args[i], 10);
         } else {
             std.debug.print("Unknown argument: {s}\n", .{arg});
             return error.UnknownArgument;
         }
     }
     return opts;
+}
+
+fn progressPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}.progress", .{path});
+}
+
+fn readProgressStep(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?usize {
+    const pp = progressPath(allocator, path) catch return null;
+    defer allocator.free(pp);
+    const data = std.Io.Dir.cwd().readFileAlloc(io, pp, allocator, .limited(256)) catch return null;
+    defer allocator.free(data);
+    return std.fmt.parseInt(usize, std.mem.trim(u8, data, " \t\r\n"), 10) catch null;
+}
+
+fn writeProgressStep(allocator: std.mem.Allocator, io: std.Io, path: []const u8, step: usize) void {
+    const pp = progressPath(allocator, path) catch return;
+    defer allocator.free(pp);
+    const content = std.fmt.allocPrint(allocator, "{d}\n", .{step}) catch return;
+    defer allocator.free(content);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = pp, .data = content }) catch {};
+}
+
+/// Warmup then cosine/linear decay down to 10% of the base rate.
+fn lrAt(base: f64, step: usize, total: usize, warmup: usize, schedule: Schedule) f64 {
+    if (warmup > 0 and step < warmup) {
+        const t = @as(f64, @floatFromInt(step + 1)) / @as(f64, @floatFromInt(warmup));
+        return base * @min(t, 1.0);
+    }
+    if (schedule == .constant or total <= warmup + 1) return base;
+    const progress = @as(f64, @floatFromInt(step - warmup)) / @as(f64, @floatFromInt(total - warmup));
+    const p = @min(@max(progress, 0.0), 1.0);
+    return switch (schedule) {
+        .cosine => base * (0.1 + 0.9 * 0.5 * (1.0 + @cos(std.math.pi * p))),
+        .linear => base * (1.0 - 0.9 * p),
+        .constant => base,
+    };
 }
 
 fn loadCorpus(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
@@ -337,6 +444,12 @@ fn printUsage() void {
         \\  --layers <n>      Transformer layers for a new model (default: 2)
         \\  --mlp <n>         MLP hidden size for a new model (default: 96)
         \\  --lr <x>          Learning rate for a new model (default: 0.01)
+        \\  --threads <n>     Worker threads for training (default: one per CPU)
+        \\  --accum <n>       Micro-batches per update (default: 1)
+        \\  --grad-clip <x>   Gradient clipping norm, 0 disables (default: 1.0)
+        \\  --schedule <s>    LR schedule: cosine, linear, constant (default: cosine)
+        \\  --warmup <n>      Warmup steps (default: 5% of steps)
+        \\  --save-every <n>  Save a checkpoint every n steps
         \\  --help            Show this help
         \\
         \\Examples:

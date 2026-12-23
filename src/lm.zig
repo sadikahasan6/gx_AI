@@ -37,6 +37,49 @@ pub const Config = struct {
 
 const Fill = enum { zeros, ones, random };
 
+/// Worker threads used by the linear layers (1 = single-threaded).
+var train_threads: usize = 1;
+const max_parallel_threads = 32;
+/// Below this many multiply-adds, threading costs more than it saves.
+const parallel_work_threshold: usize = 256 * 1024;
+
+pub fn setThreads(n: usize) void {
+    train_threads = @max(n, 1);
+}
+
+pub fn threadCount() usize {
+    return train_threads;
+}
+
+/// Split [0, total) into ranges and run `work` on each, in parallel when useful.
+fn runRange(comptime Ctx: type, ctx: Ctx, comptime work: fn (Ctx, usize, usize) void, total: usize) void {
+    const threads = @min(train_threads, total);
+    if (threads <= 1) {
+        work(ctx, 0, total);
+        return;
+    }
+    const chunk = (total + threads - 1) / threads;
+    var handles: [max_parallel_threads]std.Thread = undefined;
+    var spawned: usize = 0;
+    var next: usize = chunk;
+    while (next < total and spawned < threads - 1 and spawned < handles.len) {
+        const end = @min(next + chunk, total);
+        if (std.Thread.spawn(.{}, struct {
+            fn run(c: Ctx, s: usize, e: usize) void {
+                work(c, s, e);
+            }
+        }.run, .{ ctx, next, end })) |h| {
+            handles[spawned] = h;
+            spawned += 1;
+            next = end;
+        } else |_| break;
+    }
+    work(ctx, 0, @min(chunk, total));
+    // If spawning failed, finish the remaining ranges here.
+    work(ctx, next, total);
+    for (handles[0..spawned]) |h| h.join();
+}
+
 /// One trainable tensor plus its gradient and Adam optimizer state.
 const Param = struct {
     data: []f64,
@@ -339,6 +382,19 @@ pub const LanguageModel = struct {
     /// `inputs` and `targets` must have the same length, from 1 to `context_len`.
     /// Returns the cross-entropy loss before the update.
     pub fn trainStep(self: *LanguageModel, inputs: []const u16, targets: []const u16) !f64 {
+        self.beginBatch();
+        const loss = try self.accumulateStep(inputs, targets);
+        self.finishBatch(0);
+        return loss;
+    }
+
+    /// Zero the gradients before a batch of `accumulateStep` calls.
+    pub fn beginBatch(self: *LanguageModel) void {
+        self.zeroGrad();
+    }
+
+    /// Forward + backward for one sample, accumulating gradients (no update).
+    pub fn accumulateStep(self: *LanguageModel, inputs: []const u16, targets: []const u16) !f64 {
         if (inputs.len == 0 or inputs.len != targets.len or inputs.len > self.config.context_len)
             return error.InvalidSequence;
 
@@ -347,11 +403,32 @@ pub const LanguageModel = struct {
         const arena = arena_state.allocator();
 
         const fwd = try self.forward(arena, inputs);
-        self.zeroGrad();
-        const loss = try self.backward(arena, inputs, targets, fwd);
+        return self.backward(arena, inputs, targets, fwd);
+    }
+
+    /// Clip gradients by global norm (no-op for clip <= 0).
+    pub fn clipGradients(self: *LanguageModel, max_norm: f64) void {
+        if (!(max_norm > 0)) return;
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const params = self.collectParams(arena_state.allocator()) catch return;
+        var total: f64 = 0;
+        for (params) |p| {
+            for (p.grad) |g| total += g * g;
+        }
+        const norm = @sqrt(total);
+        if (norm <= max_norm or norm == 0) return;
+        const scale = max_norm / (norm + 1e-12);
+        for (params) |p| {
+            for (p.grad) |*g| g.* *= scale;
+        }
+    }
+
+    /// Apply the accumulated gradients (clip + Adam update).
+    pub fn finishBatch(self: *LanguageModel, grad_clip: f64) void {
+        self.clipGradients(grad_clip);
         self.step_count += 1;
         self.adamStep();
-        return loss;
     }
 
     /// Cross-entropy loss without changing the weights.
@@ -844,6 +921,26 @@ fn sampleToken(logits: []const f64, temperature: f64, rng: std.Random) u16 {
     return @intCast(logits.len - 1);
 }
 
+const LinearFwdCtx = struct {
+    x: []const f64,
+    w: []const f64,
+    b: ?[]const f64,
+    out: []f64,
+    in_dim: usize,
+    out_dim: usize,
+};
+
+fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
+    for (start..end) |idx| {
+        const t = idx / ctx.out_dim;
+        const o = idx % ctx.out_dim;
+        const x_row = ctx.x[t * ctx.in_dim .. (t + 1) * ctx.in_dim];
+        var sum: f64 = if (ctx.b) |bb| bb[o] else 0.0;
+        for (0..ctx.in_dim) |i| sum += x_row[i] * ctx.w[i * ctx.out_dim + o];
+        ctx.out[idx] = sum;
+    }
+}
+
 // out[t][o] = sum_i x[t][i] * w[i][o] + b[o]
 fn linearForward(
     x: []const f64,
@@ -854,6 +951,11 @@ fn linearForward(
     in_dim: usize,
     out_dim: usize,
 ) void {
+    const total = tokens * out_dim;
+    if (train_threads > 1 and total * in_dim >= parallel_work_threshold) {
+        runRange(LinearFwdCtx, LinearFwdCtx{ .x = x, .w = w, .b = b, .out = out, .in_dim = in_dim, .out_dim = out_dim }, linearForwardRange, total);
+        return;
+    }
     for (0..tokens) |t| {
         const x_row = x[t * in_dim .. (t + 1) * in_dim];
         for (0..out_dim) |o| {
@@ -861,6 +963,47 @@ fn linearForward(
             for (0..in_dim) |i| sum += x_row[i] * w[i * out_dim + o];
             out[t * out_dim + o] = sum;
         }
+    }
+}
+
+const LinearBwdWeightCtx = struct {
+    x: []const f64,
+    dout: []const f64,
+    dw: []f64,
+    db: ?[]f64,
+    tokens: usize,
+    in_dim: usize,
+    out_dim: usize,
+};
+
+fn linearBackwardWeightRange(ctx: LinearBwdWeightCtx, start: usize, end: usize) void {
+    for (start..end) |o| {
+        var db_sum: f64 = 0.0;
+        for (0..ctx.tokens) |t| {
+            const g = ctx.dout[t * ctx.out_dim + o];
+            db_sum += g;
+            const x_row = ctx.x[t * ctx.in_dim .. (t + 1) * ctx.in_dim];
+            for (0..ctx.in_dim) |i| ctx.dw[i * ctx.out_dim + o] += x_row[i] * g;
+        }
+        if (ctx.db) |bb| bb[o] += db_sum;
+    }
+}
+
+const LinearBwdInputCtx = struct {
+    w: []const f64,
+    dout: []const f64,
+    dx: []f64,
+    in_dim: usize,
+    out_dim: usize,
+};
+
+fn linearBackwardInputRange(ctx: LinearBwdInputCtx, start: usize, end: usize) void {
+    for (start..end) |idx| {
+        const t = idx / ctx.in_dim;
+        const i = idx % ctx.in_dim;
+        var sum: f64 = 0.0;
+        for (0..ctx.out_dim) |o| sum += ctx.w[i * ctx.out_dim + o] * ctx.dout[t * ctx.out_dim + o];
+        ctx.dx[idx] = sum;
     }
 }
 
@@ -877,6 +1020,13 @@ fn linearBackward(
     out_dim: usize,
 ) void {
     @memset(dx, 0.0);
+    if (train_threads > 1 and tokens * in_dim * out_dim >= parallel_work_threshold) {
+        // Split the two accumulator targets so threads never write the same element:
+        // dw/db are partitioned by output feature, dx by (token, input feature).
+        runRange(LinearBwdWeightCtx, LinearBwdWeightCtx{ .x = x, .dout = dout, .dw = dw, .db = db, .tokens = tokens, .in_dim = in_dim, .out_dim = out_dim }, linearBackwardWeightRange, out_dim);
+        runRange(LinearBwdInputCtx, LinearBwdInputCtx{ .w = w, .dout = dout, .dx = dx, .in_dim = in_dim, .out_dim = out_dim }, linearBackwardInputRange, tokens * in_dim);
+        return;
+    }
     for (0..tokens) |t| {
         const x_row = x[t * in_dim .. (t + 1) * in_dim];
         const dout_row = dout[t * out_dim .. (t + 1) * out_dim];
