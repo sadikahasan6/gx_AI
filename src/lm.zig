@@ -328,6 +328,24 @@ const save_header_len_t1 = save_tag_t1.len + 8 * @sizeOf(u32);
 const save_tag_t2 = "GXLMt2\x00\x00";
 const save_header_len_t2 = save_tag_t2.len + 8 * @sizeOf(u32);
 const ternary_block: usize = 64;
+const save_tag_t3 = "GXLMt3\x00\x00";
+const save_header_len_t3 = save_tag_t3.len + 8 * @sizeOf(u32);
+
+const ParamStorage = enum(u8) { f32_full = 0, ternary_out = 1 };
+
+fn paramStorageForIndex(index: usize, cfg: Config) struct { kind: ParamStorage, out_dim: usize } {
+    // 0 tok_emb,1 pos_emb,2 lnf_gamma,3 lnf_beta,4 w_out,5 b_out, then per-layer 16
+    if (index == 4) return .{ .kind = .ternary_out, .out_dim = cfg.vocab_size };
+    if (index < 6) return .{ .kind = .f32_full, .out_dim = 0 };
+    const li = index - 6;
+    const p = li % layer_param_count;
+    return switch (p) {
+        P.wq, P.wk, P.wv, P.wo => .{ .kind = .ternary_out, .out_dim = cfg.embed_dim },
+        P.w1 => .{ .kind = .ternary_out, .out_dim = cfg.mlp_dim },
+        P.w2 => .{ .kind = .ternary_out, .out_dim = cfg.embed_dim },
+        else => .{ .kind = .f32_full, .out_dim = 0 },
+    };
+}
 const max_model_file_bytes = 256 * 1024 * 1024;
 
 /// A small decoder-only transformer language model.
@@ -717,6 +735,71 @@ fn writeTernaryParamT2(writer: *std.Io.Writer, data: []const f64) !void {
     }
 }
 
+fn writeTernaryParamOut(writer: *std.Io.Writer, data: []const f64, out_dim: usize) !void {
+    const in_dim = data.len / out_dim;
+    try writer.writeInt(u32, @intCast(out_dim), .little);
+    // per-output (column) scales
+    var scales: [4096]f32 = undefined;
+    if (out_dim > scales.len) return error.ModelTooLarge;
+    for (0..out_dim) |o| {
+        var max_abs: f64 = 0.0;
+        for (0..in_dim) |i| {
+            const a = @abs(data[i * out_dim + o]);
+            if (a > max_abs) max_abs = a;
+        }
+        scales[o] = @floatCast(max_abs);
+        try writeF32(writer, scales[o]);
+    }
+    // packed codes
+    var i: usize = 0;
+    while (i < data.len) {
+        var byte: u8 = 0;
+        var k: usize = 0;
+        while (k < 4 and i < data.len) : (k += 1) {
+            const o = i % out_dim;
+            const s: f64 = @floatCast(scales[o]);
+            const t = if (s <= 0) 0.0 else data[i] / s;
+            const code: u8 = if (t > 0.33) 1 else if (t < -0.33) 2 else 0;
+            byte |= @as(u8, code & 3) << @intCast(k * 2);
+            i += 1;
+        }
+        try writer.writeByte(byte);
+    }
+}
+
+fn readTernaryParamOut(data: []const u8, offset: *usize, out: []f64) !void {
+    if (offset.* + 4 > data.len) return error.InvalidFile;
+    const out_dim: usize = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+    offset.* += 4;
+    if (out_dim == 0 or out.len % out_dim != 0) return error.InvalidFile;
+    if (offset.* + out_dim * @sizeOf(f32) > data.len) return error.InvalidFile;
+    const scales_start = offset.*;
+    offset.* += out_dim * @sizeOf(f32);
+    var i: usize = 0;
+    while (i < out.len) {
+        if (offset.* >= data.len) return error.InvalidFile;
+        const byte = data[offset.*];
+        offset.* += 1;
+        var k: usize = 0;
+        while (k < 4 and i < out.len) : (k += 1) {
+            const code: u8 = (byte >> @intCast(k * 2)) & 3;
+            const o = i % out_dim;
+            const scale_bits = std.mem.readInt(u32, data[scales_start + o * @sizeOf(f32)..][0..4], .little);
+            const scale: f64 = @floatCast(@as(f32, @bitCast(scale_bits)));
+            out[i] = switch (code) { 1 => scale, 2 => -scale, else => 0.0 };
+            i += 1;
+        }
+    }
+}
+
+fn writeF32Param(writer: *std.Io.Writer, data: []const f64) !void {
+    for (data) |v| try writeF32(writer, @floatCast(v));
+}
+
+fn readF32Param(data: []const u8, offset: *usize, out: []f64) !void {
+    for (out) |*v| v.* = readF32(data, offset);
+}
+
 fn readTernaryParamT2(data: []const u8, offset: *usize, out: []f64) !void {
     const n_blocks = (out.len + ternary_block - 1) / ternary_block;
     if (offset.* + n_blocks * @sizeOf(f32) > data.len) return error.InvalidFile;
@@ -775,8 +858,8 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
             self.config.n_layers > std.math.maxInt(u32) or
             self.config.mlp_dim > std.math.maxInt(u32))
             return error.ModelTooLarge;
-        var header: [save_header_len_t2]u8 = undefined;
-        @memcpy(header[0..save_tag_t2.len], save_tag_t2);
+        var header: [save_header_len_t3]u8 = undefined;
+        @memcpy(header[0..save_tag_t3.len], save_tag_t3);
         std.mem.writeInt(u32, header[8..12], @intCast(self.config.vocab_size), .little);
         std.mem.writeInt(u32, header[12..16], @intCast(self.config.context_len), .little);
         std.mem.writeInt(u32, header[16..20], @intCast(self.config.embed_dim), .little);
@@ -791,8 +874,13 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const params = try self.collectParamsConst(arena_state.allocator());
-        for (params) |p| {
-            try writeTernaryParamT2(writer, p.data);
+        for (params, 0..) |p, idx| {
+            const spec = paramStorageForIndex(idx, self.config);
+            try writer.writeByte(@intFromEnum(spec.kind));
+            switch (spec.kind) {
+                .f32_full => try writeF32Param(writer, p.data),
+                .ternary_out => try writeTernaryParamOut(writer, p.data, spec.out_dim),
+            }
         }
     }
 
@@ -853,11 +941,12 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
     /// Load a model directly from memory (supports GXLMv1 f64, GXLMv2 f32, GXLMt1 ternary).
     pub fn loadFromBytes(allocator: std.mem.Allocator, data: []const u8) !LanguageModel {
         if (data.len < save_header_len_v1) return error.InvalidFile;
-        const is_t2 = data.len >= save_header_len_t2 and std.mem.eql(u8, data[0..save_tag_t2.len], save_tag_t2);
-        const is_t1 = !is_t2 and data.len >= save_header_len_t1 and std.mem.eql(u8, data[0..save_tag_t1.len], save_tag_t1);
-        const is_v2 = !is_t2 and !is_t1 and data.len >= save_header_len_v2 and std.mem.eql(u8, data[0..save_tag_v2.len], save_tag_v2);
-        const is_v1 = !is_t2 and !is_t1 and std.mem.eql(u8, data[0..save_tag_v1.len], save_tag_v1);
-        if (!is_t2 and !is_t1 and !is_v2 and !is_v1) return error.InvalidFile;
+        const is_t3 = data.len >= save_header_len_t3 and std.mem.eql(u8, data[0..save_tag_t3.len], save_tag_t3);
+        const is_t2 = !is_t3 and data.len >= save_header_len_t2 and std.mem.eql(u8, data[0..save_tag_t2.len], save_tag_t2);
+        const is_t1 = !is_t3 and !is_t2 and data.len >= save_header_len_t1 and std.mem.eql(u8, data[0..save_tag_t1.len], save_tag_t1);
+        const is_v2 = !is_t3 and !is_t2 and !is_t1 and data.len >= save_header_len_v2 and std.mem.eql(u8, data[0..save_tag_v2.len], save_tag_v2);
+        const is_v1 = !is_t3 and !is_t2 and !is_t1 and std.mem.eql(u8, data[0..save_tag_v1.len], save_tag_v1);
+        if (!is_t3 and !is_t2 and !is_t1 and !is_v2 and !is_v1) return error.InvalidFile;
 
         const cfg = Config{
             .vocab_size = std.mem.readInt(u32, data[8..12], .little),
@@ -869,8 +958,8 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
         };
         cfg.validate() catch return error.InvalidFile;
 
-        const header_len: usize = if (is_v2 or is_t1 or is_t2) save_header_len_v2 else save_header_len_v1;
-        const step_count: usize = if (is_v2 or is_t1 or is_t2) std.mem.readInt(u32, data[32..36], .little) else 0;
+        const header_len: usize = if (is_v2 or is_t1 or is_t2 or is_t3) save_header_len_v2 else save_header_len_v1;
+        const step_count: usize = if (is_v2 or is_t1 or is_t2 or is_t3) std.mem.readInt(u32, data[32..36], .little) else 0;
         const flags: u32 = if (is_v2) std.mem.readInt(u32, data[36..40], .little) else 0;
         const has_adam = is_v2 and (flags & flag_has_adam) != 0;
 
@@ -883,7 +972,21 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
         defer arena_state.deinit();
         const params = try model.collectParams(arena_state.allocator());
         var offset: usize = header_len;
-        if (is_t2) {
+        if (is_t3) {
+            for (params, 0..) |p, idx| {
+                if (offset >= data.len) return error.InvalidFile;
+                const kind: ParamStorage = @enumFromInt(data[offset]);
+                offset += 1;
+                switch (kind) {
+                    .f32_full => try readF32Param(data, &offset, p.data),
+                    .ternary_out => try readTernaryParamOut(data, &offset, p.data),
+                }
+                // Only build ternary cache for matrix params (speed path)
+                const spec = paramStorageForIndex(idx, cfg);
+                if (spec.kind == .ternary_out) try p.buildTernaryCache(model.allocator);
+            }
+            if (offset != data.len) return error.InvalidFile;
+        } else if (is_t2) {
             for (params) |p| {
                 try readTernaryParamT2(data, &offset, p.data);
             }
