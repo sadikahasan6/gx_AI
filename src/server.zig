@@ -20,6 +20,7 @@ const lm_bundle = @import("lm_bundle.zig");
 const gx_bundle = @import("gx_bundle.zig");
 const train = @import("train.zig");
 const skills = @import("skills.zig");
+const docs = @import("docs.zig");
 const default_facts = @import("facts.zig").facts;
 
 pub const default_host = "127.0.0.1";
@@ -153,6 +154,7 @@ const ServerState = struct {
     history_path: ?[]const u8 = null,
     model_name: []const u8 = "gx_ai-local",
     top_k: usize = 3,
+    docs_store: ?*const docs.Store = null,
 };
 
 /// Trained model that answers questions from one fact list.
@@ -266,6 +268,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var lm_model_path: ?[]const u8 = envGet(env, "GX_LM_MODEL");
     var lm_tok_path: ?[]const u8 = envGet(env, "GX_LM_TOK");
     var history_path: ?[]const u8 = envGet(env, "GX_HISTORY_PATH");
+    var docs_path: ?[]const u8 = envGet(env, "GX_DOCS_DIR");
     var model_display_name: []const u8 = envGet(env, "GX_MODEL_NAME") orelse model_name;
     var top_k: usize = if (envGet(env, "GX_TOP_K")) |v| (std.fmt.parseInt(usize, v, 10) catch 3) else 3;
     if (top_k == 0) top_k = 1;
@@ -301,12 +304,24 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             lm_tok_path = try nextFlagValue(args, &i, val, "--lm-tok");
         } else if (std.mem.eql(u8, arg, "--history")) {
             history_path = try nextFlagValue(args, &i, val, "--history");
+        } else if (std.mem.eql(u8, arg, "--docs")) {
+            docs_path = try nextFlagValue(args, &i, val, "--docs");
         } else {
             std.debug.print("Unknown argument: {s}\n", .{raw});
             printUsage();
             return error.UnknownArgument;
         }
     }
+
+    // Load document memory (external indexed knowledge). Optional.
+    var docs_store = docs.Store.empty();
+    defer docs_store.deinit(allocator);
+    const docs_dir: []const u8 = docs_path orelse "docs";
+    if (docs.loadPath(allocator, io, docs_dir)) |store| {
+        docs_store = store;
+        if (docs_store.chunks.len > 0)
+            std.debug.print("Loaded {d} doc chunks from {s}.\n", .{ docs_store.chunks.len, docs_dir });
+    } else |_| {}
 
     // Load facts from external data if provided/found, else use built-in facts.
     var facts_list = std.ArrayList(qa.Fact).empty;
@@ -440,7 +455,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             model_display_name = if (std.mem.endsWith(u8, base, ".model")) base[0 .. base.len - ".model".len] else base;
         }
     }
-    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history, .model_name = model_display_name, .top_k = top_k };
+    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history, .model_name = model_display_name, .top_k = top_k, .docs_store = &docs_store };
     std.debug.print("History: {s}\n", .{resolved_history});
     std.debug.print("Model name: {s}\n", .{model_display_name});
 
@@ -1175,40 +1190,59 @@ fn handleRequest(
             if (qa_answer) |a| {
                 answer = a;
                 cacheable = true;
-            } else if (state.lm) |lm| {
-                var facts_ctx: std.ArrayList(u8) = .empty;
-                if (retrieved) |r| {
-                    for (r) |item| {
-                        if (item.class >= state.answerer.facts.len) continue;
-                        const f = state.answerer.facts[item.class];
-                        // skip facts whose answer is already in the context
-                        if (std.mem.indexOf(u8, facts_ctx.items, f.a) != null) continue;
-                        try facts_ctx.appendSlice(arena, "- Q: ");
-                        try facts_ctx.appendSlice(arena, f.q);
-                        try facts_ctx.appendSlice(arena, "\n  A: ");
-                        try facts_ctx.appendSlice(arena, f.a);
+            } else {
+                // External memory (rule 3): retrieve relevant doc chunks.
+                const doc_hits = if (state.docs_store) |ds| (docs.retrieve(arena, ds, chat.question, state.top_k) catch &.{}) else &.{};
+                // Strong doc match: answer directly (grounded, zero-latency) instead of
+                // letting a small/weak LM garble it.
+                if (doc_hits.len > 0 and doc_hits[0].score >= 0.34) {
+                    answer = doc_hits[0].chunk.text;
+                    cacheable = true;
+                } else if (state.lm) |lm| {
+                    var facts_ctx: std.ArrayList(u8) = .empty;
+                    if (retrieved) |r| {
+                        for (r) |item| {
+                            if (item.class >= state.answerer.facts.len) continue;
+                            const f = state.answerer.facts[item.class];
+                            // skip facts whose answer is already in the context
+                            if (std.mem.indexOf(u8, facts_ctx.items, f.a) != null) continue;
+                            try facts_ctx.appendSlice(arena, "- Q: ");
+                            try facts_ctx.appendSlice(arena, f.q);
+                            try facts_ctx.appendSlice(arena, "\n  A: ");
+                            try facts_ctx.appendSlice(arena, f.a);
+                            try facts_ctx.appendSlice(arena, "\n");
+                        }
+                    }
+                    // Add doc chunks as grounded context.
+                    for (doc_hits) |hit| {
+                        try facts_ctx.appendSlice(arena, "- Doc: ");
+                        try facts_ctx.appendSlice(arena, hit.chunk.text);
                         try facts_ctx.appendSlice(arena, "\n");
                     }
-                }
-                const prompt = if (from_ui) blk: {
-                    history_mutex.lock(io) catch break :blk chat.question;
-                    defer history_mutex.unlock(io);
-                    break :blk buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items, true) catch chat.question;
-                } else buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items, false) catch chat.question;
-                if (lm.generate(io, arena, prompt)) |reply| {
-                    answer = reply.text;
-                    lm_new_tokens = reply.new_tokens;
-                    used_lm = true;
-                } else |_| {
-                    // grounded fallback: if LM fails, return the best retrieved fact
-                    if (retrieved) |r| {
-                        if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len) answer = state.answerer.facts[r[0].class].a;
+                    const prompt = if (from_ui) blk: {
+                        history_mutex.lock(io) catch break :blk chat.question;
+                        defer history_mutex.unlock(io);
+                        break :blk buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items, true) catch chat.question;
+                    } else buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items, false) catch chat.question;
+                    if (lm.generate(io, arena, prompt)) |reply| {
+                        answer = reply.text;
+                        lm_new_tokens = reply.new_tokens;
+                        used_lm = true;
+                    } else |_| {
+                        // grounded fallback: best doc chunk, then best fact
+                        if (doc_hits.len > 0) {
+                            answer = doc_hits[0].chunk.text;
+                        } else if (retrieved) |r| {
+                            if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len) answer = state.answerer.facts[r[0].class].a;
+                        }
                     }
-                }
-            } else if (retrieved) |r| {
-                // no LM: prefer the best retrieved fact over the generic fallback
-                if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len and qa.hasKnownWord(state.answerer.facts, chat.question)) {
-                    answer = state.answerer.facts[r[0].class].a;
+                } else if (doc_hits.len > 0) {
+                    answer = doc_hits[0].chunk.text;
+                } else if (retrieved) |r| {
+                    // no LM: prefer the best retrieved fact over the generic fallback
+                    if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len and qa.hasKnownWord(state.answerer.facts, chat.question)) {
+                        answer = state.answerer.facts[r[0].class].a;
+                    }
                 }
             }
         }
@@ -1527,6 +1561,7 @@ const serve_usage =
     \\Options:
     \\  --model <path>      Trained QA or combined model (default: asset/gx_ai-local.model or GX_MODEL_PATH)
     \\  --data <path>       Facts file/dir (default: ./data or GX_DATA_DIR)
+    \\  --docs <path>       Doc memory dir (.txt/.md) for grounded retrieval (default: ./docs or GX_DOCS_DIR)
     \\  --lm-model <path>   Optional LM model for hybrid fallback (or GX_LM_MODEL)
     \\  --lm-tok <path>     Optional BPE tokenizer for LM (or GX_LM_TOK)
     \\  --history <path>    Chat history path (default: history/chat.json or GX_HISTORY_PATH)
