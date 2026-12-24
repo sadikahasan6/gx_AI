@@ -89,6 +89,8 @@ const Param = struct {
     // Optional ternary cache for inference (Rule 1): 2-bit codes + scale.
     ternary_codes: ?[]u8 = null,
     ternary_scale: f64 = 0,
+    // Unpacked int8 ternary cache (-1,0,1) for faster integer dot.
+    ternary_i8: ?[]i8 = null,
 
     fn init(allocator: std.mem.Allocator, len: usize, rng: std.Random, fill: Fill, scale: f64) !Param {
         const data = try allocator.alloc(f64, len);
@@ -119,6 +121,7 @@ const Param = struct {
         allocator.free(self.m);
         allocator.free(self.v);
         if (self.ternary_codes) |c| allocator.free(c);
+        if (self.ternary_i8) |c| allocator.free(c);
     }
 
     fn zeroGrad(self: *Param) void {
@@ -130,6 +133,10 @@ const Param = struct {
             allocator.free(c);
             self.ternary_codes = null;
             self.ternary_scale = 0;
+        }
+        if (self.ternary_i8) |c| {
+            allocator.free(c);
+            self.ternary_i8 = null;
         }
     }
 
@@ -160,6 +167,14 @@ const Param = struct {
             bi += 1;
         }
         self.ternary_codes = codes;
+        // Also build unpacked i8 view for faster integer accumulation.
+        const i8buf = try allocator.alloc(i8, self.data.len);
+        for (self.data, 0..) |_, idx| {
+            const byte = codes[idx / 4];
+            const code: u8 = (byte >> @intCast((idx % 4) * 2)) & 3;
+            i8buf[idx] = switch (code) { 1 => 1, 2 => -1, else => 0 };
+        }
+        self.ternary_i8 = i8buf;
     }
 
     fn ternaryDot(self: *const Param, row: usize, cols: usize, x: []const f64) f64 {
@@ -1282,8 +1297,58 @@ fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
     for (start..end) |t| {
         const x_row = ctx.x[t * ctx.in_dim .. (t + 1) * ctx.in_dim];
         const out_row = ctx.out[t * ctx.out_dim .. (t + 1) * ctx.out_dim];
-        if (ctx.w.ternary_codes) |codes| {
-            // Rule 1: ternary matmul (add/sub, no per-weight multiply). Contiguous over out_dim.
+        if (ctx.w.ternary_i8) |w_i8| {
+            // Rule 1: int8-quantized activations + ternary weights (-1/0/1) => int32 add/sub accum.
+            const scale_w = ctx.w.ternary_scale;
+            var max_abs: f64 = 0.0;
+            for (x_row) |v| { const a = @abs(v); if (a > max_abs) max_abs = a; }
+            const inv_sx: f64 = if (max_abs == 0) 0.0 else 127.0 / max_abs;
+            const scale_x: f64 = if (max_abs == 0) 1.0 else max_abs / 127.0;
+            var xq_buf: [2048]i8 = undefined;
+            if (ctx.in_dim <= xq_buf.len) {
+                const xq = xq_buf[0..ctx.in_dim];
+                for (x_row, 0..) |v, i| {
+                    xq[i] = @intFromFloat(@round(std.math.clamp(v * inv_sx, -127.0, 127.0)));
+                }
+                var acc_buf: [2048]i32 = undefined;
+                const acc = acc_buf[0..ctx.out_dim];
+                @memset(acc, 0);
+                // Integer accumulation over outputs (contiguous). Ternary weight => add/sub/skip.
+                for (0..ctx.in_dim) |i| {
+                    const xqi: i32 = xq[i];
+                    if (xqi == 0) continue;
+                    const base = i * ctx.out_dim;
+                    const row_w = w_i8[base .. base + ctx.out_dim];
+                    if (xqi == 1) {
+                        for (acc, row_w) |*a, wi| { a.* += @as(i32, wi); }
+                    } else if (xqi == -1) {
+                        for (acc, row_w) |*a, wi| { a.* -= @as(i32, wi); }
+                    } else {
+                        for (acc, row_w) |*a, wi| { a.* += @as(i32, wi) * xqi; }
+                    }
+                }
+                const combined = scale_x * scale_w;
+                if (ctx.b) |bb| {
+                    for (out_row, acc, bb) |*dst, a, bv| { dst.* = @as(f64, @floatFromInt(a)) * combined + bv; }
+                } else {
+                    for (out_row, acc) |*dst, a| { dst.* = @as(f64, @floatFromInt(a)) * combined; }
+                }
+            } else {
+                // fallback: float ternary path for very large dims
+                @memset(out_row, 0.0);
+                for (0..ctx.in_dim) |i| {
+                    const xi = x_row[i];
+                    const base = i * ctx.out_dim;
+                    const row_w = w_i8[base .. base + ctx.out_dim];
+                    for (out_row, row_w) |*dst, wi| {
+                        if (wi == 1) dst.* += xi else if (wi == -1) dst.* -= xi;
+                    }
+                }
+                if (scale_w != 1.0) { for (out_row) |*dst| { dst.* *= scale_w; } }
+                if (ctx.b) |bb| { for (out_row, bb) |*dst, bv| dst.* += bv; }
+            }
+        } else if (ctx.w.ternary_codes) |codes| {
+            // Fallback: packed ternary (add/sub, no per-weight multiply).
             const scale = ctx.w.ternary_scale;
             @memset(out_row, 0.0);
             for (0..ctx.in_dim) |i| {
@@ -1335,8 +1400,57 @@ fn linearForward(
     for (0..tokens) |t| {
         const x_row = x[t * in_dim .. (t + 1) * in_dim];
         const out_row = out[t * out_dim .. (t + 1) * out_dim];
-        if (w.ternary_codes) |codes| {
-            // Rule 1: ternary matmul (add/sub, no per-weight multiply). Contiguous over out_dim.
+        if (w.ternary_i8) |w_i8| {
+            // Rule 1: int8-quantized activations + ternary weights (-1/0/1) => int32 add/sub accum.
+            const scale_w = w.ternary_scale;
+            var max_abs: f64 = 0.0;
+            for (x_row) |v| { const a = @abs(v); if (a > max_abs) max_abs = a; }
+            const inv_sx: f64 = if (max_abs == 0) 0.0 else 127.0 / max_abs;
+            const scale_x: f64 = if (max_abs == 0) 1.0 else max_abs / 127.0;
+            var xq_buf: [2048]i8 = undefined;
+            if (in_dim <= xq_buf.len) {
+                const xq = xq_buf[0..in_dim];
+                for (x_row, 0..) |v, i| {
+                    xq[i] = @intFromFloat(@round(std.math.clamp(v * inv_sx, -127.0, 127.0)));
+                }
+                var acc_buf: [2048]i32 = undefined;
+                const acc = acc_buf[0..out_dim];
+                @memset(acc, 0);
+                // Integer accumulation (contiguous). Ternary weight => add/sub/skip.
+                for (0..in_dim) |i| {
+                    const xqi: i32 = xq[i];
+                    if (xqi == 0) continue;
+                    const base = i * out_dim;
+                    const row_w = w_i8[base .. base + out_dim];
+                    if (xqi == 1) {
+                        for (acc, row_w) |*a, wi| { a.* += @as(i32, wi); }
+                    } else if (xqi == -1) {
+                        for (acc, row_w) |*a, wi| { a.* -= @as(i32, wi); }
+                    } else {
+                        for (acc, row_w) |*a, wi| { a.* += @as(i32, wi) * xqi; }
+                    }
+                }
+                const combined = scale_x * scale_w;
+                if (b) |bb| {
+                    for (out_row, acc, bb) |*dst, a, bv| { dst.* = @as(f64, @floatFromInt(a)) * combined + bv; }
+                } else {
+                    for (out_row, acc) |*dst, a| { dst.* = @as(f64, @floatFromInt(a)) * combined; }
+                }
+            } else {
+                @memset(out_row, 0.0);
+                for (0..in_dim) |i| {
+                    const xi = x_row[i];
+                    const base = i * out_dim;
+                    const row_w = w_i8[base .. base + out_dim];
+                    for (out_row, row_w) |*dst, wi| {
+                        if (wi == 1) dst.* += xi else if (wi == -1) dst.* -= xi;
+                    }
+                }
+                if (scale_w != 1.0) { for (out_row) |*dst| { dst.* *= scale_w; } }
+                if (b) |bb| { for (out_row, bb) |*dst, bv| dst.* += bv; }
+            }
+        } else if (w.ternary_codes) |codes| {
+            // Fallback: packed ternary (add/sub).
             const scale = w.ternary_scale;
             @memset(out_row, 0.0);
             for (0..in_dim) |i| {
