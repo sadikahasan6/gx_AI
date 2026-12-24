@@ -30,7 +30,7 @@ pub const default_model_path = "asset/gx_ai-local.model";
 pub const fallback_answer = "I don't have a reliable answer for that in my local knowledge yet. Ask a basic science or general question.";
 
 const LmReply = struct {
-    text: []u8,
+    text: []const u8,
     new_tokens: usize,
 };
 
@@ -52,7 +52,7 @@ const LmBackend = struct {
         else
             try ByteTokenizer.encode(allocator, prompt);
         defer allocator.free(prompt_tokens);
-        const out_tokens = try self.model.generate(allocator, prompt_tokens, 80, 0.8, rng);
+        const out_tokens = try self.model.generate(allocator, prompt_tokens, 48, 0.8, rng);
         defer allocator.free(out_tokens);
         // `model.generate` returns the kept prompt tokens, then the new tokens.
         // Decode and count only the new tokens, not the prompt.
@@ -63,8 +63,10 @@ const LmBackend = struct {
             try t.decode(allocator, new_tokens)
         else
             try ByteTokenizer.decode(allocator, new_tokens);
-        const text = try sanitizeUtf8(allocator, raw_text);
-        if (text.ptr != raw_text.ptr) allocator.free(raw_text);
+        const sanitized = try sanitizeUtf8(allocator, raw_text);
+        if (sanitized.ptr != raw_text.ptr) allocator.free(raw_text);
+        const text = truncateAtStop(allocator, sanitized);
+        if (text.ptr != sanitized.ptr) allocator.free(sanitized);
         return .{ .text = text, .new_tokens = new_tokens.len };
     }
 
@@ -574,6 +576,21 @@ fn historyDir(path: ?[]const u8) []const u8 {
     // with no parent (for example "chat.json") uses the current directory.
     if (std.mem.endsWith(u8, p, ".json")) return std.fs.path.dirname(p) orelse ".";
     return p;
+}
+
+/// Cut rambling LM output at turn markers (rule 4: early exit / stop).
+fn truncateAtStop(allocator: std.mem.Allocator, text: []const u8) []const u8 {
+    const markers = [_][]const u8{ "\nUser:", "\nQ:", "\nHuman:", "\nAssistant:", "\n###" };
+    var end: usize = text.len;
+    for (markers) |m| {
+        if (std.mem.indexOf(u8, text, m)) |idx| {
+            if (idx < end) end = idx;
+        }
+    }
+    // Also trim excessive trailing whitespace/newlines.
+    const trimmed = std.mem.trimEnd(u8, text[0..end], " \t\r\n");
+    if (trimmed.len == 0) return allocator.dupe(u8, text) catch text;
+    return allocator.dupe(u8, trimmed) catch text;
 }
 
 fn ensureDir(io: std.Io, dir: []const u8) void {
