@@ -8,9 +8,9 @@ const init_cmd = gx_ai.init_cmd;
 const lm_cmd = gx_ai.lm_cmd;
 
 pub const version = build_options.version;
-const install_sh_url = "https://codeberg.org/sadikahasan6/gx_AI/raw/branch/main/install.sh";
-const install_ps1_url = "https://codeberg.org/sadikahasan6/gx_AI/raw/branch/main/install.ps1";
-const version_url = "https://sadikahasan6.codeberg.page/gx_ai/version";
+const install_sh_url = "https://raw.githubusercontent.com/sadikahasan6/gx_AI/main/install.sh";
+const install_ps1_url = "https://raw.githubusercontent.com/sadikahasan6/gx_AI/main/install.ps1";
+const version_url = "https://github.com/sadikahasan6/gx_AI/releases/latest/download/version";
 
 pub fn main(init: std.process.Init) !void {
     runMain(init) catch |err| switch (err) {

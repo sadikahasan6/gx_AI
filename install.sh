@@ -3,7 +3,7 @@ set -eu
 
 APP_NAME="gx_ai"
 FOLDER_NAME="gx_ai"
-BASE_URL="${GX_AI_BASE_URL:-https://sadikahasan6.codeberg.page/gx_ai/dist}"
+BASE_URL="${GX_AI_BASE_URL:-https://github.com/sadikahasan6/gx_AI/releases/latest/download}"
 INSTALL_DIR="$HOME/.$FOLDER_NAME/bin"
 MODEL_DIR="$HOME/.$FOLDER_NAME/model"
 
@@ -94,7 +94,7 @@ else
     git -C "$SRC_DIR" pull --ff-only
   else
     rm -rf "$SRC_DIR"
-    git clone "https://codeberg.org/sadikahasan6/gx_AI.git" "$SRC_DIR"
+    git clone "https://github.com/sadikahasan6/gx_AI.git" "$SRC_DIR"
   fi
   (cd "$SRC_DIR" && zig build -Doptimize=ReleaseFast)
   cp "$SRC_DIR/zig-out/bin/gx_ai" "$INSTALL_DIR/$APP_NAME"
