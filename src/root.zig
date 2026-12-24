@@ -16,6 +16,7 @@ pub const skills = @import("skills.zig");
 pub const docs = @import("docs.zig");
 pub const rlm = @import("rlm.zig");
 pub const rlm_cmd = @import("rlm_cmd.zig");
+pub const lp = @import("lp.zig");
 
 test {
     _ = @import("qa.zig");
@@ -30,4 +31,6 @@ test {
     _ = @import("init_cmd.zig");
     _ = @import("skills.zig");
     _ = @import("docs.zig");
+    _ = @import("lp.zig");
+    _ = @import("rlm.zig");
 }

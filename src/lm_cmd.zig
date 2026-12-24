@@ -40,6 +40,7 @@ const Options = struct {
     tok_path: ?[]const u8 = null,
     bundle_path: ?[]const u8 = null,
     export_ternary_path: ?[]const u8 = null,
+    budget_mb: ?f64 = null,
     prompt: []const u8 = "Hello",
     steps: usize = 600,
     gen: usize = 120,
@@ -156,8 +157,26 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     if (loaded_model != null and opts.lr_given) model.config.learning_rate = opts.learning_rate;
 
     if (opts.export_ternary_path) |tp| {
-        try model.saveTernary(io, tp);
-        std.debug.print("Exported ternary model to {s} (1.58-bit weights)\n", .{tp});
+        if (opts.budget_mb) |mb| {
+            const budget_bytes: usize = @intFromFloat(@max(0.0, mb * 1024.0 * 1024.0));
+            var plan = model.planQuantization(allocator, budget_bytes) catch |err| {
+                std.debug.print("LP quant plan failed: {s} (budget {d} bytes)\n", .{@errorName(err), budget_bytes});
+                if (err == error.BudgetTooSmall) {
+                    std.debug.print("Even the smallest all-ternary plan exceeds the budget; try --budget-mb larger.\n", .{});
+                }
+                return error.InvalidValue;
+            };
+            defer plan.deinit(allocator);
+            std.debug.print("LP quant plan: budget={d:.2} MB target_bytes={d} planned_bytes={d} objective={d:.6}\n", .{ mb, budget_bytes, plan.total_bytes, plan.objective });
+            var kept: usize = 0;
+            for (plan.keep_f32) |k| { if (k) kept += 1; }
+            std.debug.print("  kept_f32_params={d}/{d}\n", .{ kept, plan.keep_f32.len });
+            try model.saveTernaryPlanned(io, tp, &plan);
+            std.debug.print("Exported planned ternary model to {s}\n", .{tp});
+        } else {
+            try model.saveTernary(io, tp);
+            std.debug.print("Exported ternary model to {s} (1.58-bit weights)\n", .{tp});
+        }
         return;
     }
 
@@ -311,6 +330,9 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.save_path = try flagValue(args, &i, val, "--save");
         } else if (std.mem.eql(u8, arg, "--export-ternary")) {
             opts.export_ternary_path = try flagValue(args, &i, val, "--export-ternary");
+        } else if (std.mem.eql(u8, arg, "--budget-mb")) {
+            const v = try flagValue(args, &i, val, "--budget-mb");
+            opts.budget_mb = std.fmt.parseFloat(f64, v) catch return error.InvalidValue;
         } else if (std.mem.eql(u8, arg, "--load")) {
             opts.load_path = try flagValue(args, &i, val, "--load");
         } else if (std.mem.eql(u8, arg, "--tok")) {

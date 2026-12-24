@@ -850,6 +850,209 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
         try file_writer.interface.flush();
     }
 
+    pub const QuantPlan = struct {
+        /// per param: true = keep f32, false = ternary
+        keep_f32: []bool,
+        budget_bytes: usize,
+        total_bytes: usize,
+        objective: f64,
+
+        pub fn deinit(self: *QuantPlan, allocator: std.mem.Allocator) void {
+            allocator.free(self.keep_f32);
+        }
+    };
+
+    /// Use LP to decide which params stay f32 vs ternary under a size budget.
+    /// All params start as ternary; the LP upgrades params to f32 (maximizing
+    /// total sensitivity gain) subject to the size budget. The plan always
+    /// satisfies total_bytes <= budget_bytes unless even the all-ternary
+    /// plan exceeds the budget (error.BudgetTooSmall).
+    pub fn planQuantization(self: *const LanguageModel, allocator: std.mem.Allocator, budget_bytes: usize) !QuantPlan {
+        const lp = @import("lp.zig");
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const params = try self.collectParamsConst(arena_state.allocator());
+        const n = params.len;
+
+        const keep_f32 = try allocator.alloc(bool, n);
+        errdefer allocator.free(keep_f32);
+        @memset(keep_f32, false);
+
+        // Per-param byte costs (f32 vs ternary) and sensitivity gains.
+        const bytes_f32_arr = try arena_state.allocator().alloc(f64, n);
+        const bytes_t_arr = try arena_state.allocator().alloc(f64, n);
+        const gain_arr = try arena_state.allocator().alloc(f64, n);
+        const extra_arr = try arena_state.allocator().alloc(f64, n); // bytes_f32 - bytes_t
+
+        for (params, 0..) |p, i| {
+            const len = p.data.len;
+            bytes_f32_arr[i] = 1.0 + @as(f64, @floatFromInt(len)) * 4.0;
+            const spec = paramStorageForIndex(i, self.config);
+            const out_dim: usize = if (spec.kind == .ternary_out) spec.out_dim else 1;
+            if (out_dim > 1 and len % out_dim != 0) return error.InvalidFile;
+            bytes_t_arr[i] = 1.0 + 4.0 + @as(f64, @floatFromInt(out_dim)) * 4.0 + @as(f64, @floatFromInt((len + 3) / 4));
+            // f32 keeps values exactly (zero quantization error); the gain
+            // of keeping a param f32 is the ternary error it avoids.
+            const sens_t = quantizationMse(p.data, out_dim);
+            gain_arr[i] = sens_t;
+            extra_arr[i] = bytes_f32_arr[i] - bytes_t_arr[i];
+        }
+
+        // Start with all params ternary; total = sum of ternary sizes.
+        var total: f64 = 0;
+        for (0..n) |i| total += bytes_t_arr[i];
+        const budget_f: f64 = @floatFromInt(budget_bytes);
+        if (total > budget_f) return error.BudgetTooSmall;
+
+        // Params where the ternary form is not smaller must stay f32.
+        for (0..n) |i| {
+            if (extra_arr[i] <= 0) keep_f32[i] = true;
+        }
+        total = 0;
+        for (0..n) |i| total += if (keep_f32[i]) bytes_f32_arr[i] else bytes_t_arr[i];
+        if (total > budget_f) return error.BudgetTooSmall;
+
+        // LP: maximize sum gain_i*y_i  s.t. sum extra_i*y_i <= slack, y_i <= 1.
+        // y_i = 1 upgrades param i from ternary to f32.
+        const slack: f64 = budget_f - total;
+        if (slack > 0) {
+            const m = 1 + n;
+            const a = try arena_state.allocator().alloc(f64, m * n);
+            const bvec = try arena_state.allocator().alloc(f64, m);
+            const c = try arena_state.allocator().alloc(f64, n);
+            @memset(a, 0.0);
+            for (0..n) |i| {
+                a[0 * n + i] = if (extra_arr[i] > 0) extra_arr[i] else 0.0;
+                a[(1 + i) * n + i] = 1.0;
+                c[i] = gain_arr[i];
+            }
+            bvec[0] = slack;
+            for (0..n) |i| bvec[1 + i] = 1.0;
+            const res = try lp.maximize(allocator, a, m, n, bvec, c);
+            defer allocator.free(res.x);
+            for (0..n) |i| {
+                if (extra_arr[i] > 0 and res.x[i] >= 0.5) keep_f32[i] = true;
+            }
+        }
+
+        // Recompute total from the choices and enforce the budget exactly
+        // (fractional LP solutions can round past the budget).
+        total = 0;
+        for (0..n) |i| total += if (keep_f32[i]) bytes_f32_arr[i] else bytes_t_arr[i];
+        while (total > budget_f + 1e-6) {
+            // unkeep the upgradable param with the smallest gain (loss)
+            var worst: ?usize = null;
+            for (0..n) |i| {
+                if (keep_f32[i] and extra_arr[i] > 0) {
+                    if (worst == null or gain_arr[i] < gain_arr[worst.?]) worst = i;
+                }
+            }
+            if (worst == null) break;
+            keep_f32[worst.?] = false;
+            total -= extra_arr[worst.?];
+        }
+
+        // Greedy fill: use the remaining budget by upgrading params with
+        // the highest gain (error reduction) first.
+        while (true) {
+            var best: ?usize = null;
+            for (0..n) |i| {
+                if (keep_f32[i] or extra_arr[i] <= 0) continue;
+                if (total + extra_arr[i] > budget_f + 1e-6) continue;
+                if (best == null or gain_arr[i] > gain_arr[best.?]) best = i;
+            }
+            if (best == null) break;
+            keep_f32[best.?] = true;
+            total += extra_arr[best.?];
+        }
+
+        // Final total and objective.
+        var objective: f64 = 0.0;
+        total = 0;
+        for (0..n) |i| {
+            if (keep_f32[i]) {
+                total += bytes_f32_arr[i];
+                objective += gain_arr[i];
+            } else {
+                total += bytes_t_arr[i];
+            }
+        }
+        return .{ .keep_f32 = keep_f32, .budget_bytes = budget_bytes, .total_bytes = @intFromFloat(total), .objective = objective };
+    }
+
+    fn quantizationMse(data: []const f64, out_dim: usize) f64 {
+        if (data.len == 0) return 0;
+        var mse: f64 = 0.0;
+        if (out_dim > 0 and data.len % out_dim == 0) {
+            const in_dim = data.len / out_dim;
+            for (0..out_dim) |o| {
+                var max_abs: f64 = 0.0;
+                for (0..in_dim) |i| {
+                    const a = @abs(data[i * out_dim + o]);
+                    if (a > max_abs) max_abs = a;
+                }
+                const scale = max_abs;
+                for (0..in_dim) |i| {
+                    const v = data[i * out_dim + o];
+                    const t = if (scale <= 0) 0.0 else v / scale;
+                    const q: f64 = if (t > 0.33) scale else if (t < -0.33) -scale else 0.0;
+                    const d = v - q;
+                    mse += d * d;
+                }
+            }
+        } else {
+            var max_abs: f64 = 0.0;
+            for (data) |v| { const a = @abs(v); if (a > max_abs) max_abs = a; }
+            for (data) |v| {
+                const t = if (max_abs <= 0) 0.0 else v / max_abs;
+                const q: f64 = if (t > 0.33) max_abs else if (t < -0.33) -max_abs else 0.0;
+                const d = v - q;
+                mse += d * d;
+            }
+        }
+        return mse / @as(f64, @floatFromInt(data.len));
+    }
+
+    pub fn saveTernaryPlanned(self: *const LanguageModel, io: std.Io, path: []const u8, plan: *const QuantPlan) !void {
+        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+        defer file.close(io);
+        var buffer: [8192]u8 = undefined;
+        var file_writer = file.writer(io, &buffer);
+        try self.saveTernaryPlannedToWriter(&file_writer.interface, plan);
+        try file_writer.interface.flush();
+    }
+
+    pub fn saveTernaryPlannedToWriter(self: *const LanguageModel, writer: *std.Io.Writer, plan: *const QuantPlan) !void {
+        // t3 mixed format, but per-param kind chosen by LP plan
+        var header: [save_header_len_t3]u8 = undefined;
+        @memcpy(header[0..save_tag_t3.len], save_tag_t3);
+        std.mem.writeInt(u32, header[8..12], @intCast(self.config.vocab_size), .little);
+        std.mem.writeInt(u32, header[12..16], @intCast(self.config.context_len), .little);
+        std.mem.writeInt(u32, header[16..20], @intCast(self.config.embed_dim), .little);
+        std.mem.writeInt(u32, header[20..24], @intCast(self.config.n_heads), .little);
+        std.mem.writeInt(u32, header[24..28], @intCast(self.config.n_layers), .little);
+        std.mem.writeInt(u32, header[28..32], @intCast(self.config.mlp_dim), .little);
+        const step_u32: u32 = std.math.cast(u32, self.step_count) orelse std.math.maxInt(u32);
+        std.mem.writeInt(u32, header[32..36], step_u32, .little);
+        std.mem.writeInt(u32, header[36..40], 0, .little);
+        try writer.writeAll(&header);
+
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const params = try self.collectParamsConst(arena_state.allocator());
+        for (params, 0..) |p, idx| {
+            if (plan.keep_f32[idx]) {
+                try writer.writeByte(@intFromEnum(ParamStorage.f32_full));
+                try writeF32Param(writer, p.data);
+            } else {
+                const spec = paramStorageForIndex(idx, self.config);
+                const out_dim: usize = if (spec.kind == .ternary_out) spec.out_dim else 1;
+                try writer.writeByte(@intFromEnum(ParamStorage.ternary_out));
+                try writeTernaryParamOut(writer, p.data, out_dim);
+            }
+        }
+    }
+
     pub fn saveTernaryToWriter(self: *const LanguageModel, writer: *std.Io.Writer) !void {
         if (self.config.vocab_size > std.math.maxInt(u32) or
             self.config.context_len > std.math.maxInt(u32) or
@@ -973,7 +1176,7 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
         const params = try model.collectParams(arena_state.allocator());
         var offset: usize = header_len;
         if (is_t3) {
-            for (params, 0..) |p, idx| {
+            for (params) |p| {
                 if (offset >= data.len) return error.InvalidFile;
                 const kind: ParamStorage = @enumFromInt(data[offset]);
                 offset += 1;
@@ -981,9 +1184,8 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
                     .f32_full => try readF32Param(data, &offset, p.data),
                     .ternary_out => try readTernaryParamOut(data, &offset, p.data),
                 }
-                // Only build ternary cache for matrix params (speed path)
-                const spec = paramStorageForIndex(idx, cfg);
-                if (spec.kind == .ternary_out) try p.buildTernaryCache(model.allocator);
+                // Build ternary cache for any param stored as ternary_out.
+                if (kind == .ternary_out) try p.buildTernaryCache(model.allocator);
             }
             if (offset != data.len) return error.InvalidFile;
         } else if (is_t2) {
@@ -1991,4 +2193,33 @@ test "language model rejects bad sequences" {
     try std.testing.expectError(error.InvalidToken, model.trainStep(&bad_token, &bad_token));
     const empty: []const u16 = &.{};
     try std.testing.expectError(error.InvalidSequence, model.nextLogits(allocator, empty));
+}
+
+test "quantization plan respects budget" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(99);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    // Unlimited budget: everything can be kept f32.
+    var big = try model.planQuantization(allocator, std.math.maxInt(usize));
+    defer big.deinit(allocator);
+    for (big.keep_f32) |k| try std.testing.expect(k);
+
+    // Tight budget: total must not exceed it.
+    const budget = big.total_bytes;
+    var plan = try model.planQuantization(allocator, budget);
+    defer plan.deinit(allocator);
+    try std.testing.expect(plan.total_bytes <= budget);
+
+    // Impossible budget (even all-ternary exceeds it).
+    try std.testing.expectError(error.BudgetTooSmall, model.planQuantization(allocator, 0));
 }
