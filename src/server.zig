@@ -2907,3 +2907,50 @@ test "server request handling: bearer auth, cross-origin POST, and X-GX-UI histo
     defer j2.deinit();
     try std.testing.expectEqual(@as(usize, 4), j2.value.object.get("messages").?.array.items.len);
 }
+
+test "web chat settings sends the saved token and clears it when removed" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir = dir_buf[0..dir_len];
+
+    const page_path = try std.fs.path.join(a, &.{ dir, "chat_page.html" });
+    defer a.free(page_path);
+    const js_path = try std.fs.path.join(a, &.{ dir, "web_settings_test.js" });
+    defer a.free(js_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = page_path, .data = chat_page });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = js_path, .data = @embedFile("web_settings_test.js") });
+
+    // The harness runs the real page script with a fake DOM and a stub fetch
+    // that applies the server's bearer token rule. It needs node or bun.
+    const runners = [_][]const u8{ "node", "bun" };
+    var ran = false;
+    var last_err: []const u8 = "unknown";
+    for (runners) |runner| {
+        const result = std.process.run(a, io, .{ .argv = &.{ runner, js_path, page_path } }) catch |err| {
+            last_err = @errorName(err);
+            continue;
+        };
+        defer a.free(result.stdout);
+        defer a.free(result.stderr);
+        ran = true;
+        switch (result.term) {
+            .exited => |code| {
+                if (code == 0) return;
+                std.debug.print("{s} failed (exit {d})\nstdout:\n{s}\nstderr:\n{s}\n", .{ runner, code, result.stdout, result.stderr });
+                return error.TestUnexpectedResult;
+            },
+            else => {
+                std.debug.print("{s} did not exit normally\nstderr:\n{s}\n", .{ runner, result.stderr });
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+    if (!ran) {
+        std.debug.print("Skipping web settings test: node and bun are not available ({s})\n", .{last_err});
+        return error.SkipZigTest;
+    }
+}
