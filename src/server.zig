@@ -1767,6 +1767,17 @@ const chat_page =
     \\  .code-copy:hover { background: var(--hover); color: var(--text); }
     \\  .code-block pre { margin: 0; padding: 12px; overflow-x: auto; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55; }
     \\  .code-block pre code { padding: 0; border: 0; background: transparent; font-size: inherit; }
+    \\  .svg-block { margin: 10px 0; border: 1px solid var(--line); border-radius: var(--r-md); overflow: hidden; background: var(--surface); }
+    \\  .svg-block .svg-body { padding: 12px; display: flex; justify-content: center; overflow-x: auto; }
+    \\  .svg-block .svg-body svg { max-width: 100%; height: auto; display: block; }
+    \\  .chat-image-placeholder { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px; max-width: 100%; margin: 8px 0; padding: 8px 11px; border: 1px dashed var(--line-strong); border-radius: var(--r-md); background: var(--surface-subtle); color: var(--text-secondary); font: inherit; font-size: 12.5px; line-height: 1.4; text-align: left; cursor: pointer; transition: background 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease); }
+    \\  .chat-image-placeholder:hover { background: var(--hover); color: var(--text); border-color: var(--muted); }
+    \\  .chat-image-placeholder .chat-image-label { font-weight: 500; color: var(--text); }
+    \\  .chat-image-placeholder .chat-image-url { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+    \\  .chat-image-link { display: inline-block; max-width: 100%; margin: 8px 0; }
+    \\  .chat-image { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); }
+    \\  .chat-image.broken { display: none; }
+    \\  .chat-image-fallback { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
     \\  .msg.error .content { color: var(--danger); }
     \\
     \\  .dots { display: inline-flex; align-items: center; gap: 4px; padding: 6px 0; }
@@ -2163,13 +2174,123 @@ const chat_page =
     \\}
     \\
     \\/* Safe DOM-only markdown-lite renderer (never uses innerHTML on untrusted text) */
+    \\const SVG_NS = 'http://www.w3.org/2000/svg';
+    \\const SVG_TAGS = { svg:1, g:1, path:1, circle:1, ellipse:1, rect:1, line:1, polyline:1, polygon:1, text:1, tspan:1, defs:1, linearGradient:1, radialGradient:1, stop:1, clipPath:1, title:1, desc:1 };
+    \\const SVG_DRAW = { path:1, circle:1, ellipse:1, rect:1, line:1, polyline:1, polygon:1, text:1, tspan:1 };
+    \\const SVG_ATTRS = { viewBox:1, width:1, height:1, id:1, fill:1, stroke:1, 'stroke-width':1, 'stroke-linecap':1, 'stroke-linejoin':1, 'stroke-dasharray':1, 'stroke-dashoffset':1, 'stroke-miterlimit':1, 'stroke-opacity':1, 'fill-opacity':1, 'fill-rule':1, 'clip-rule':1, opacity:1, 'color-interpolation':1, 'color-interpolation-filters':1, d:1, cx:1, cy:1, r:1, rx:1, ry:1, x:1, y:1, x1:1, y1:1, x2:1, y2:1, points:1, transform:1, offset:1, 'stop-color':1, 'stop-opacity':1, gradientUnits:1, gradientTransform:1, 'clip-path':1, clipPathUnits:1, 'font-size':1, 'font-family':1, 'font-weight':1, 'font-style':1, 'text-anchor':1, 'dominant-baseline':1, dx:1, dy:1, 'letter-spacing':1, 'paint-order':1, 'vector-effect':1, 'preserveAspectRatio':1 };
+    \\let svgSeq = 0;
+    \\
+    \\function safeImageUrl(raw){
+    \\  if (typeof raw !== 'string' || raw.length > 2048) return null;
+    \\  try {
+    \\    const u = new URL(raw);
+    \\    if (u.protocol !== 'https:' || u.username || u.password) return null;
+    \\    return u.href;
+    \\  } catch (e) { return null; }
+    \\}
+    \\function makeImageNode(rawAlt, rawUrl){
+    \\  const href = safeImageUrl(rawUrl);
+    \\  if (!href) return null;
+    \\  const alt = String(rawAlt || '').slice(0, 200);
+    \\  const wrap = document.createElement('span');
+    \\  wrap.className = 'chat-image-wrap';
+    \\  // Show only a placeholder first. The remote image is fetched after a click,
+    \\  // so showing an answer or saved history does not contact the image site.
+    \\  const btn = document.createElement('button');
+    \\  btn.type = 'button'; btn.className = 'chat-image-placeholder';
+    \\  btn.title = 'Load image from ' + href;
+    \\  const label = document.createElement('span'); label.className = 'chat-image-label';
+    \\  label.textContent = alt ? ('Load image: ' + alt) : 'Load image';
+    \\  const urlEl = document.createElement('span'); urlEl.className = 'chat-image-url';
+    \\  urlEl.textContent = href;
+    \\  btn.appendChild(label); btn.appendChild(urlEl);
+    \\  btn.addEventListener('click', ()=>{
+    \\    const link = document.createElement('a');
+    \\    link.className = 'chat-image-link'; link.href = href; link.target = '_blank'; link.rel = 'noopener noreferrer';
+    \\    const img = document.createElement('img');
+    \\    img.className = 'chat-image'; img.src = href; img.alt = alt; img.decoding = 'async';
+    \\    img.referrerPolicy = 'no-referrer';
+    \\    img.addEventListener('error', ()=>{
+    \\      img.classList.add('broken');
+    \\      const fb = document.createElement('span');
+    \\      fb.className = 'chat-image-fallback';
+    \\      fb.textContent = '[image could not load: ' + href + ']';
+    \\      link.appendChild(fb);
+    \\    });
+    \\    link.appendChild(img);
+    \\    wrap.textContent = '';
+    \\    wrap.appendChild(link);
+    \\  });
+    \\  wrap.appendChild(btn);
+    \\  return wrap;
+    \\}
+    \\
+    \\/* Strict SVG filter: parse the XML, keep only allowlisted elements and
+    \\   attributes, drop scripts, handlers, styles and every non-local URL.
+    \\   Ids get a unique prefix so they cannot clash with page ids or CSS. */
+    \\function sanitizeSvg(source){
+    \\  const text = String(source || '').trim();
+    \\  if (!text || text.length > 8000) return null;
+    \\  if (/<!(DOCTYPE|ENTITY)/i.test(text)) return null;
+    \\  let doc;
+    \\  try { doc = new DOMParser().parseFromString(text, 'image/svg+xml'); } catch (e) { return null; }
+    \\  if (!doc || !doc.documentElement) return null;
+    \\  if (doc.getElementsByTagName('parsererror').length) return null;
+    \\  const root = doc.documentElement;
+    \\  if (root.localName !== 'svg' || (root.namespaceURI !== SVG_NS && root.namespaceURI !== null)) return null;
+    \\  const prefix = 'gxsvg' + (++svgSeq) + '-';
+    \\  let count = 0, drawable = 0, failed = false;
+    \\  const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+    \\  function copyNode(node, depth){
+    \\    if (failed) return null;
+    \\    if (node.nodeType === 3) return document.createTextNode(node.nodeValue || '');
+    \\    if (node.nodeType !== 1) return null;
+    \\    if (depth > 16 || ++count > 400){ failed = true; return null; }
+    \\    const name = node.localName;
+    \\    if ((node.namespaceURI !== SVG_NS && node.namespaceURI !== null) || !has(SVG_TAGS, name)) return null;
+    \\    if (has(SVG_DRAW, name)) drawable++;
+    \\    const el = document.createElementNS(SVG_NS, name);
+    \\    for (const attr of Array.from(node.attributes || [])){
+    \\      const an = attr.name;
+    \\      if (!has(SVG_ATTRS, an)) continue;
+    \\      let v = attr.value;
+    \\      if (typeof v !== 'string' || v.length > 4096) continue;
+    \\      if (an === 'id'){
+    \\        if (!/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(v)) continue;
+    \\        el.setAttribute('id', prefix + v);
+    \\        continue;
+    \\      }
+    \\      if (/url\s*\(/i.test(v)){
+    \\        const m = /^url\(\s*#([A-Za-z_][A-Za-z0-9_-]{0,63})\s*\)$/.exec(v);
+    \\        if (!m) continue;
+    \\        v = 'url(#' + prefix + m[1] + ')';
+    \\      }
+    \\      if (/javascript:|expression\s*\(|@import|data:/i.test(v)) continue;
+    \\      el.setAttribute(an, v);
+    \\    }
+    \\    for (const child of Array.from(node.childNodes)){
+    \\      const built = copyNode(child, depth + 1);
+    \\      if (failed) return null;
+    \\      if (built) el.appendChild(built);
+    \\    }
+    \\    return el;
+    \\  }
+    \\  const svg = copyNode(root, 0);
+    \\  if (failed || !svg || drawable === 0) return null;
+    \\  return svg;
+    \\}
+    \\
     \\function appendInline(parent, text){
-    \\  const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    \\  const re = /(!\[[^\]\n]*\]\(https:\/\/[^\s)]+\)|\*\*[^*]+\*\*|`[^`]+`)/g;
     \\  let last = 0, m;
     \\  while ((m = re.exec(text)) !== null){
     \\    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
     \\    const tok = m[0];
-    \\    if (tok.startsWith('**')){
+    \\    if (tok.startsWith('![')){
+    \\      const im = /^!\[([^\]]*)\]\((https:\/\/[^\s)]+)\)$/.exec(tok);
+    \\      const node = im ? makeImageNode(im[1], im[2]) : null;
+    \\      if (node) parent.appendChild(node); else parent.appendChild(document.createTextNode(tok));
+    \\    } else if (tok.startsWith('**')){
     \\      const el = document.createElement('strong');
     \\      el.textContent = tok.slice(2, -2);
     \\      parent.appendChild(el);
@@ -2191,7 +2312,8 @@ const chat_page =
     \\      const lines = fences[i].split('\n');
     \\      const lang = (lines.shift() || '').trim() || 'text';
     \\      const codeText = lines.join('\n').replace(/\n$/, '');
-    \\      const box = document.createElement('div'); box.className = 'code-block';
+    \\      const svg = lang.toLowerCase() === 'svg' ? sanitizeSvg(codeText) : null;
+    \\      const box = document.createElement('div'); box.className = svg ? 'svg-block' : 'code-block';
     \\      const head = document.createElement('div'); head.className = 'code-head';
     \\      const label = document.createElement('span'); label.textContent = lang;
     \\      const cbtn = document.createElement('button'); cbtn.className = 'code-copy'; cbtn.type = 'button'; cbtn.textContent = 'Copy';
@@ -2199,9 +2321,15 @@ const chat_page =
     \\        navigator.clipboard.writeText(codeText).then(()=>{ cbtn.textContent = 'Copied'; setTimeout(()=>cbtn.textContent = 'Copy', 1400); }).catch(()=>{});
     \\      });
     \\      head.appendChild(label); head.appendChild(cbtn);
-    \\      const pre = document.createElement('pre');
-    \\      const code = document.createElement('code'); code.textContent = codeText;
-    \\      pre.appendChild(code); box.appendChild(head); box.appendChild(pre);
+    \\      box.appendChild(head);
+    \\      if (svg){
+    \\        const body = document.createElement('div'); body.className = 'svg-body';
+    \\        body.appendChild(svg); box.appendChild(body);
+    \\      } else {
+    \\        const pre = document.createElement('pre');
+    \\        const code = document.createElement('code'); code.textContent = codeText;
+    \\        pre.appendChild(code); box.appendChild(pre);
+    \\      }
     \\      container.appendChild(box);
     \\    } else {
     \\      const blocks = fences[i].split(/\n{2,}/);
@@ -2953,4 +3081,77 @@ test "web chat settings sends the saved token and clears it when removed" {
         std.debug.print("Skipping web settings test: node and bun are not available ({s})\n", .{last_err});
         return error.SkipZigTest;
     }
+}
+
+test "web chat image and SVG rendering is safe" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir = dir_buf[0..dir_len];
+
+    // Put the render harness right after the page script.
+    const body_end = std.mem.lastIndexOf(u8, chat_page, "</body>") orelse return error.TestUnexpectedResult;
+    const html = try std.mem.concat(a, u8, &.{
+        chat_page[0..body_end],
+        "<script>\n",
+        @embedFile("web_render_test.js"),
+        "\n</script>\n",
+        chat_page[body_end..],
+    });
+    defer a.free(html);
+
+    const page_path = try std.fs.path.join(a, &.{ dir, "render_test.html" });
+    defer a.free(page_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = page_path, .data = html });
+
+    const profile_path = try std.fs.path.join(a, &.{ dir, "profile" });
+    defer a.free(profile_path);
+    try std.Io.Dir.cwd().createDirPath(io, profile_path);
+    const profile_arg = try std.fmt.allocPrint(a, "--user-data-dir={s}", .{profile_path});
+    defer a.free(profile_arg);
+
+    var url = std.ArrayList(u8).empty;
+    defer url.deinit(a);
+    try url.appendSlice(a, "file://");
+    for (page_path) |ch| {
+        if (ch == ' ') try url.appendSlice(a, "%20") else try url.append(a, ch);
+    }
+
+    // The harness runs the real page script in a headless Chromium browser
+    // and sets the page title to PASS or FAIL. Skip when no browser is found.
+    const browsers = [_][]const u8{ "chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "microsoft-edge" };
+    var last_err: []const u8 = "unknown";
+    for (browsers) |browser| {
+        const result = std.process.run(a, io, .{ .argv = &.{
+            browser,     "--headless=new",       "--disable-gpu",
+            "--no-first-run", "--no-default-browser-check", "--disable-extensions",
+            "--disable-background-networking", "--disable-sync", profile_arg,
+            "--virtual-time-budget=2000", "--dump-dom", url.items,
+        } }) catch |err| {
+            last_err = @errorName(err);
+            continue;
+        };
+        defer a.free(result.stdout);
+        defer a.free(result.stderr);
+        switch (result.term) {
+            .exited => |code| {
+                if (code != 0) {
+                    std.debug.print("{s} exited with code {d}\nstderr:\n{s}\n", .{ browser, code, result.stderr });
+                    return error.TestUnexpectedResult;
+                }
+                if (std.mem.indexOf(u8, result.stdout, "GX_RENDER_PASS") != null) return;
+                std.debug.print("web render test failed in {s}\nstdout:\n{s}\nstderr:\n{s}\n", .{ browser, result.stdout, result.stderr });
+                return error.TestUnexpectedResult;
+            },
+            else => {
+                std.debug.print("{s} did not exit normally\nstderr:\n{s}\n", .{ browser, result.stderr });
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+    std.debug.print("Skipping web render test: no Chromium browser found ({s})\n", .{last_err});
+    return error.SkipZigTest;
 }
