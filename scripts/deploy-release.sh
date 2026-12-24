@@ -10,7 +10,9 @@ TMP="$(mktemp -d)"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
 
-git clone --branch pages --depth 1 git@codeberg.org:sadikahasan6/gx_AI.git "$TMP/pages"
+git clone --branch pages --depth 2 git@codeberg.org:sadikahasan6/gx_AI.git "$TMP/pages"
+OLD_SHA="$(git -C "$TMP/pages" rev-parse HEAD)"
+rm -rf "$TMP/pages/dist"
 mkdir -p "$TMP/pages/dist"
 cp -f dist/* "$TMP/pages/dist/"
 # publish version for `gx_ai upgrade` checks
@@ -28,7 +30,7 @@ if git diff --staged --quiet; then
   echo "No changes to deploy."
   exit 0
 fi
-git -c user.name="Sadik Hasan" -c user.email="sadik@example.com" commit -m "Deploy gx_ai release assets"
-git push origin pages
+git -c user.name="Sadik Hasan" -c user.email="sadik@example.com" commit --amend --no-edit
+git push --force-with-lease="refs/heads/pages:${OLD_SHA}" origin HEAD:refs/heads/pages
 
-echo "Deployed. Site: https://sadikahasan6.codeberg.page/gx_ai/"
+echo "Replaced release files in pages commit. Site: https://sadikahasan6.codeberg.page/gx_ai/"
