@@ -86,6 +86,9 @@ const Param = struct {
     grad: []f64,
     m: []f64,
     v: []f64,
+    // Optional ternary cache for inference (Rule 1): 2-bit codes + scale.
+    ternary_codes: ?[]u8 = null,
+    ternary_scale: f64 = 0,
 
     fn init(allocator: std.mem.Allocator, len: usize, rng: std.Random, fill: Fill, scale: f64) !Param {
         const data = try allocator.alloc(f64, len);
@@ -115,10 +118,66 @@ const Param = struct {
         allocator.free(self.grad);
         allocator.free(self.m);
         allocator.free(self.v);
+        if (self.ternary_codes) |c| allocator.free(c);
     }
 
     fn zeroGrad(self: *Param) void {
         @memset(self.grad, 0.0);
+    }
+
+    fn clearTernaryCache(self: *Param, allocator: std.mem.Allocator) void {
+        if (self.ternary_codes) |c| {
+            allocator.free(c);
+            self.ternary_codes = null;
+            self.ternary_scale = 0;
+        }
+    }
+
+    /// Build a packed ternary cache (2 bits/weight) for fast inference.
+    fn buildTernaryCache(self: *Param, allocator: std.mem.Allocator) !void {
+        if (self.ternary_codes != null) return;
+        var max_abs: f64 = 0.0;
+        for (self.data) |v| {
+            const a = @abs(v);
+            if (a > max_abs) max_abs = a;
+        }
+        self.ternary_scale = max_abs;
+        const packed_len = (self.data.len + 3) / 4;
+        const codes = try allocator.alloc(u8, packed_len);
+        @memset(codes, 0);
+        var i: usize = 0;
+        var bi: usize = 0;
+        while (i < self.data.len) {
+            var byte: u8 = 0;
+            var k: usize = 0;
+            while (k < 4 and i < self.data.len) : (k += 1) {
+                const t = if (max_abs <= 0) 0.0 else self.data[i] / max_abs;
+                const code: u8 = if (t > 0.33) 1 else if (t < -0.33) 2 else 0;
+                byte |= @as(u8, code & 3) << @intCast(k * 2);
+                i += 1;
+            }
+            codes[bi] = byte;
+            bi += 1;
+        }
+        self.ternary_codes = codes;
+    }
+
+    fn ternaryDot(self: *const Param, row: usize, cols: usize, x: []const f64) f64 {
+        const codes = self.ternary_codes orelse return 0.0;
+        const scale = self.ternary_scale;
+        if (scale == 0) return 0.0;
+        var acc: f64 = 0.0;
+        const base = row * cols;
+        var j: usize = 0;
+        while (j < cols) : (j += 1) {
+            const idx = base + j;
+            const byte = codes[idx / 4];
+            const code: u8 = (byte >> @intCast((idx % 4) * 2)) & 3;
+            // add/sub only (Rule 1): no per-weight multiply
+            if (code == 1) acc += x[j]
+            else if (code == 2) acc -= x[j];
+        }
+        return acc * scale;
     }
 
     fn adamStep(self: *Param, cfg: Config, step: usize) void {
@@ -204,6 +263,10 @@ const Layer = struct {
 
     fn data(self: *const Layer, index: usize) []const f64 {
         return self.params[index].data;
+    }
+
+    fn weight(self: *const Layer, index: usize) *const Param {
+        return &self.params[index];
     }
 
     fn grad(self: *Layer, index: usize) []f64 {
@@ -313,6 +376,21 @@ pub const LanguageModel = struct {
         self.b_out.deinit(self.allocator);
         for (self.layers) |*layer| layer.deinit(self.allocator);
         self.allocator.free(self.layers);
+    }
+
+    /// Build ternary caches for weight matrices (Rule 1 speed: add/sub matmul).
+    pub fn buildTernaryCaches(self: *LanguageModel) !void {
+        // Output projection
+        try self.w_out.buildTernaryCache(self.allocator);
+        // Transformer weight matrices
+        for (self.layers) |*layer| {
+            try layer.params[P.wq].buildTernaryCache(self.allocator);
+            try layer.params[P.wk].buildTernaryCache(self.allocator);
+            try layer.params[P.wv].buildTernaryCache(self.allocator);
+            try layer.params[P.wo].buildTernaryCache(self.allocator);
+            try layer.params[P.w1].buildTernaryCache(self.allocator);
+            try layer.params[P.w2].buildTernaryCache(self.allocator);
+        }
     }
 
     pub fn parameterCount(self: *const LanguageModel) usize {
@@ -735,6 +813,7 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
                 try readTernaryParam(data, &offset, p.data);
             }
             if (offset != data.len) return error.InvalidFile;
+            try model.buildTernaryCaches();
         } else {
             const value_count = paramCountForConfig(cfg) catch return error.InvalidFile;
             const scalar_size: usize = if (is_v2) @sizeOf(f32) else @sizeOf(f64);
@@ -805,9 +884,9 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
             const q = try arena.alloc(f64, t_count * dim);
             const k = try arena.alloc(f64, t_count * dim);
             const v = try arena.alloc(f64, t_count * dim);
-            linearForward(ln1, layer.data(P.wq), layer.data(P.bq), q, t_count, dim, dim);
-            linearForward(ln1, layer.data(P.wk), layer.data(P.bk), k, t_count, dim, dim);
-            linearForward(ln1, layer.data(P.wv), layer.data(P.bv), v, t_count, dim, dim);
+            linearForward(ln1, layer.weight(P.wq), layer.data(P.bq), q, t_count, dim, dim);
+            linearForward(ln1, layer.weight(P.wk), layer.data(P.bk), k, t_count, dim, dim);
+            linearForward(ln1, layer.weight(P.wv), layer.data(P.bv), v, t_count, dim, dim);
 
             const attn_probs = try arena.alloc(f64, heads * t_count * t_count);
             @memset(attn_probs, 0.0);
@@ -847,7 +926,7 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
             }
 
             const attn_out = try arena.alloc(f64, t_count * dim);
-            linearForward(attn_ctx, layer.data(P.wo), layer.data(P.bo), attn_out, t_count, dim, dim);
+            linearForward(attn_ctx, layer.weight(P.wo), layer.data(P.bo), attn_out, t_count, dim, dim);
             const x1 = try arena.alloc(f64, t_count * dim);
             for (0..t_count * dim) |i| x1[i] = x[i] + attn_out[i];
 
@@ -867,11 +946,11 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
 
             const mlp_pre = try arena.alloc(f64, t_count * mlp);
             const mlp_act = try arena.alloc(f64, t_count * mlp);
-            linearForward(ln2, layer.data(P.w1), layer.data(P.b1), mlp_pre, t_count, dim, mlp);
+            linearForward(ln2, layer.weight(P.w1), layer.data(P.b1), mlp_pre, t_count, dim, mlp);
             for (mlp_pre, 0..) |z, i| mlp_act[i] = if (z > 0.0) z else 0.0;
 
             const mlp_out = try arena.alloc(f64, t_count * dim);
-            linearForward(mlp_act, layer.data(P.w2), layer.data(P.b2), mlp_out, t_count, mlp, dim);
+            linearForward(mlp_act, layer.weight(P.w2), layer.data(P.b2), mlp_out, t_count, mlp, dim);
             const x2 = try arena.alloc(f64, t_count * dim);
             for (0..t_count * dim) |i| x2[i] = x1[i] + mlp_out[i];
 
@@ -909,7 +988,7 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
             );
         }
         const logits = try arena.alloc(f64, t_count * cfg.vocab_size);
-        linearForward(lnf_out, self.w_out.data, self.b_out.data, logits, t_count, dim, cfg.vocab_size);
+        linearForward(lnf_out, &self.w_out, self.b_out.data, logits, t_count, dim, cfg.vocab_size);
 
         return .{
             .acts = acts,
@@ -1125,7 +1204,7 @@ fn sampleToken(logits: []const f64, temperature: f64, rng: std.Random) u16 {
 
 const LinearFwdCtx = struct {
     x: []const f64,
-    w: []const f64,
+    w: *const Param,
     b: ?[]const f64,
     out: []f64,
     in_dim: usize,
@@ -1137,15 +1216,36 @@ fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
     for (start..end) |t| {
         const x_row = ctx.x[t * ctx.in_dim .. (t + 1) * ctx.in_dim];
         const out_row = ctx.out[t * ctx.out_dim .. (t + 1) * ctx.out_dim];
-        if (ctx.b) |bb| {
-            @memcpy(out_row, bb);
-        } else {
+        if (ctx.w.ternary_codes) |codes| {
+            // Rule 1: ternary matmul (add/sub, no per-weight multiply). Contiguous over out_dim.
+            const scale = ctx.w.ternary_scale;
             @memset(out_row, 0.0);
-        }
-        for (0..ctx.in_dim) |i| {
-            const xi = x_row[i];
-            const w_row = ctx.w[i * ctx.out_dim .. (i + 1) * ctx.out_dim];
-            for (out_row, w_row) |*dst, wv| dst.* += xi * wv;
+            for (0..ctx.in_dim) |i| {
+                const xi = x_row[i];
+                const base = i * ctx.out_dim;
+                for (out_row, 0..) |*dst, o| {
+                    const idx = base + o;
+                    const code: u8 = (codes[idx / 4] >> @intCast((idx % 4) * 2)) & 3;
+                    if (code == 1) dst.* += xi else if (code == 2) dst.* -= xi;
+                }
+            }
+            if (scale != 1.0) {
+                for (out_row) |*dst| dst.* *= scale;
+            }
+            if (ctx.b) |bb| {
+                for (out_row, bb) |*dst, bv| dst.* += bv;
+            }
+        } else {
+            if (ctx.b) |bb| {
+                @memcpy(out_row, bb);
+            } else {
+                @memset(out_row, 0.0);
+            }
+            for (0..ctx.in_dim) |i| {
+                const xi = x_row[i];
+                const w_row = ctx.w.data[i * ctx.out_dim .. (i + 1) * ctx.out_dim];
+                for (out_row, w_row) |*dst, wv| dst.* += xi * wv;
+            }
         }
     }
 }
@@ -1153,7 +1253,7 @@ fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
 // out[t][o] = sum_i x[t][i] * w[i][o] + b[o]
 fn linearForward(
     x: []const f64,
-    w: []const f64,
+    w: *const Param,
     b: ?[]const f64,
     out: []f64,
     tokens: usize,
@@ -1161,6 +1261,7 @@ fn linearForward(
     out_dim: usize,
 ) void {
     const total = tokens * out_dim;
+    // Ternary path is per-output-row; parallelize when useful.
     if (train_threads > 1 and tokens >= 2 and total * in_dim >= parallel_work_threshold) {
         runRange(LinearFwdCtx, LinearFwdCtx{ .x = x, .w = w, .b = b, .out = out, .in_dim = in_dim, .out_dim = out_dim }, linearForwardRange, tokens);
         return;
@@ -1168,15 +1269,36 @@ fn linearForward(
     for (0..tokens) |t| {
         const x_row = x[t * in_dim .. (t + 1) * in_dim];
         const out_row = out[t * out_dim .. (t + 1) * out_dim];
-        if (b) |bb| {
-            @memcpy(out_row, bb);
-        } else {
+        if (w.ternary_codes) |codes| {
+            // Rule 1: ternary matmul (add/sub, no per-weight multiply). Contiguous over out_dim.
+            const scale = w.ternary_scale;
             @memset(out_row, 0.0);
-        }
-        for (0..in_dim) |i| {
-            const xi = x_row[i];
-            const w_row = w[i * out_dim .. (i + 1) * out_dim];
-            for (out_row, w_row) |*dst, wv| dst.* += xi * wv;
+            for (0..in_dim) |i| {
+                const xi = x_row[i];
+                const base = i * out_dim;
+                for (out_row, 0..) |*dst, o| {
+                    const idx = base + o;
+                    const code: u8 = (codes[idx / 4] >> @intCast((idx % 4) * 2)) & 3;
+                    if (code == 1) dst.* += xi else if (code == 2) dst.* -= xi;
+                }
+            }
+            if (scale != 1.0) {
+                for (out_row) |*dst| dst.* *= scale;
+            }
+            if (b) |bb| {
+                for (out_row, bb) |*dst, bv| dst.* += bv;
+            }
+        } else {
+            if (b) |bb| {
+                @memcpy(out_row, bb);
+            } else {
+                @memset(out_row, 0.0);
+            }
+            for (0..in_dim) |i| {
+                const xi = x_row[i];
+                const w_row = w.data[i * out_dim .. (i + 1) * out_dim];
+                for (out_row, w_row) |*dst, wv| dst.* += xi * wv;
+            }
         }
     }
 }
