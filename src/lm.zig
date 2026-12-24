@@ -237,8 +237,11 @@ const ForwardResult = struct {
     logits: []f64,
 };
 
-const save_tag = "GXLMv1\x00\x00";
-const save_header_len = save_tag.len + 6 * @sizeOf(u32);
+const save_tag_v1 = "GXLMv1\x00\x00";
+const save_header_len_v1 = save_tag_v1.len + 6 * @sizeOf(u32);
+const save_tag_v2 = "GXLMv2\x00\x00";
+const save_header_len_v2 = save_tag_v2.len + 8 * @sizeOf(u32);
+const flag_has_adam: u32 = 1;
 const max_model_file_bytes = 256 * 1024 * 1024;
 
 /// A small decoder-only transformer language model.
@@ -424,8 +427,32 @@ pub const LanguageModel = struct {
         }
     }
 
-    /// Apply the accumulated gradients (clip + Adam update).
+    /// Scale all accumulated gradients by `factor` (e.g. `1.0 / accum`).
+    pub fn scaleGradients(self: *LanguageModel, factor: f64) void {
+        if (factor == 1.0) return;
+        self.scaleParam(&self.tok_emb, factor);
+        self.scaleParam(&self.pos_emb, factor);
+        self.scaleParam(&self.lnf_gamma, factor);
+        self.scaleParam(&self.lnf_beta, factor);
+        self.scaleParam(&self.w_out, factor);
+        self.scaleParam(&self.b_out, factor);
+        for (self.layers) |*layer| {
+            for (&layer.params) |*p| self.scaleParam(p, factor);
+        }
+    }
+
+    fn scaleParam(_: *LanguageModel, p: *Param, factor: f64) void {
+        for (p.grad) |*g| g.* *= factor;
+    }
+
+    /// Apply the accumulated gradients (average over `accum` if > 1, clip, Adam update).
     pub fn finishBatch(self: *LanguageModel, grad_clip: f64) void {
+        self.finishBatchScaled(grad_clip, 1);
+    }
+
+    /// Apply gradients accumulated over `accum` micro-batches.
+    pub fn finishBatchScaled(self: *LanguageModel, grad_clip: f64, accum: usize) void {
+        if (accum > 1) self.scaleGradients(1.0 / @as(f64, @floatFromInt(accum)));
         self.clipGradients(grad_clip);
         self.step_count += 1;
         self.adamStep();
@@ -508,8 +535,27 @@ pub const LanguageModel = struct {
         return tokenizer.ByteTokenizer.decode(allocator, out_tokens);
     }
 
-    /// Save architecture and weights to a binary file.
+    /// Save architecture and compact f32 weights to a binary file (GXLMv2).
     pub fn save(self: *const LanguageModel, io: std.Io, path: []const u8) !void {
+        return self.saveFile(io, path, false);
+    }
+
+    /// Save architecture, f32 weights, step count, and Adam state (GXLMv2 checkpoint).
+    pub fn saveCheckpoint(self: *const LanguageModel, io: std.Io, path: []const u8) !void {
+        return self.saveFile(io, path, true);
+    }
+
+    fn saveFile(self: *const LanguageModel, io: std.Io, path: []const u8, include_adam: bool) !void {
+        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+        defer file.close(io);
+        var buffer: [8192]u8 = undefined;
+        var file_writer = file.writer(io, &buffer);
+        try self.saveToWriter(&file_writer.interface, include_adam);
+        try file_writer.interface.flush();
+    }
+
+    /// Serialize model as compact GXLMv2 (f32 weights, optional f32 Adam state + step_count).
+    pub fn saveToWriter(self: *const LanguageModel, writer: *std.Io.Writer, include_adam: bool) !void {
         if (self.config.vocab_size > std.math.maxInt(u32) or
             self.config.context_len > std.math.maxInt(u32) or
             self.config.embed_dim > std.math.maxInt(u32) or
@@ -518,44 +564,47 @@ pub const LanguageModel = struct {
             self.config.mlp_dim > std.math.maxInt(u32))
             return error.ModelTooLarge;
 
-        var file = try std.Io.Dir.cwd().createFile(io, path, .{});
-        defer file.close(io);
-
-        var buffer: [4096]u8 = undefined;
-        var file_writer = file.writer(io, &buffer);
-        const writer = &file_writer.interface;
-
-        var header: [save_header_len]u8 = undefined;
-        @memcpy(header[0..save_tag.len], save_tag);
+        var header: [save_header_len_v2]u8 = undefined;
+        @memcpy(header[0..save_tag_v2.len], save_tag_v2);
         std.mem.writeInt(u32, header[8..12], @intCast(self.config.vocab_size), .little);
         std.mem.writeInt(u32, header[12..16], @intCast(self.config.context_len), .little);
         std.mem.writeInt(u32, header[16..20], @intCast(self.config.embed_dim), .little);
         std.mem.writeInt(u32, header[20..24], @intCast(self.config.n_heads), .little);
         std.mem.writeInt(u32, header[24..28], @intCast(self.config.n_layers), .little);
         std.mem.writeInt(u32, header[28..32], @intCast(self.config.mlp_dim), .little);
+        const step_u32: u32 = std.math.cast(u32, self.step_count) orelse std.math.maxInt(u32);
+        std.mem.writeInt(u32, header[32..36], step_u32, .little);
+        std.mem.writeInt(u32, header[36..40], if (include_adam) flag_has_adam else 0, .little);
         try writer.writeAll(&header);
 
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const params = try self.collectParamsConst(arena_state.allocator());
         for (params) |p| {
-            for (p.data) |value| {
-                var bytes: [@sizeOf(f64)]u8 = undefined;
-                std.mem.writeInt(u64, &bytes, @bitCast(value), .little);
-                try writer.writeAll(&bytes);
+            for (p.data) |value| try writeF32(writer, @floatCast(value));
+        }
+        if (include_adam) {
+            for (params) |p| {
+                for (p.m) |value| try writeF32(writer, @floatCast(value));
+                for (p.v) |value| try writeF32(writer, @floatCast(value));
             }
         }
-        try writer.flush();
     }
 
-    /// Load a model from a file written by `save`.
+    /// Load a model from a file written by `save` / `saveCheckpoint` (supports GXLMv1 and GXLMv2).
     /// The caller owns the returned model and must call `deinit`.
     pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !LanguageModel {
         const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_model_file_bytes));
         defer allocator.free(data);
+        return loadFromBytes(allocator, data);
+    }
 
-        if (data.len < save_header_len) return error.InvalidFile;
-        if (!std.mem.eql(u8, data[0..save_tag.len], save_tag)) return error.InvalidFile;
+    /// Load a model directly from memory (supports GXLMv1 f64 and GXLMv2 f32 + optional Adam state).
+    pub fn loadFromBytes(allocator: std.mem.Allocator, data: []const u8) !LanguageModel {
+        if (data.len < save_header_len_v1) return error.InvalidFile;
+        const is_v2 = data.len >= save_header_len_v2 and std.mem.eql(u8, data[0..save_tag_v2.len], save_tag_v2);
+        const is_v1 = std.mem.eql(u8, data[0..save_tag_v1.len], save_tag_v1);
+        if (!is_v2 and !is_v1) return error.InvalidFile;
 
         const cfg = Config{
             .vocab_size = std.mem.readInt(u32, data[8..12], .little),
@@ -567,24 +616,45 @@ pub const LanguageModel = struct {
         };
         cfg.validate() catch return error.InvalidFile;
 
+        const header_len: usize = if (is_v2) save_header_len_v2 else save_header_len_v1;
+        const step_count: usize = if (is_v2) std.mem.readInt(u32, data[32..36], .little) else 0;
+        const flags: u32 = if (is_v2) std.mem.readInt(u32, data[36..40], .little) else 0;
+        const has_adam = is_v2 and (flags & flag_has_adam) != 0;
+
         const value_count = paramCountForConfig(cfg) catch return error.InvalidFile;
-        const value_bytes = std.math.mul(usize, value_count, @sizeOf(f64)) catch return error.InvalidFile;
-        const expected_len = std.math.add(usize, save_header_len, value_bytes) catch return error.InvalidFile;
+        const scalar_size: usize = if (is_v2) @sizeOf(f32) else @sizeOf(f64);
+        const mult: usize = if (has_adam) 3 else 1;
+        const total_values = std.math.mul(usize, value_count, mult) catch return error.InvalidFile;
+        const value_bytes = std.math.mul(usize, total_values, scalar_size) catch return error.InvalidFile;
+        const expected_len = std.math.add(usize, header_len, value_bytes) catch return error.InvalidFile;
         if (data.len != expected_len) return error.InvalidFile;
 
         var prng = std.Random.DefaultPrng.init(0);
         var model = try LanguageModel.init(allocator, cfg, prng.random());
         errdefer model.deinit();
+        model.step_count = step_count;
 
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
         const params = try model.collectParams(arena_state.allocator());
-        var offset: usize = save_header_len;
-        for (params) |p| {
-            for (p.data) |*value| {
-                const bits = std.mem.readInt(u64, data[offset..][0..@sizeOf(f64)], .little);
-                value.* = @bitCast(bits);
-                offset += @sizeOf(f64);
+        var offset: usize = header_len;
+        if (is_v2) {
+            for (params) |p| {
+                for (p.data) |*value| value.* = readF32(data, &offset);
+            }
+            if (has_adam) {
+                for (params) |p| {
+                    for (p.m) |*value| value.* = readF32(data, &offset);
+                    for (p.v) |*value| value.* = readF32(data, &offset);
+                }
+            }
+        } else {
+            for (params) |p| {
+                for (p.data) |*value| {
+                    const bits = std.mem.readInt(u64, data[offset..][0..@sizeOf(f64)], .little);
+                    value.* = @bitCast(bits);
+                    offset += @sizeOf(f64);
+                }
             }
         }
         return model;
@@ -899,26 +969,52 @@ fn lossFromLogits(logits: []const f64, targets: []const u16, vocab: usize, t_cou
     return loss;
 }
 
+fn writeF32(writer: *std.Io.Writer, value: f32) !void {
+    var bytes: [@sizeOf(f32)]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, @bitCast(value), .little);
+    try writer.writeAll(&bytes);
+}
+
+fn readF32(data: []const u8, offset: *usize) f64 {
+    const bits = std.mem.readInt(u32, data[offset.*..][0..@sizeOf(f32)], .little);
+    offset.* += @sizeOf(f32);
+    const v: f32 = @bitCast(bits);
+    return @floatCast(v);
+}
+
 fn sampleToken(logits: []const f64, temperature: f64, rng: std.Random) u16 {
-    if (temperature <= 0.0) {
+    if (logits.len == 0) return 0;
+    if (temperature <= 0.0 or !std.math.isFinite(temperature)) {
         var best: usize = 0;
-        for (logits[1..], 1..) |value, i| {
-            if (value > logits[best]) best = i;
+        var best_v: f64 = -std.math.inf(f64);
+        for (logits, 0..) |value, i| {
+            if (std.math.isFinite(value) and value > best_v) {
+                best_v = value;
+                best = i;
+            }
         }
         return @intCast(best);
     }
-    var max_v = logits[0];
-    for (logits[1..]) |value| {
-        if (value > max_v) max_v = value;
+    var max_v: f64 = -std.math.inf(f64);
+    for (logits) |value| {
+        if (std.math.isFinite(value) and value > max_v) max_v = value;
     }
+    if (!std.math.isFinite(max_v)) return 0;
     var sum: f64 = 0.0;
-    for (logits) |value| sum += @exp((value - max_v) / temperature);
+    for (logits) |value| {
+        if (!std.math.isFinite(value)) continue;
+        sum += @exp((value - max_v) / temperature);
+    }
+    if (!(sum > 0.0) or !std.math.isFinite(sum)) return 0;
     var pick = rng.float(f64) * sum;
+    var last_valid: usize = 0;
     for (logits, 0..) |value, i| {
+        if (!std.math.isFinite(value)) continue;
+        last_valid = i;
         pick -= @exp((value - max_v) / temperature);
         if (pick <= 0.0) return @intCast(i);
     }
-    return @intCast(logits.len - 1);
+    return @intCast(last_valid);
 }
 
 const LinearFwdCtx = struct {
@@ -931,13 +1027,20 @@ const LinearFwdCtx = struct {
 };
 
 fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
-    for (start..end) |idx| {
-        const t = idx / ctx.out_dim;
-        const o = idx % ctx.out_dim;
+    // Partition by token rows for contiguous row-major reads/writes.
+    for (start..end) |t| {
         const x_row = ctx.x[t * ctx.in_dim .. (t + 1) * ctx.in_dim];
-        var sum: f64 = if (ctx.b) |bb| bb[o] else 0.0;
-        for (0..ctx.in_dim) |i| sum += x_row[i] * ctx.w[i * ctx.out_dim + o];
-        ctx.out[idx] = sum;
+        const out_row = ctx.out[t * ctx.out_dim .. (t + 1) * ctx.out_dim];
+        if (ctx.b) |bb| {
+            @memcpy(out_row, bb);
+        } else {
+            @memset(out_row, 0.0);
+        }
+        for (0..ctx.in_dim) |i| {
+            const xi = x_row[i];
+            const w_row = ctx.w[i * ctx.out_dim .. (i + 1) * ctx.out_dim];
+            for (out_row, w_row) |*dst, wv| dst.* += xi * wv;
+        }
     }
 }
 
@@ -952,16 +1055,22 @@ fn linearForward(
     out_dim: usize,
 ) void {
     const total = tokens * out_dim;
-    if (train_threads > 1 and total * in_dim >= parallel_work_threshold) {
-        runRange(LinearFwdCtx, LinearFwdCtx{ .x = x, .w = w, .b = b, .out = out, .in_dim = in_dim, .out_dim = out_dim }, linearForwardRange, total);
+    if (train_threads > 1 and tokens >= 2 and total * in_dim >= parallel_work_threshold) {
+        runRange(LinearFwdCtx, LinearFwdCtx{ .x = x, .w = w, .b = b, .out = out, .in_dim = in_dim, .out_dim = out_dim }, linearForwardRange, tokens);
         return;
     }
     for (0..tokens) |t| {
         const x_row = x[t * in_dim .. (t + 1) * in_dim];
-        for (0..out_dim) |o| {
-            var sum: f64 = if (b) |bb| bb[o] else 0.0;
-            for (0..in_dim) |i| sum += x_row[i] * w[i * out_dim + o];
-            out[t * out_dim + o] = sum;
+        const out_row = out[t * out_dim .. (t + 1) * out_dim];
+        if (b) |bb| {
+            @memcpy(out_row, bb);
+        } else {
+            @memset(out_row, 0.0);
+        }
+        for (0..in_dim) |i| {
+            const xi = x_row[i];
+            const w_row = w[i * out_dim .. (i + 1) * out_dim];
+            for (out_row, w_row) |*dst, wv| dst.* += xi * wv;
         }
     }
 }
@@ -977,15 +1086,18 @@ const LinearBwdWeightCtx = struct {
 };
 
 fn linearBackwardWeightRange(ctx: LinearBwdWeightCtx, start: usize, end: usize) void {
-    for (start..end) |o| {
-        var db_sum: f64 = 0.0;
-        for (0..ctx.tokens) |t| {
-            const g = ctx.dout[t * ctx.out_dim + o];
-            db_sum += g;
-            const x_row = ctx.x[t * ctx.in_dim .. (t + 1) * ctx.in_dim];
-            for (0..ctx.in_dim) |i| ctx.dw[i * ctx.out_dim + o] += x_row[i] * g;
+    // Partition by contiguous output feature slice so dw/db writes are race-free and cache-friendly.
+    for (0..ctx.tokens) |t| {
+        const x_row = ctx.x[t * ctx.in_dim .. (t + 1) * ctx.in_dim];
+        const dout_slice = ctx.dout[t * ctx.out_dim + start .. t * ctx.out_dim + end];
+        if (ctx.db) |bb| {
+            for (bb[start..end], dout_slice) |*b_o, g| b_o.* += g;
         }
-        if (ctx.db) |bb| bb[o] += db_sum;
+        for (0..ctx.in_dim) |i| {
+            const xi = x_row[i];
+            const dw_slice = ctx.dw[i * ctx.out_dim + start .. i * ctx.out_dim + end];
+            for (dw_slice, dout_slice) |*dw_o, g| dw_o.* += xi * g;
+        }
     }
 }
 
@@ -1001,8 +1113,10 @@ fn linearBackwardInputRange(ctx: LinearBwdInputCtx, start: usize, end: usize) vo
     for (start..end) |idx| {
         const t = idx / ctx.in_dim;
         const i = idx % ctx.in_dim;
+        const w_row = ctx.w[i * ctx.out_dim .. (i + 1) * ctx.out_dim];
+        const dout_row = ctx.dout[t * ctx.out_dim .. (t + 1) * ctx.out_dim];
         var sum: f64 = 0.0;
-        for (0..ctx.out_dim) |o| sum += ctx.w[i * ctx.out_dim + o] * ctx.dout[t * ctx.out_dim + o];
+        for (w_row, dout_row) |wv, g| sum += wv * g;
         ctx.dx[idx] = sum;
     }
 }
@@ -1031,13 +1145,19 @@ fn linearBackward(
         const x_row = x[t * in_dim .. (t + 1) * in_dim];
         const dout_row = dout[t * out_dim .. (t + 1) * out_dim];
         const dx_row = dx[t * in_dim .. (t + 1) * in_dim];
-        for (0..out_dim) |o| {
-            const g = dout_row[o];
-            if (db) |bb| bb[o] += g;
-            for (0..in_dim) |i| {
-                dw[i * out_dim + o] += x_row[i] * g;
-                dx_row[i] += w[i * out_dim + o] * g;
+        if (db) |bb| {
+            for (bb, dout_row) |*b_o, g| b_o.* += g;
+        }
+        for (0..in_dim) |i| {
+            const xi = x_row[i];
+            const w_row = w[i * out_dim .. (i + 1) * out_dim];
+            const dw_row = dw[i * out_dim .. (i + 1) * out_dim];
+            var dx_acc: f64 = 0.0;
+            for (w_row, dw_row, dout_row) |wv, *dw_o, g| {
+                dw_o.* += xi * g;
+                dx_acc += wv * g;
             }
+            dx_row[i] += dx_acc;
         }
     }
 }
@@ -1312,7 +1432,19 @@ test "save and load language model" {
     defer allocator.free(before);
     const after = try loaded.nextLogits(allocator, &tokens);
     defer allocator.free(after);
-    try std.testing.expectEqualSlices(f64, before, after);
+    for (before, after) |b, a| try std.testing.expectApproxEqAbs(b, a, 1e-5);
+
+    // Compact GXLMv2 checkpoint preserves step_count and Adam state.
+    const seq = [_]u16{ 1, 2, 3 };
+    const tgt = [_]u16{ 2, 3, 4 };
+    _ = try model.trainStep(&seq, &tgt);
+    const cp_path = try std.fmt.allocPrint(allocator, "{s}/ckpt.bin", .{dir_buffer[0..dir_len]});
+    defer allocator.free(cp_path);
+    try model.saveCheckpoint(io, cp_path);
+    var loaded_cp = try LanguageModel.load(allocator, io, cp_path);
+    defer loaded_cp.deinit();
+    try std.testing.expectEqual(model.step_count, loaded_cp.step_count);
+    try std.testing.expectApproxEqAbs(model.tok_emb.m[0], loaded_cp.tok_emb.m[0], 1e-6);
 
     // Bad files must fail cleanly.
     const wrong_path = try std.fmt.allocPrint(allocator, "{s}/wrong.bin", .{dir_buffer[0..dir_len]});

@@ -27,6 +27,11 @@ pub const model_name = "gx_ai-local";
 pub const default_model_path = "asset/gx_ai-local.model";
 pub const fallback_answer = "I don't have a reliable answer for that in my local knowledge yet. Ask a basic science or general question.";
 
+const LmReply = struct {
+    text: []u8,
+    new_tokens: usize,
+};
+
 const LmBackend = struct {
     model: LanguageModel,
     bpe: ?BpeTokenizer = null,
@@ -36,8 +41,9 @@ const LmBackend = struct {
         if (self.bpe) |*b| b.deinit();
     }
 
-    fn generate(self: *LmBackend, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
-        var prng = std.Random.DefaultPrng.init(42);
+    fn generate(self: *LmBackend, io: std.Io, allocator: std.mem.Allocator, prompt: []const u8) !LmReply {
+        const ts: u64 = @truncate(@as(u96, @bitCast(std.Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds())));
+        var prng = std.Random.DefaultPrng.init(ts);
         const rng = prng.random();
         const prompt_tokens = if (self.bpe) |*t|
             try t.encode(allocator, prompt)
@@ -46,10 +52,43 @@ const LmBackend = struct {
         defer allocator.free(prompt_tokens);
         const out_tokens = try self.model.generate(allocator, prompt_tokens, 80, 0.8, rng);
         defer allocator.free(out_tokens);
-        if (self.bpe) |*t| return try t.decode(allocator, out_tokens);
-        return try ByteTokenizer.decode(allocator, out_tokens);
+        // `model.generate` returns the kept prompt tokens, then the new tokens.
+        // Decode and count only the new tokens, not the prompt.
+        const kept_prompt = @min(prompt_tokens.len, self.model.config.context_len);
+        const start = @min(kept_prompt, out_tokens.len);
+        const new_tokens = out_tokens[start..];
+        const raw_text = if (self.bpe) |*t|
+            try t.decode(allocator, new_tokens)
+        else
+            try ByteTokenizer.decode(allocator, new_tokens);
+        const text = try sanitizeUtf8(allocator, raw_text);
+        if (text.ptr != raw_text.ptr) allocator.free(raw_text);
+        return .{ .text = text, .new_tokens = new_tokens.len };
+    }
+
+    fn countTokens(self: *const LmBackend, allocator: std.mem.Allocator, text: []const u8) !usize {
+        if (self.bpe) |*t| {
+            const toks = try t.encode(allocator, text);
+            defer allocator.free(toks);
+            return toks.len;
+        }
+        return text.len;
     }
 };
+
+const max_concurrent_connections: usize = 64;
+/// A connection is closed when its request has not finished in this time.
+const connection_lifetime_ns: i96 = 15 * 1_000_000_000;
+const reaper_interval_ns: i96 = 500 * 1_000_000;
+var active_connections = std.atomic.Value(usize).init(0);
+var history_mutex: std.Io.Mutex = .init;
+
+const ConnectionSlot = struct {
+    stream: std.Io.net.Stream,
+    deadline_ns: i96,
+};
+var connection_slots: [max_concurrent_connections]?ConnectionSlot = @splat(null);
+var connection_mutex: std.Io.Mutex = .init;
 
 const ServerState = struct {
     answerer: *const Answerer,
@@ -102,6 +141,28 @@ pub const Answerer = struct {
 };
 
 
+fn nextFlagValue(args: []const []const u8, i: *usize, inline_val: ?[]const u8, name: []const u8) ![]const u8 {
+    if (inline_val) |v| return v;
+    i.* += 1;
+    if (i.* >= args.len) {
+        std.debug.print("Missing value for {s}.\n", .{name});
+        return error.MissingValue;
+    }
+    return args[i.*];
+}
+
+const merge_usage =
+    \\Usage: gx_ai merge [--qa <qa.model>] [--lm <lm.model>] [--tok <tok.bin>] --out <combined.model>
+    \\
+    \\Options:
+    \\  --qa <path>         Trained QA model file
+    \\  --lm <path>         Trained LM model file
+    \\  --tok <path>        Binary BPE tokenizer file (GXBPEv1)
+    \\  --out, -o <path>    Output combined bundle path (required)
+    \\  --help, -h          Show this help
+    \\
+;
+
 pub fn runMerge(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
     const io = init.io;
     var qa_path: ?[]const u8 = null;
@@ -110,15 +171,28 @@ pub fn runMerge(init: std.process.Init, allocator: std.mem.Allocator, args: []co
     var out_path: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.eql(u8, a, "--qa")) { i += 1; if (i >= args.len) return error.MissingValue; qa_path = args[i]; }
-        else if (std.mem.eql(u8, a, "--lm")) { i += 1; if (i >= args.len) return error.MissingValue; lm_path = args[i]; }
-        else if (std.mem.eql(u8, a, "--tok")) { i += 1; if (i >= args.len) return error.MissingValue; tok_path = args[i]; }
-        else if (std.mem.eql(u8, a, "--out")) { i += 1; if (i >= args.len) return error.MissingValue; out_path = args[i]; }
-        else { std.debug.print("Unknown merge arg: {s}\n", .{a}); return error.UnknownArgument; }
+        const raw = args[i];
+        const eq = std.mem.indexOfScalar(u8, raw, '=');
+        const a = if (eq) |idx| raw[0..idx] else raw;
+        const val: ?[]const u8 = if (eq) |idx| raw[idx + 1 ..] else null;
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            std.Io.File.stdout().writeStreamingAll(io, merge_usage) catch {};
+            return;
+        } else if (std.mem.eql(u8, a, "--qa")) {
+            qa_path = try nextFlagValue(args, &i, val, "--qa");
+        } else if (std.mem.eql(u8, a, "--lm")) {
+            lm_path = try nextFlagValue(args, &i, val, "--lm");
+        } else if (std.mem.eql(u8, a, "--tok")) {
+            tok_path = try nextFlagValue(args, &i, val, "--tok");
+        } else if (std.mem.eql(u8, a, "--out") or std.mem.eql(u8, a, "-o")) {
+            out_path = try nextFlagValue(args, &i, val, "--out");
+        } else {
+            std.debug.print("Unknown argument: {s}\n{s}", .{ raw, merge_usage });
+            return error.UnknownArgument;
+        }
     }
     const out = out_path orelse {
-        std.debug.print("Usage: gx_ai merge --qa qa.model --lm lm.model [--tok tok.json] --out combined.model\n", .{});
+        std.debug.print("{s}", .{merge_usage});
         return error.MissingValue;
     };
     try gx_bundle.save(allocator, io, out, qa_path, lm_path, tok_path);
@@ -145,43 +219,33 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     }
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        const arg = args[i];
+        const raw = args[i];
+        const eq = std.mem.indexOfScalar(u8, raw, '=');
+        const arg = if (eq) |idx| raw[0..idx] else raw;
+        const val: ?[]const u8 = if (eq) |idx| raw[idx + 1 ..] else null;
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            printUsage();
+            std.Io.File.stdout().writeStreamingAll(io, serve_usage) catch {};
             return;
         } else if (std.mem.eql(u8, arg, "--port")) {
-            i += 1;
-            if (i >= args.len) { std.debug.print("Missing value for --port.\n", .{}); return error.MissingValue; }
-            port = std.fmt.parseInt(u16, args[i], 10) catch {
-                std.debug.print("Invalid port: {s}\n", .{args[i]});
+            const p = try nextFlagValue(args, &i, val, "--port");
+            port = std.fmt.parseInt(u16, p, 10) catch {
+                std.debug.print("Invalid port: {s}\n", .{p});
                 return error.InvalidPort;
             };
         } else if (std.mem.eql(u8, arg, "--host")) {
-            i += 1;
-            if (i >= args.len) { std.debug.print("Missing value for --host.\n", .{}); return error.MissingValue; }
-            host = args[i];
+            host = try nextFlagValue(args, &i, val, "--host");
         } else if (std.mem.eql(u8, arg, "--model")) {
-            i += 1;
-            if (i >= args.len) { std.debug.print("Missing value for --model.\n", .{}); return error.MissingValue; }
-            model_path = args[i];
+            model_path = try nextFlagValue(args, &i, val, "--model");
         } else if (std.mem.eql(u8, arg, "--data")) {
-            i += 1;
-            if (i >= args.len) { std.debug.print("Missing value for --data.\n", .{}); return error.MissingValue; }
-            data_path = args[i];
+            data_path = try nextFlagValue(args, &i, val, "--data");
         } else if (std.mem.eql(u8, arg, "--lm-model")) {
-            i += 1;
-            if (i >= args.len) { std.debug.print("Missing value for --lm-model.\n", .{}); return error.MissingValue; }
-            lm_model_path = args[i];
+            lm_model_path = try nextFlagValue(args, &i, val, "--lm-model");
         } else if (std.mem.eql(u8, arg, "--lm-tok")) {
-            i += 1;
-            if (i >= args.len) { std.debug.print("Missing value for --lm-tok.\n", .{}); return error.MissingValue; }
-            lm_tok_path = args[i];
+            lm_tok_path = try nextFlagValue(args, &i, val, "--lm-tok");
         } else if (std.mem.eql(u8, arg, "--history")) {
-            i += 1;
-            if (i >= args.len) { std.debug.print("Missing value for --history.\n", .{}); return error.MissingValue; }
-            history_path = args[i];
+            history_path = try nextFlagValue(args, &i, val, "--history");
         } else {
-            std.debug.print("Unknown argument: {s}\n", .{arg});
+            std.debug.print("Unknown argument: {s}\n", .{raw});
             printUsage();
             return error.UnknownArgument;
         }
@@ -195,7 +259,6 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         try train.loadPath(allocator, io, p, &facts_list);
         using_external = facts_list.items.len > 0;
     } else {
-        std.Io.Dir.cwd().access(io, "data", .{}) catch {};
         if (std.Io.Dir.cwd().openDir(io, "data", .{ .iterate = true })) |d| {
             var dd = d;
             dd.close(io);
@@ -217,9 +280,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         loaded_combined = true;
 
         if (b.qa.len > 0) {
-            const qa_tmp = try gx_bundle.writeTemp(allocator, io, selected_model_path, ".qa.tmp", b.qa);
-            defer { std.Io.Dir.cwd().deleteFile(io, qa_tmp) catch {}; allocator.free(qa_tmp); }
-            var qa_loaded = try qa.loadBundle(allocator, io, qa_tmp);
+            var qa_loaded = try qa.loadBundleFromBytes(allocator, b.qa);
             const facts_from_model = qa_loaded.facts.len > 0;
             const use_facts: []const qa.Fact = if (facts_from_model) qa_loaded.facts else facts;
             if (qa_loaded.model.class_count != use_facts.len) {
@@ -237,14 +298,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         }
 
         if (b.lm.len > 0) {
-            const lm_tmp = try gx_bundle.writeTemp(allocator, io, selected_model_path, ".lm.tmp", b.lm);
-            defer { std.Io.Dir.cwd().deleteFile(io, lm_tmp) catch {}; allocator.free(lm_tmp); }
-            var lm_model = try LanguageModel.load(allocator, io, lm_tmp);
+            var lm_model = try LanguageModel.loadFromBytes(allocator, b.lm);
             var bpe_tok: ?BpeTokenizer = null;
             if (b.tok.len > 0) {
-                const tok_tmp = try gx_bundle.writeTemp(allocator, io, selected_model_path, ".tok.tmp", b.tok);
-                defer { std.Io.Dir.cwd().deleteFile(io, tok_tmp) catch {}; allocator.free(tok_tmp); }
-                bpe_tok = try BpeTokenizer.load(allocator, io, tok_tmp);
+                bpe_tok = try BpeTokenizer.loadFromBytes(allocator, b.tok);
             }
             std.debug.print("Loaded LM from combined model ({d} params). Hybrid mode enabled.\n", .{lm_model.parameterCount()});
             lm_backend = .{ .model = lm_model, .bpe = bpe_tok };
@@ -336,16 +393,81 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     std.debug.print("Endpoints: GET /, GET /health, GET /v1/models, POST /v1/chat/completions\n", .{});
     std.debug.print("Press Ctrl+C to stop.\n", .{});
 
+    if (std.Thread.spawn(.{}, idleConnectionReaper, .{io})) |reaper| {
+        reaper.detach();
+    } else |_| {
+        std.debug.print("Warning: idle connection reaper did not start.\n", .{});
+    }
+
     while (true) {
         const stream = listener.accept(io) catch |err| {
             std.debug.print("Accept failed: {s}\n", .{@errorName(err)});
             continue;
         };
-        handleConnection(io, stream, allocator, &state) catch |err| {
-            std.debug.print("Request failed: {s}\n", .{@errorName(err)});
+        if (active_connections.fetchAdd(1, .acq_rel) >= max_concurrent_connections) {
+            _ = active_connections.fetchSub(1, .acq_rel);
+            stream.close(io);
+            continue;
+        }
+        const slot_idx = registerConnection(io, stream) orelse {
+            _ = active_connections.fetchSub(1, .acq_rel);
+            stream.close(io);
+            continue;
         };
-        stream.close(io);
+        const thread = std.Thread.spawn(.{}, connectionWorker, .{ io, stream, &state, slot_idx }) catch {
+            connectionWorker(io, stream, &state, slot_idx);
+            continue;
+        };
+        thread.detach();
     }
+}
+
+fn registerConnection(io: std.Io, stream: std.Io.net.Stream) ?usize {
+    connection_mutex.lock(io) catch return null;
+    defer connection_mutex.unlock(io);
+    const now = std.Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds();
+    for (&connection_slots, 0..) |*slot, idx| {
+        if (slot.* == null) {
+            slot.* = .{ .stream = stream, .deadline_ns = now + connection_lifetime_ns };
+            return idx;
+        }
+    }
+    return null;
+}
+
+fn unregisterConnection(io: std.Io, idx: usize) void {
+    connection_mutex.lock(io) catch return;
+    defer connection_mutex.unlock(io);
+    connection_slots[idx] = null;
+}
+
+/// Close connections that did not finish a request before their deadline.
+/// This stops idle clients from holding the worker threads forever.
+fn idleConnectionReaper(io: std.Io) void {
+    while (true) {
+        std.Io.sleep(io, std.Io.Duration.fromNanoseconds(reaper_interval_ns), .awake) catch return;
+        const now = std.Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds();
+        connection_mutex.lock(io) catch return;
+        for (&connection_slots) |*slot| {
+            if (slot.*) |*entry| {
+                if (now >= entry.deadline_ns) {
+                    // Wake the blocked read in the worker thread; it then closes the stream.
+                    entry.stream.shutdown(io, .both) catch {};
+                    entry.deadline_ns = std.math.maxInt(i96);
+                }
+            }
+        }
+        connection_mutex.unlock(io);
+    }
+}
+
+fn connectionWorker(io: std.Io, stream: std.Io.net.Stream, state: *const ServerState, slot_idx: usize) void {
+    defer _ = active_connections.fetchSub(1, .acq_rel);
+    defer stream.close(io);
+    defer unregisterConnection(io, slot_idx);
+    handleConnection(io, stream, std.heap.page_allocator, state) catch |err| {
+        std.debug.print("Request failed: {s}\n", .{@errorName(err)});
+    };
 }
 
 fn handleConnection(io: std.Io, stream: std.Io.net.Stream, gpa: std.mem.Allocator, state: *const ServerState) !void {
@@ -390,8 +512,22 @@ fn currentPathAlloc(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/sessions/current.txt", .{dir});
 }
 
+// History files are read up to this size. Saves stay below `max_history_save_bytes`,
+// so a normal history file never hits the read limit.
+const max_history_read_bytes = 16 * 1024 * 1024;
+const max_history_save_bytes = 8 * 1024 * 1024;
+
 fn readFileMaybe(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024)) catch null;
+    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_history_read_bytes)) catch null;
+}
+
+/// Read a history file. A missing file returns null; other errors (for example
+/// a file that is too large or cannot be read) are returned to the caller.
+fn readHistoryFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !?[]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_history_read_bytes)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
 }
 
 fn writeFile(io: std.Io, dir: []const u8, path: []const u8, bytes: []const u8) !void {
@@ -446,14 +582,19 @@ fn setCurrentSession(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, 
 }
 
 fn makeSessionId(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
-    const ts = std.Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds();
-    return std.fmt.allocPrint(allocator, "s{d}", .{ts});
+    // Wall-clock time does not restart on reboot. Random bytes keep IDs unique
+    // when two sessions are made at the same time.
+    const ts_ns = std.Io.Clock.Timestamp.now(io, .real).raw.toNanoseconds();
+    var rand_bytes: [6]u8 = undefined;
+    std.Io.random(io, &rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    return std.fmt.allocPrint(allocator, "s{d}-{s}", .{ ts_ns, &hex });
 }
 
 fn loadHistoryById(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, id: []const u8) ![]ChatMsg {
     const sp = try sessionFileAlloc(allocator, dir, id);
     defer allocator.free(sp);
-    const data = readFileMaybe(allocator, io, sp) orelse return try allocator.alloc(ChatMsg, 0);
+    const data = (try readHistoryFile(allocator, io, sp)) orelse return try allocator.alloc(ChatMsg, 0);
     defer allocator.free(data);
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch return try allocator.alloc(ChatMsg, 0);
     defer parsed.deinit();
@@ -502,11 +643,19 @@ fn firstUserTitle(allocator: std.mem.Allocator, json_bytes: []const u8) ![]u8 {
         if (role_v != .string or content_v != .string) continue;
         if (!std.mem.eql(u8, role_v.string, "user")) continue;
         const text = std.mem.trim(u8, content_v.string, " \t\r\n");
-        const max: usize = @min(text.len, 40);
-        if (max == 0) break;
-        return try allocator.dupe(u8, text[0..max]);
+        const title = truncateUtf8(text, 40);
+        if (title.len == 0) break;
+        return try allocator.dupe(u8, title);
     }
     return try allocator.dupe(u8, "New chat");
+}
+
+/// Truncate `text` to at most `max_bytes` without splitting a UTF-8 codepoint.
+pub fn truncateUtf8(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var end = max_bytes;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    return text[0..end];
 }
 
 const SessionMeta = struct { id: []const u8, title: []const u8 };
@@ -593,26 +742,42 @@ fn deleteSessionFromIndex(allocator: std.mem.Allocator, io: std.Io, dir: []const
 }
 
 fn appendHistory(state: *const ServerState, io: std.Io, user: []const u8, assistant: []const u8) void {
+    history_mutex.lock(io) catch return;
+    defer history_mutex.unlock(io);
     const dir = historyDir(state.history_path);
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const id = currentSessionId(a, io, dir) catch return;
-    const msgs = loadHistoryById(a, io, dir, id) catch return;
+    const msgs = loadHistoryById(a, io, dir, id) catch |err| {
+        // Do not overwrite a history file we could not read.
+        std.debug.print("History not updated: {s}\n", .{@errorName(err)});
+        return;
+    };
     var list: std.ArrayList(ChatMsg) = .empty;
     list.appendSlice(a, msgs) catch return;
     const was_empty = list.items.len == 0;
     list.append(a, .{ .role = "user", .content = user }) catch return;
     list.append(a, .{ .role = "assistant", .content = assistant }) catch return;
-    const start_idx: usize = if (list.items.len > 200) list.items.len - 200 else 0;
+    var start_idx: usize = if (list.items.len > 200) list.items.len - 200 else 0;
+    // Keep the saved file below the read limit, so old chats are not cut off by size.
+    var total_bytes: usize = 2;
+    for (list.items[start_idx..]) |m| total_bytes += m.role.len + m.content.len * 2 + 32;
+    while (total_bytes > max_history_save_bytes and start_idx + 2 < list.items.len) {
+        const m = list.items[start_idx];
+        total_bytes -= m.role.len + m.content.len * 2 + 32;
+        start_idx += 1;
+    }
     saveHistoryById(a, io, dir, id, list.items[start_idx..]) catch return;
     if (was_empty) {
-        const title = if (user.len > 40) user[0..40] else user;
+        const title = truncateUtf8(user, 40);
         upsertSessionIndex(a, io, dir, id, title) catch {};
     }
 }
 
 fn clearHistory(state: *const ServerState, io: std.Io) void {
+    history_mutex.lock(io) catch return;
+    defer history_mutex.unlock(io);
     const dir = historyDir(state.history_path);
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
@@ -621,21 +786,43 @@ fn clearHistory(state: *const ServerState, io: std.Io) void {
     saveHistoryById(a, io, dir, id, &.{}) catch {};
 }
 
-fn buildLmPrompt(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, question: []const u8, facts_context: []const u8) ![]const u8 {
-    const dir = historyDir(history_path);
-    const id = currentSessionId(allocator, io, dir) catch return question;
-    const msgs = loadHistoryById(allocator, io, dir, id) catch return question;
+fn deleteHistoryMessage(state: *const ServerState, io: std.Io, index: usize) bool {
+    history_mutex.lock(io) catch return false;
+    defer history_mutex.unlock(io);
+    const dir = historyDir(state.history_path);
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const id = currentSessionId(a, io, dir) catch return false;
+    const msgs = loadHistoryById(a, io, dir, id) catch return false;
+    if (index >= msgs.len) return false;
+    var list: std.ArrayList(ChatMsg) = .empty;
+    for (msgs, 0..) |m, i| {
+        if (i != index) list.append(a, m) catch return false;
+    }
+    saveHistoryById(a, io, dir, id, list.items) catch return false;
+    return true;
+}
+
+fn buildLmPrompt(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, question: []const u8, facts_context: []const u8, include_history: bool) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     if (facts_context.len > 0) {
         try out.appendSlice(allocator, "Known facts:\n");
         try out.appendSlice(allocator, facts_context);
         try out.appendSlice(allocator, "\n");
     }
-    const start_idx: usize = if (msgs.len > 6) msgs.len - 6 else 0;
-    for (msgs[start_idx..]) |m| {
-        try out.appendSlice(allocator, if (std.mem.eql(u8, m.role, "user")) "User: " else "Assistant: ");
-        try out.appendSlice(allocator, m.content);
-        try out.appendSlice(allocator, "\n");
+    // Only the web chat page uses stored history. API callers get a prompt
+    // built from their own question and the retrieved facts only.
+    if (include_history) {
+        const dir = historyDir(history_path);
+        const id = currentSessionId(allocator, io, dir) catch return question;
+        const msgs = loadHistoryById(allocator, io, dir, id) catch return question;
+        const start_idx: usize = if (msgs.len > 6) msgs.len - 6 else 0;
+        for (msgs[start_idx..]) |m| {
+            try out.appendSlice(allocator, if (std.mem.eql(u8, m.role, "user")) "User: " else "Assistant: ");
+            try out.appendSlice(allocator, m.content);
+            try out.appendSlice(allocator, "\n");
+        }
     }
     try out.appendSlice(allocator, "User: ");
     try out.appendSlice(allocator, question);
@@ -646,7 +833,7 @@ fn buildLmPrompt(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]cons
 fn historyJson(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]const u8 {
     const dir = historyDir(path);
     const id = try currentSessionId(allocator, io, dir);
-    const msgs = loadHistoryById(allocator, io, dir, id) catch return try allocator.dupe(u8, "{\"messages\":[]}");
+    const msgs = try loadHistoryById(allocator, io, dir, id);
     var out: std.Io.Writer.Allocating = .init(allocator);
     const w = &out.writer;
     try w.writeAll("{\"id\":");
@@ -665,18 +852,25 @@ fn historyJson(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]c
 }
 
 fn sessionsJson(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]const u8 {
+    history_mutex.lock(io) catch {};
+    defer history_mutex.unlock(io);
     const dir = historyDir(path);
     const id = try currentSessionId(allocator, io, dir);
-    const ip = try sessionsIndexPathAlloc(allocator, dir);
-    defer allocator.free(ip);
-    const data = readFileMaybe(allocator, io, ip) orelse "[]\n";
+    const items = readSessionsIndex(allocator, io, dir) catch &.{};
     var out: std.Io.Writer.Allocating = .init(allocator);
     const w = &out.writer;
     try w.writeAll("{\"current\":");
     try writeJsonString(w, id);
-    try w.writeAll(",\"sessions\":");
-    try w.writeAll(std.mem.trim(u8, data, " \t\r\n"));
-    try w.writeAll("}");
+    try w.writeAll(",\"sessions\":[");
+    for (items, 0..) |it, i| {
+        if (i != 0) try w.writeByte(',');
+        try w.writeAll("{\"id\":");
+        try writeJsonString(w, it.id);
+        try w.writeAll(",\"title\":");
+        try writeJsonString(w, it.title);
+        try w.writeByte('}');
+    }
+    try w.writeAll("]}");
     return out.toOwnedSlice();
 }
 
@@ -687,6 +881,9 @@ fn handleRequest(
     state: *const ServerState,
 ) !void {
     const target = std.mem.sliceTo(request.head.target, '?');
+    // The web chat page sends `X-GX-UI: 1`. Read headers before the body,
+    // because iterateHeaders only works while the head is the last read part.
+    const from_ui = hasHeader(request, "x-gx-ui");
 
     if (api_token) |token| {
         if (request.head.method != .OPTIONS and std.mem.startsWith(u8, target, "/v1/")) {
@@ -695,7 +892,7 @@ fn handleRequest(
             while (it.next()) |h| {
                 if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
                     const v = std.mem.trim(u8, h.value, " ");
-                    if (std.mem.startsWith(u8, v, "Bearer ") and std.mem.eql(u8, v[7..], token)) authorized = true;
+                    if (std.mem.startsWith(u8, v, "Bearer ") and constantTimeEqual(v[7..], token)) authorized = true;
                 }
             }
             if (!authorized) {
@@ -708,8 +905,15 @@ fn handleRequest(
     if (request.head.method == .OPTIONS) {
         try respond(request, .no_content, "text/plain", "", &.{
             .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
-            .{ .name = "access-control-allow-headers", .value = "content-type" },
+            .{ .name = "access-control-allow-headers", .value = "content-type, authorization" },
         });
+        return;
+    }
+
+    // Block browser POSTs from other sites. Requests without an Origin header
+    // (curl, CLI tools) pass. Same-origin and GX_CORS_ORIGIN are allowed.
+    if (request.head.method == .POST and isCrossOriginPost(request)) {
+        try sendError(request, arena, .forbidden, "Cross-origin POST is not allowed.");
         return;
     }
 
@@ -724,19 +928,41 @@ fn handleRequest(
     }
 
     if (request.head.method == .GET and std.mem.eql(u8, target, "/v1/models")) {
-        const json = try std.fmt.allocPrint(arena, "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"created\":0,\"owned_by\":\"gx_ai\"}}]}}", .{state.model_name});
-        try respond(request, .ok, "application/json", json, &.{});
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        try w.writeAll("{\"object\":\"list\",\"data\":[{\"id\":");
+        try writeJsonString(w, state.model_name);
+        try w.writeAll(",\"object\":\"model\",\"created\":0,\"owned_by\":\"gx_ai\"}]}");
+        try respond(request, .ok, "application/json", out.written(), &.{});
         return;
     }
 
     if (request.head.method == .GET and std.mem.eql(u8, target, "/v1/history")) {
-        const json = try historyJson(arena, io, state.history_path);
+        history_mutex.lock(io) catch {};
+        defer history_mutex.unlock(io);
+        const json = historyJson(arena, io, state.history_path) catch {
+            try sendError(request, arena, .internal_server_error, "Could not read history.");
+            return;
+        };
         try respond(request, .ok, "application/json", json, &.{});
         return;
     }
 
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/history/clear")) {
         clearHistory(state, io);
+        try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
+        return;
+    }
+
+    if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/history/delete-message")) {
+        var body_buf: [1024]u8 = undefined;
+        const body_reader = request.readerExpectContinue(&body_buf) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
+        const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
+        const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch { try sendError(request, arena, .bad_request, "Invalid JSON."); return; };
+        if (parsed.value != .object) { try sendError(request, arena, .bad_request, "Expected JSON object."); return; }
+        const idx_v = parsed.value.object.get("index") orelse { try sendError(request, arena, .bad_request, "Missing index."); return; };
+        if (idx_v != .integer or idx_v.integer < 0) { try sendError(request, arena, .bad_request, "Invalid index."); return; }
+        _ = deleteHistoryMessage(state, io, @intCast(idx_v.integer));
         try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
         return;
     }
@@ -748,6 +974,8 @@ fn handleRequest(
     }
 
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/sessions/new")) {
+        history_mutex.lock(io) catch {};
+        defer history_mutex.unlock(io);
         const dir = historyDir(state.history_path);
         const id = makeSessionId(arena, io) catch { try sendError(request, arena, .internal_server_error, "Could not create session."); return; };
         const sp = sessionFileAlloc(arena, dir, id) catch { try sendError(request, arena, .internal_server_error, "Could not create session."); return; };
@@ -762,8 +990,10 @@ fn handleRequest(
         var body_buf: [1024]u8 = undefined;
         const body_reader = request.readerExpectContinue(&body_buf) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
         const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
-        const id = jsonGetString(body, "id") orelse { try sendError(request, arena, .bad_request, "Missing id."); return; };
+        const id = jsonGetString(arena, body, "id") orelse { try sendError(request, arena, .bad_request, "Missing id."); return; };
         if (!validSessionId(id)) { try sendError(request, arena, .bad_request, "Invalid id."); return; }
+        history_mutex.lock(io) catch {};
+        defer history_mutex.unlock(io);
         const dir = historyDir(state.history_path);
         setCurrentSession(arena, io, dir, id) catch {};
         try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
@@ -774,18 +1004,24 @@ fn handleRequest(
         var body_buf: [1024]u8 = undefined;
         const body_reader = request.readerExpectContinue(&body_buf) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
         const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
-        const id = jsonGetString(body, "id") orelse { try sendError(request, arena, .bad_request, "Missing id."); return; };
+        const id = jsonGetString(arena, body, "id") orelse { try sendError(request, arena, .bad_request, "Missing id."); return; };
         if (!validSessionId(id)) { try sendError(request, arena, .bad_request, "Invalid id."); return; }
+        history_mutex.lock(io) catch {};
+        defer history_mutex.unlock(io);
         const dir = historyDir(state.history_path);
         deleteSessionFromIndex(arena, io, dir, id) catch {};
         const sp = sessionFileAlloc(arena, dir, id) catch null;
         if (sp) |p| std.Io.Dir.cwd().deleteFile(io, p) catch {};
-        // if deleted current, make a new one
+        // if deleted current, make a new empty session file
         const cur = currentSessionId(arena, io, dir) catch null;
         if (cur) |cid| {
             if (std.mem.eql(u8, cid, id)) {
                 const nid = makeSessionId(arena, io) catch null;
-                if (nid) |n| { setCurrentSession(arena, io, dir, n) catch {}; upsertSessionIndex(arena, io, dir, n, "New chat") catch {}; }
+                if (nid) |n| {
+                    const nsp = sessionFileAlloc(arena, dir, n) catch null;
+                    if (nsp) |p| writeFile(io, dir, p, "[]\n") catch {};
+                    setCurrentSession(arena, io, dir, n) catch {};
+                }
             }
         }
         try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
@@ -808,9 +1044,12 @@ fn handleRequest(
             return;
         };
 
+        // Only web UI calls read and write the shared web chat history.
+        // API calls stay out of it.
         const started = std.Io.Clock.Timestamp.now(io, .awake);
         var answer: []const u8 = fallback_answer;
         var used_lm = false;
+        var lm_new_tokens: usize = 0;
         const retrieved = state.answerer.retrieve(arena, chat.question, state.top_k) catch null;
         defer if (retrieved) |r| arena.free(r);
         const qa_answer = try state.answerer.tryAnswer(arena, chat.question);
@@ -831,15 +1070,21 @@ fn handleRequest(
                     try facts_ctx.appendSlice(arena, "\n");
                 }
             }
-            const prompt = buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items) catch chat.question;
-            answer = lm.generate(arena, prompt) catch blk: {
+            const prompt = if (from_ui) blk: {
+                history_mutex.lock(io) catch break :blk chat.question;
+                defer history_mutex.unlock(io);
+                break :blk buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items, true) catch chat.question;
+            } else buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items, false) catch chat.question;
+            if (lm.generate(io, arena, prompt)) |reply| {
+                answer = reply.text;
+                lm_new_tokens = reply.new_tokens;
+                used_lm = true;
+            } else |_| {
                 // grounded fallback: if LM fails, return the best retrieved fact
                 if (retrieved) |r| {
-                    if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len) break :blk state.answerer.facts[r[0].class].a;
+                    if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len) answer = state.answerer.facts[r[0].class].a;
                 }
-                break :blk fallback_answer;
-            };
-            used_lm = true;
+            }
         } else if (retrieved) |r| {
             // no LM: prefer the best retrieved fact over the generic fallback
             if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len and qa.hasKnownWord(state.answerer.facts, chat.question)) {
@@ -847,11 +1092,10 @@ fn handleRequest(
             }
         }
         const answer_ns = started.raw.untilNow(io, .awake).toNanoseconds();
-        // This project uses a byte tokenizer: one byte is one token.
-        const prompt_tokens = (try ByteTokenizer.encode(arena, chat.question)).len;
-        const completion_tokens = (try ByteTokenizer.encode(arena, answer)).len;
+        const prompt_tokens = if (used_lm) (if (state.lm) |lm| try lm.countTokens(arena, chat.question) else chat.question.len) else chat.question.len;
+        const completion_tokens = if (used_lm) lm_new_tokens else answer.len;
         const model_label = if (used_lm) "gx_ai-lm" else if (std.mem.eql(u8, chat.model, model_name)) state.model_name else chat.model;
-        appendHistory(state, io, chat.question, answer);
+        if (from_ui) appendHistory(state, io, chat.question, answer);
         const json = try buildChatResponse(arena, model_label, answer, prompt_tokens, completion_tokens, answer_ns);
         try respond(request, .ok, "application/json", json, &.{});
         return;
@@ -860,23 +1104,85 @@ fn handleRequest(
     try sendError(request, arena, .not_found, "Not found.");
 }
 
-fn jsonGetString(body: []const u8, key: []const u8) ?[]const u8 {
-    // very small extractor for {"key":"value"}
-    var buf: [128]u8 = undefined;
-    const needle = std.fmt.bufPrint(&buf, "\"{s}\"", .{key}) catch return null;
-    const k = std.mem.indexOf(u8, body, needle) orelse return null;
-    const after = body[k + needle.len ..];
-    const colon = std.mem.indexOfScalar(u8, after, ':') orelse return null;
-    var i: usize = colon + 1;
-    while (i < after.len and (after[i] == ' ' or after[i] == '\t' or after[i] == '\n' or after[i] == '\r')) : (i += 1) {}
-    if (i >= after.len or after[i] != '"') return null;
-    i += 1;
-    const start = i;
-    while (i < after.len) : (i += 1) {
-        if (after[i] == '\\') { i += 1; continue; }
-        if (after[i] == '"') return after[start..i];
+pub fn originAllowed(origin: []const u8, host: ?[]const u8, allowed_cors: ?[]const u8) bool {
+    if (origin.len == 0) return false;
+    const http_prefix = "http://";
+    const https_prefix = "https://";
+    if (host) |hname| {
+        if (origin.len == http_prefix.len + hname.len and
+            std.ascii.startsWithIgnoreCase(origin, http_prefix) and
+            std.ascii.eqlIgnoreCase(origin[http_prefix.len..], hname)) return true;
+        if (origin.len == https_prefix.len + hname.len and
+            std.ascii.startsWithIgnoreCase(origin, https_prefix) and
+            std.ascii.eqlIgnoreCase(origin[https_prefix.len..], hname)) return true;
     }
-    return null;
+    if (allowed_cors) |allowed| {
+        if (std.ascii.eqlIgnoreCase(origin, allowed)) return true;
+    }
+    return false;
+}
+
+fn hasHeader(request: *std.http.Server.Request, name: []const u8) bool {
+    var it = request.iterateHeaders();
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, name)) return true;
+    }
+    return false;
+}
+
+fn isCrossOriginPost(request: *std.http.Server.Request) bool {
+    var origin: ?[]const u8 = null;
+    var host: ?[]const u8 = null;
+    var it = request.iterateHeaders();
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "origin")) origin = std.mem.trim(u8, h.value, " \t");
+        if (std.ascii.eqlIgnoreCase(h.name, "host")) host = std.mem.trim(u8, h.value, " \t");
+    }
+    const o = origin orelse return false;
+    return !originAllowed(o, host, cors_origin);
+}
+
+pub fn constantTimeEqual(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var diff: u8 = 0;
+    for (a, b) |x, y| diff |= x ^ y;
+    return diff == 0;
+}
+
+pub fn jsonGetString(arena: std.mem.Allocator, body: []const u8, key: []const u8) ?[]const u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch return null;
+    if (parsed.value != .object) return null;
+    const v = parsed.value.object.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+/// Make arbitrary bytes valid UTF-8 for JSON. Each bad byte becomes U+FFFD.
+/// Returns a new slice, or a copy when the input is already valid.
+pub fn sanitizeUtf8(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    if (std.unicode.utf8ValidateSlice(input)) return try allocator.dupe(u8, input);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < input.len) {
+        const len: usize = std.unicode.utf8ByteSequenceLength(input[i]) catch {
+            try out.appendSlice(allocator, "\u{FFFD}");
+            i += 1;
+            continue;
+        };
+        if (i + len > input.len) {
+            try out.appendSlice(allocator, "\u{FFFD}");
+            i += 1;
+            continue;
+        }
+        _ = std.unicode.utf8Decode(input[i .. i + len]) catch {
+            try out.appendSlice(allocator, "\u{FFFD}");
+            i += 1;
+            continue;
+        };
+        try out.appendSlice(allocator, input[i .. i + len]);
+        i += len;
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 var cors_origin: ?[]const u8 = null;
@@ -1022,360 +1328,1141 @@ fn writeJsonString(writer: *std.Io.Writer, text: []const u8) !void {
     try writer.writeByte('"');
 }
 
-const Env = struct { keys: std.ArrayList([]const u8), vals: std.ArrayList([]const u8) };
+const EnvEntry = struct { key: []const u8, value: []const u8 };
+const Env = struct { entries: std.ArrayList(EnvEntry) = .empty };
 
 fn loadEnv(allocator: std.mem.Allocator, io: std.Io, path: []const u8) Env {
-    var env = Env{ .keys = .empty, .vals = .empty };
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch return env;
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024)) catch return .{};
+    return parseEnvData(allocator, data);
+}
+
+/// Parse `.env` text. One key and one value are stored together, so a failed
+/// allocation can never shift keys and values out of step. Blank lines and
+/// `#` comments are skipped. An optional `export ` prefix, matching quotes,
+/// and a trailing ` # comment` after whitespace are handled.
+fn parseEnvData(allocator: std.mem.Allocator, data: []const u8) Env {
+    var env: Env = .{};
     var it = std.mem.splitScalar(u8, data, '\n');
     while (it.next()) |line_raw| {
-        const line = std.mem.trim(u8, line_raw, " \t\r");
+        var line = std.mem.trim(u8, line_raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.startsWith(u8, line, "export") and line.len > 6 and (line[6] == ' ' or line[6] == '\t')) {
+            line = std.mem.trimStart(u8, line[6..], " \t");
+        }
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
         const key = std.mem.trim(u8, line[0..eq], " \t");
-        const val = std.mem.trim(u8, line[eq + 1 ..], " \t");
-        env.keys.append(allocator, key) catch {};
-        env.vals.append(allocator, val) catch {};
+        if (!validEnvKey(key)) continue;
+        const value = parseEnvValue(line[eq + 1 ..]);
+        env.entries.append(allocator, .{ .key = key, .value = value }) catch return env;
     }
     return env;
 }
 
+fn validEnvKey(key: []const u8) bool {
+    if (key.len == 0) return false;
+    if (!(std.ascii.isAlphabetic(key[0]) or key[0] == '_')) return false;
+    for (key[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
+fn parseEnvValue(raw: []const u8) []const u8 {
+    const v = std.mem.trim(u8, raw, " \t");
+    if (v.len >= 2 and (v[0] == '"' or v[0] == '\'')) {
+        const quote = v[0];
+        var end: usize = 1;
+        while (end < v.len) : (end += 1) {
+            if (quote == '"' and v[end] == '\\' and end + 1 < v.len) {
+                end += 1;
+                continue;
+            }
+            if (v[end] == quote) return v[1..end];
+        }
+        // No closing quote: use the text after the opening quote.
+        return v[1..];
+    }
+    // Unquoted value: a `#` that follows a space or tab starts a comment.
+    for (v, 0..) |c, i| {
+        if (c == '#' and i > 0 and (v[i - 1] == ' ' or v[i - 1] == '\t')) {
+            return std.mem.trimEnd(u8, v[0..i], " \t");
+        }
+    }
+    return v;
+}
+
 fn envGet(env: Env, key: []const u8) ?[]const u8 {
-    for (env.keys.items, 0..) |k, idx| {
-        if (std.mem.eql(u8, k, key)) return env.vals.items[idx];
+    for (env.entries.items) |e| {
+        if (std.mem.eql(u8, e.key, key)) return e.value;
     }
     return null;
 }
 
-fn printUsage() void {
-    std.debug.print(
-        \\Usage:
-        \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--model <path>] [--data <dir>]
-        \\  gx_ai train [--data <dir>] [--out <model.model>]
-        \\
-        \\Options:
-        \\  --model <path>      Trained QA model file (default: asset/gx_ai-local.model or .env GX_MODEL_PATH)
-        \\  --data <path>       JSON facts file/dir (default: ./data or .env GX_DATA_DIR)
-        \\  --lm-model <path>   Optional LM model for hybrid fallback (or .env GX_LM_MODEL)
-        \\  --lm-tok <path>     Optional BPE tokenizer for LM (or .env GX_LM_TOK)
-        \\  --host <ip>         Bind address (default: 127.0.0.1 or .env GX_HOST)
-        \\  --port <port>       Port (default: 8080 or .env GX_PORT)
-        \\
-        \\Endpoints:
-        \\  GET  /                      Web chat page
-        \\  GET  /health                Health check
-        \\  GET  /v1/models             OpenAI-compatible model list
-        \\  POST /v1/chat/completions   OpenAI-compatible chat answers
-        \\
-        \\Examples:
-        \\  gx_ai train --out asset/gx_ai-local.model
-        \\  gx_ai serve --model asset/gx_ai-local.model --port 8080
-        \\
-    , .{});
-}
-
-const models_json =
-    \\{"object":"list","data":[{"id":"gx_ai-local","object":"model","created":0,"owned_by":"gx_ai"}]}
+const serve_usage =
+    \\Usage:
+    \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--model <path>] [--data <dir>]
+    \\
+    \\Options:
+    \\  --model <path>      Trained QA or combined model (default: asset/gx_ai-local.model or GX_MODEL_PATH)
+    \\  --data <path>       Facts file/dir (default: ./data or GX_DATA_DIR)
+    \\  --lm-model <path>   Optional LM model for hybrid fallback (or GX_LM_MODEL)
+    \\  --lm-tok <path>     Optional BPE tokenizer for LM (or GX_LM_TOK)
+    \\  --history <path>    Chat history path (default: history/chat.json or GX_HISTORY_PATH)
+    \\  --host <ip>         Bind address (default: 127.0.0.1 or GX_HOST)
+    \\  --port <port>       Port (default: 8080 or GX_PORT)
+    \\  --help, -h          Show this help
+    \\
+    \\Endpoints:
+    \\  GET  /                       Web chat page
+    \\  GET  /health                 Health check
+    \\  GET  /v1/models              OpenAI-compatible model list
+    \\  POST /v1/chat/completions    OpenAI-compatible chat answers
+    \\
+    \\Examples:
+    \\  gx_ai train --out asset/gx_ai-local.model
+    \\  gx_ai serve --model asset/gx_ai-local.model --port 8080
+    \\
 ;
+
+fn printUsage() void {
+    std.debug.print("{s}", .{serve_usage});
+}
 
 const chat_page =
     \\<!doctype html>
     \\<html lang="en">
     \\<head>
     \\<meta charset="utf-8">
-    \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    \\<meta name="color-scheme" content="light dark">
     \\<title>gx_ai</title>
     \\<script>
-    \\  (function(){try{var t=localStorage.getItem('gx_theme');var d=t?t==='dark':window.matchMedia('(prefers-color-scheme: dark)').matches;document.documentElement.classList.toggle('dark',d);}catch(e){}})();
+    \\  (function(){try{var p=localStorage.getItem('gx_theme')||'system';var d=p==='dark'||(p==='system'&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.classList.toggle('dark',d);}catch(e){}})();
     \\</script>
     \\<style>
-    \\  :root { --bg:#fcfcfc; --surface:#fff; --side:#f7f7f7; --text:#171717; --muted:#737373; --line:#e5e5e5; --soft:#f2f2f2; --user-bubble:rgba(0,0,0,.05); --accent:#171717; --accent-fg:#fff; }
-    \\  html.dark { --bg:#171717; --surface:#212121; --side:#1b1b1b; --text:#ececec; --muted:#a3a3a3; --line:#333; --soft:#2a2a2a; --user-bubble:rgba(255,255,255,.08); --accent:#f5f5f5; --accent-fg:#171717; }
-    \\  *{box-sizing:border-box} html,body{height:100%}
-    \\  body{margin:0;font:15px/1.7 ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
-    \\  ::-webkit-scrollbar{width:10px;height:10px} ::-webkit-scrollbar-track{background:transparent}
-    \\  ::-webkit-scrollbar-thumb{background:#d4d4d4;border-radius:999px;border:2px solid transparent;background-clip:padding-box}
-    \\  html.dark ::-webkit-scrollbar-thumb{background:#444;border:2px solid transparent;background-clip:padding-box}
-    \\  *{scrollbar-width:thin;scrollbar-color:#a3a3a3 transparent}
-    \\  .app{height:100vh;display:flex;overflow:hidden}
-    \\  .sidebar{width:280px;flex:0 0 280px;background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;height:100vh;overflow:hidden;transition:margin-left .18s ease,width .18s ease}
-    \\  .app.sidebar-collapsed .sidebar{margin-left:-280px}
-    \\  .side-top{padding:14px;display:flex;align-items:center;justify-content:space-between;gap:8px}
-    \\  .side-brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px}
-    \\  .logo-img{height:26px;width:auto;display:block} html.dark .logo-img{filter:brightness(1.15) saturate(.9)}
-    \\  .side-actions{padding:0 12px 10px}
-    \\  .new-chat-btn{width:100%;display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);background:transparent;color:var(--text);border-radius:10px;font:inherit;font-size:14px;cursor:pointer}
-    \\  .new-chat-btn:hover{background:var(--soft)}
-    \\  .side-section{padding:10px 16px 6px;font-size:12px;color:var(--muted);font-weight:500}
-    \\  .sessions{flex:1;overflow-y:auto;padding:0 8px 12px;display:flex;flex-direction:column;gap:2px;min-height:0}
-    \\  .session-item{display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:10px;cursor:pointer;color:var(--text);font-size:14px}
-    \\  .session-item:hover{background:var(--soft)}
-    \\  .session-item.active{background:var(--soft)}
-    \\  .session-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    \\  .session-del{border:0;background:transparent;color:var(--muted);cursor:pointer;padding:4px;border-radius:6px;display:none}
-    \\  .session-item:hover .session-del{display:inline-grid;place-items:center}
-    \\  .session-del:hover{color:#dc2626;background:rgba(220,38,38,.08)}
-    \\  .side-foot{padding:12px;border-top:1px solid var(--line);display:flex;gap:6px}
-    \\  .side-icon-btn{width:36px;height:36px;border:0;background:transparent;color:var(--muted);border-radius:10px;cursor:pointer;display:inline-grid;place-items:center}
-    \\  .side-icon-btn:hover{background:var(--soft);color:var(--text)}
-    \\  .main-wrap{flex:1;min-width:0;display:flex;flex-direction:column;height:100vh;overflow:hidden}
-    \\  .topbar{height:56px;display:flex;align-items:center;justify-content:space-between;padding:0 16px;position:sticky;top:0;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);z-index:10}
-    \\  .topbar-left{display:flex;align-items:center;gap:10px}
-    \\  .menu-btn{display:none}
-    \\  .model-top{font-size:13px;color:var(--muted)}
-    \\  .actions{display:flex;align-items:center;gap:4px}
-    \\  .icon-btn{width:36px;height:36px;border:0;background:transparent;color:var(--muted);border-radius:10px;cursor:pointer;display:inline-grid;place-items:center}
-    \\  .icon-btn:hover{background:var(--soft);color:var(--text)}
-    \\  .main{flex:1;display:flex;flex-direction:column;width:100%;max-width:52rem;margin:0 auto;padding:0 20px;min-height:0;overflow:hidden}
-    \\  #log{flex:1;overflow-y:auto;padding:24px 14px 24px 4px;display:flex;flex-direction:column;gap:28px;min-height:0;scrollbar-gutter:stable}
-    \\  .empty{margin:auto;text-align:center;padding:48px 20px 72px}
-    \\  .empty h1{margin:0;font-size:34px;font-weight:600;letter-spacing:-.02em}
-    \\  .empty p{margin:10px 0 0;color:var(--muted);font-size:16px}
-    \\  .suggestions{margin-top:28px;display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
-    \\  .suggestion{border:1px solid var(--line);background:transparent;color:var(--text);padding:10px 14px;border-radius:999px;font:inherit;font-size:13px;cursor:pointer}
-    \\  .suggestion:hover{background:var(--soft)}
-    \\  .msg{display:flex;flex-direction:column}.msg.user{align-items:flex-end}.msg.bot{align-items:flex-start}
-    \\  .bubble{max-width:min(48rem,92%);white-space:pre-wrap;word-wrap:break-word;font-size:15px;line-height:1.75}
-    \\  .msg.user .bubble{background:var(--user-bubble);padding:10px 16px;border-radius:18px;color:var(--text)}
-    \\  .msg.bot .bubble{padding:0 2px;color:var(--text)}
-    \\  .meta{margin-top:10px;font-size:12px;color:var(--muted);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-    \\  .msg.user .meta{justify-content:flex-end}
-    \\  .meta-pills{display:inline-flex;gap:4px 10px;align-items:center;flex-wrap:wrap}
-    \\  .meta-pill{display:inline-flex;gap:5px;align-items:center;padding:2px 4px;border-radius:6px;color:var(--muted);font-size:12px}
-    \\  .meta-pill svg{flex:0 0 auto;opacity:.85}
-    \\  .actions-row{margin-top:8px;display:flex;gap:8px;align-items:center;opacity:.85}
-    \\  .msg.user .actions-row{justify-content:flex-end}.user-actions{margin-top:6px;padding-right:2px}
-    \\  .action-btn{border:0;background:transparent;color:var(--muted);cursor:pointer;padding:4px;display:inline-grid;place-items:center;border-radius:6px}
-    \\  .action-btn:hover{color:var(--text);background:var(--soft)}
-    \\  .composer-wrap{padding:10px 20px 24px;position:sticky;bottom:0;background:linear-gradient(to top,var(--bg) 72%,transparent)}
-    \\  .composer{max-width:52rem;margin:0 auto;background:var(--surface);border:1px solid var(--line);border-radius:24px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
-    \\  .composer:focus-within{border-color:color-mix(in srgb,var(--muted) 35%,var(--line));box-shadow:0 2px 8px rgba(0,0,0,.06)}
-    \\  .composer form{padding:14px 14px 10px 18px}
-    \\  #q{width:100%;min-width:0;border:0;outline:none;resize:none;background:transparent;color:var(--text);font:inherit;font-size:15px;line-height:1.6;min-height:24px;max-height:200px;padding:2px 0}
-    \\  #q::placeholder{color:#9ca3af}
-    \\  .composer-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:10px}
-    \\  .left-tools{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px;min-width:0}
-    \\  .model-chip{display:inline-flex;align-items:center;gap:6px;padding:6px 8px;border-radius:8px;color:var(--muted);font-size:13px;white-space:nowrap}
-    \\  .send{width:34px;height:34px;border:0;border-radius:999px;background:var(--accent);color:var(--accent-fg);cursor:pointer;display:grid;place-items:center;flex:0 0 34px}
-    \\  .send:hover{opacity:.88}.send:disabled{opacity:.35;cursor:default}
-    \\  .footnote{max-width:52rem;margin:10px auto 0;text-align:center;font-size:12px;color:var(--muted)}
-    \\  .modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;place-items:center;z-index:50;padding:20px}
-    \\  .modal-backdrop.open{display:grid}
-    \\  html.dark .modal-backdrop{background:rgba(0,0,0,.55)}
-    \\  .modal{width:min(560px,100%);background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:0 20px 60px rgba(0,0,0,.18)}
-    \\  .modal-head{display:flex;align-items:center;justify-content:space-between;padding:16px 18px;border-bottom:1px solid var(--line)}
-    \\  .modal-head h2{margin:0;font-size:18px;font-weight:600}
-    \\  .modal-body{padding:16px 18px;display:flex;flex-direction:column;gap:16px}
-    \\  .setting-row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
-    \\  .setting-title{font-weight:500}.setting-desc{color:var(--muted);font-size:13px;margin-top:4px}.setting-meta{color:var(--muted);font-size:13px}
-    \\  .btn-danger{border:1px solid #dc2626;background:transparent;color:#dc2626;padding:8px 12px;border-radius:10px;font:inherit;font-size:13px;cursor:pointer}
-    \\  .btn-danger:hover{background:rgba(220,38,38,.08)}
-    \\  @media (max-width:900px){
-    \\    .app{height:auto;min-height:100vh;overflow:visible}
-    \\    .main-wrap{height:auto;min-height:100vh;overflow:visible}
-    \\    .sidebar{position:fixed;left:0;top:0;bottom:0;height:100vh;z-index:40;transform:translateX(-105%);transition:transform .18s ease;box-shadow:none;margin-left:0 !important;width:280px}
-    \\    .sidebar.open{transform:translateX(0);box-shadow:0 10px 40px rgba(0,0,0,.2)}
-    \\    .menu-btn{display:inline-grid}
-    \\    .side-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.25);z-index:35}
-    \\    .side-overlay.open{display:block}
+    \\  :root {
+    \\    --bg: #ffffff;
+    \\    --surface: #ffffff;
+    \\    --surface-subtle: #f4f4f5;
+    \\    --side: #fafafa;
+    \\    --text: #09090b;
+    \\    --text-secondary: #3f3f46;
+    \\    --muted: #71717a;
+    \\    --line: #e4e4e7;
+    \\    --line-strong: #d4d4d8;
+    \\    --hover: #f4f4f5;
+    \\    --active: #ececef;
+    \\    --user-bubble: #f4f4f5;
+    \\    --code-bg: #f4f4f5;
+    \\    --code-head: #ececef;
+    \\    --accent: #18181b;
+    \\    --accent-fg: #fafafa;
+    \\    --accent-hover: #27272a;
+    \\    --ok: #16a34a;
+    \\    --danger: #dc2626;
+    \\    --danger-bg: rgba(220, 38, 38, 0.08);
+    \\    --focus: rgba(24, 24, 27, 0.25);
+    \\    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+    \\    --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.06);
+    \\    --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.14);
+    \\    --r-sm: 6px;
+    \\    --r-md: 10px;
+    \\    --r-lg: 14px;
+    \\    --r-xl: 18px;
+    \\    --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    \\    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    \\    --ease: cubic-bezier(0.2, 0, 0, 1);
+    \\    --sidebar-w: 264px;
     \\  }
-    \\  @media (max-width:640px){.main,.composer-wrap{padding-left:14px;padding-right:14px}.empty h1{font-size:28px}.bubble{max-width:96%}}
+    \\  html.dark {
+    \\    --bg: #0f0f11;
+    \\    --surface: #18181b;
+    \\    --surface-subtle: #202024;
+    \\    --side: #131316;
+    \\    --text: #fafafa;
+    \\    --text-secondary: #d4d4d8;
+    \\    --muted: #a1a1aa;
+    \\    --line: #27272a;
+    \\    --line-strong: #3f3f46;
+    \\    --hover: #1f1f23;
+    \\    --active: #27272a;
+    \\    --user-bubble: #232327;
+    \\    --code-bg: #16161a;
+    \\    --code-head: #1f1f24;
+    \\    --accent: #fafafa;
+    \\    --accent-fg: #09090b;
+    \\    --accent-hover: #e4e4e7;
+    \\    --ok: #22c55e;
+    \\    --danger: #f87171;
+    \\    --danger-bg: rgba(248, 113, 113, 0.12);
+    \\    --focus: rgba(250, 250, 250, 0.25);
+    \\    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    \\    --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.4);
+    \\    --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.6);
+    \\  }
+    \\  *, *::before, *::after { box-sizing: border-box; }
+    \\  html, body { height: 100%; margin: 0; }
+    \\  body {
+    \\    font: 14.5px/1.6 var(--font-sans);
+    \\    background: var(--bg);
+    \\    color: var(--text);
+    \\    -webkit-font-smoothing: antialiased;
+    \\    text-rendering: optimizeLegibility;
+    \\  }
+    \\  button, input, textarea { font: inherit; color: inherit; }
+    \\  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    \\  ::-webkit-scrollbar { width: 8px; height: 8px; }
+    \\  ::-webkit-scrollbar-track { background: transparent; }
+    \\  ::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
+    \\  * { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+    \\
+    \\  .app { height: 100vh; height: 100dvh; display: flex; overflow: hidden; }
+    \\
+    \\  /* Sidebar */
+    \\  .sidebar {
+    \\    width: var(--sidebar-w);
+    \\    flex: 0 0 var(--sidebar-w);
+    \\    background: var(--side);
+    \\    border-right: 1px solid var(--line);
+    \\    display: flex;
+    \\    flex-direction: column;
+    \\    height: 100%;
+    \\    overflow: hidden;
+    \\    transition: margin-left 180ms var(--ease);
+    \\  }
+    \\  .app.sidebar-collapsed .sidebar { margin-left: calc(var(--sidebar-w) * -1); }
+    \\  .side-top { height: 52px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
+    \\  .side-brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; letter-spacing: -0.01em; color: var(--text); }
+    \\  .logo-img { height: 22px; width: auto; display: block; }
+    \\  html.dark .logo-img { filter: brightness(1.35) saturate(0.85); }
+    \\  .side-actions { padding: 4px 10px 10px; }
+    \\  .new-chat-btn {
+    \\    width: 100%;
+    \\    display: flex;
+    \\    align-items: center;
+    \\    justify-content: space-between;
+    \\    padding: 8px 10px;
+    \\    border: 1px solid var(--line);
+    \\    background: var(--surface);
+    \\    color: var(--text);
+    \\    border-radius: var(--r-md);
+    \\    font-size: 13.5px;
+    \\    font-weight: 500;
+    \\    cursor: pointer;
+    \\    box-shadow: var(--shadow-sm);
+    \\    transition: background 120ms var(--ease), border-color 120ms var(--ease);
+    \\  }
+    \\  .new-chat-btn:hover { background: var(--hover); border-color: var(--line-strong); }
+    \\  .new-chat-left { display: inline-flex; align-items: center; gap: 8px; }
+    \\  .kbd {
+    \\    font-family: var(--font-mono);
+    \\    font-size: 10.5px;
+    \\    line-height: 1;
+    \\    padding: 3px 5px;
+    \\    border-radius: 5px;
+    \\    border: 1px solid var(--line);
+    \\    color: var(--muted);
+    \\    background: var(--bg);
+    \\  }
+    \\  .side-section {
+    \\    padding: 8px 14px 6px;
+    \\    font-size: 11px;
+    \\    font-weight: 600;
+    \\    letter-spacing: 0.04em;
+    \\    text-transform: uppercase;
+    \\    color: var(--muted);
+    \\    display: flex;
+    \\    align-items: center;
+    \\    justify-content: space-between;
+    \\  }
+    \\  .sessions { flex: 1; overflow-y: auto; padding: 0 8px 12px; display: flex; flex-direction: column; gap: 2px; min-height: 0; }
+    \\  .sessions-empty { padding: 10px; font-size: 12.5px; color: var(--muted); text-align: center; }
+    \\  .session-item {
+    \\    display: flex;
+    \\    align-items: center;
+    \\    gap: 6px;
+    \\    padding: 7px 8px 7px 10px;
+    \\    border-radius: var(--r-md);
+    \\    cursor: pointer;
+    \\    color: var(--text-secondary);
+    \\    font-size: 13.5px;
+    \\    border: 1px solid transparent;
+    \\    transition: background 120ms var(--ease), color 120ms var(--ease);
+    \\  }
+    \\  .session-item:hover { background: var(--hover); color: var(--text); }
+    \\  .session-item.active { background: var(--active); color: var(--text); font-weight: 500; }
+    \\  .session-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    \\  .session-del {
+    \\    border: 0;
+    \\    background: transparent;
+    \\    color: var(--muted);
+    \\    cursor: pointer;
+    \\    padding: 4px;
+    \\    border-radius: var(--r-sm);
+    \\    opacity: 0;
+    \\    display: inline-grid;
+    \\    place-items: center;
+    \\    transition: opacity 120ms var(--ease), color 120ms var(--ease), background 120ms var(--ease);
+    \\  }
+    \\  .session-item:hover .session-del, .session-item:focus-within .session-del, .session-item.active .session-del { opacity: 1; }
+    \\  .session-del:hover { color: var(--danger); background: var(--danger-bg); }
+    \\  .side-foot {
+    \\    padding: 8px 10px;
+    \\    border-top: 1px solid var(--line);
+    \\    display: flex;
+    \\    align-items: center;
+    \\    justify-content: space-between;
+    \\    gap: 6px;
+    \\  }
+    \\  .side-foot-btns { display: inline-flex; gap: 2px; }
+    \\  .status-line { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); padding: 0 4px; }
+    \\  .status-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--muted); flex-shrink: 0; transition: background 200ms var(--ease); }
+    \\  .status-dot.online { background: var(--ok); }
+    \\  .status-dot.offline { background: var(--danger); }
+    \\
+    \\  /* Main column */
+    \\  .main-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100%; overflow: hidden; }
+    \\  .topbar {
+    \\    height: 52px;
+    \\    flex-shrink: 0;
+    \\    display: flex;
+    \\    align-items: center;
+    \\    justify-content: space-between;
+    \\    padding: 0 12px;
+    \\    border-bottom: 1px solid transparent;
+    \\    background: var(--bg);
+    \\    z-index: 10;
+    \\    transition: border-color 150ms var(--ease);
+    \\  }
+    \\  .topbar.scrolled { border-bottom-color: var(--line); }
+    \\  .topbar-left, .topbar-right { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    \\  .icon-btn {
+    \\    width: 32px;
+    \\    height: 32px;
+    \\    border: 0;
+    \\    background: transparent;
+    \\    color: var(--muted);
+    \\    border-radius: var(--r-md);
+    \\    cursor: pointer;
+    \\    display: inline-grid;
+    \\    place-items: center;
+    \\    transition: background 120ms var(--ease), color 120ms var(--ease);
+    \\  }
+    \\  .icon-btn:hover { background: var(--hover); color: var(--text); }
+    \\  .model-badge {
+    \\    display: inline-flex;
+    \\    align-items: center;
+    \\    gap: 7px;
+    \\    padding: 4px 10px;
+    \\    border-radius: 999px;
+    \\    border: 1px solid var(--line);
+    \\    background: var(--surface);
+    \\    font-size: 12.5px;
+    \\    font-weight: 500;
+    \\    color: var(--text-secondary);
+    \\    white-space: nowrap;
+    \\    max-width: 240px;
+    \\    overflow: hidden;
+    \\    text-overflow: ellipsis;
+    \\  }
+    \\
+    \\  /* Messages */
+    \\  .main { flex: 1; display: flex; flex-direction: column; width: 100%; min-height: 0; overflow: hidden; }
+    \\  #log {
+    \\    flex: 1;
+    \\    overflow-y: auto;
+    \\    padding: 28px 20px 24px;
+    \\    display: flex;
+    \\    flex-direction: column;
+    \\    gap: 24px;
+    \\    min-height: 0;
+    \\    scrollbar-gutter: stable both-edges;
+    \\  }
+    \\  #log > * { width: 100%; max-width: 46rem; margin-left: auto; margin-right: auto; }
+    \\
+    \\  .empty { margin-top: auto; margin-bottom: auto; text-align: center; padding: 36px 8px 56px; }
+    \\  .empty-mark { display: inline-flex; align-items: center; justify-content: center; width: 52px; height: 52px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow-sm); margin-bottom: 18px; }
+    \\  .empty-mark img { height: 28px; width: auto; }
+    \\  html.dark .empty-mark img { filter: brightness(1.35) saturate(0.85); }
+    \\  .empty h1 { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -0.025em; line-height: 1.2; }
+    \\  .empty p { margin: 8px 0 0; color: var(--muted); font-size: 14px; }
+    \\  .suggestions { margin-top: 26px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-width: 34rem; margin-left: auto; margin-right: auto; }
+    \\  .suggestion {
+    \\    text-align: left;
+    \\    border: 1px solid var(--line);
+    \\    background: var(--surface);
+    \\    color: var(--text-secondary);
+    \\    padding: 11px 13px;
+    \\    border-radius: var(--r-lg);
+    \\    font-size: 13px;
+    \\    line-height: 1.35;
+    \\    cursor: pointer;
+    \\    display: flex;
+    \\    align-items: center;
+    \\    justify-content: space-between;
+    \\    gap: 8px;
+    \\    transition: background 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
+    \\  }
+    \\  .suggestion:hover { background: var(--hover); border-color: var(--line-strong); color: var(--text); }
+    \\  .suggestion svg { flex-shrink: 0; opacity: 0.4; transition: transform 120ms var(--ease), opacity 120ms var(--ease); }
+    \\  .suggestion:hover svg { opacity: 0.85; transform: translateX(2px); }
+    \\
+    \\  .msg { display: flex; flex-direction: column; }
+    \\  .msg.user { align-items: flex-end; }
+    \\  .msg.bot { align-items: flex-start; }
+    \\  .bubble { max-width: 100%; word-wrap: break-word; overflow-wrap: anywhere; font-size: 14.5px; line-height: 1.65; }
+    \\  .msg.user .bubble {
+    \\    max-width: min(78%, 36rem);
+    \\    background: var(--user-bubble);
+    \\    padding: 9px 14px;
+    \\    border-radius: var(--r-xl);
+    \\    color: var(--text);
+    \\    white-space: pre-wrap;
+    \\  }
+    \\  .msg.bot .bubble { width: 100%; color: var(--text); }
+    \\  .msg.bot .content > :first-child { margin-top: 0; }
+    \\  .msg.bot .content > :last-child { margin-bottom: 0; }
+    \\  .msg.bot .content p { margin: 0 0 10px; }
+    \\  .msg.bot .content ul { margin: 6px 0 10px; padding-left: 20px; }
+    \\  .msg.bot .content li { margin: 3px 0; }
+    \\  .msg.bot .content code {
+    \\    font-family: var(--font-mono);
+    \\    font-size: 0.88em;
+    \\    padding: 1.5px 5px;
+    \\    border-radius: 5px;
+    \\    background: var(--code-bg);
+    \\    border: 1px solid var(--line);
+    \\  }
+    \\  .code-block { margin: 10px 0; border: 1px solid var(--line); border-radius: var(--r-md); overflow: hidden; background: var(--code-bg); }
+    \\  .code-head {
+    \\    display: flex;
+    \\    align-items: center;
+    \\    justify-content: space-between;
+    \\    padding: 5px 10px;
+    \\    background: var(--code-head);
+    \\    border-bottom: 1px solid var(--line);
+    \\    font-family: var(--font-mono);
+    \\    font-size: 11px;
+    \\    color: var(--muted);
+    \\  }
+    \\  .code-copy {
+    \\    border: 0;
+    \\    background: transparent;
+    \\    color: var(--muted);
+    \\    cursor: pointer;
+    \\    font-family: var(--font-sans);
+    \\    font-size: 11.5px;
+    \\    padding: 2px 6px;
+    \\    border-radius: var(--r-sm);
+    \\    transition: background 120ms var(--ease), color 120ms var(--ease);
+    \\  }
+    \\  .code-copy:hover { background: var(--hover); color: var(--text); }
+    \\  .code-block pre { margin: 0; padding: 12px; overflow-x: auto; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55; }
+    \\  .code-block pre code { padding: 0; border: 0; background: transparent; font-size: inherit; }
+    \\  .msg.error .content { color: var(--danger); }
+    \\
+    \\  .dots { display: inline-flex; align-items: center; gap: 4px; padding: 6px 0; }
+    \\  .dots span { width: 5px; height: 5px; border-radius: 999px; background: var(--muted); animation: gx-pulse 1.2s infinite ease-in-out; }
+    \\  .dots span:nth-child(2) { animation-delay: 0.15s; }
+    \\  .dots span:nth-child(3) { animation-delay: 0.3s; }
+    \\  @keyframes gx-pulse { 0%, 80%, 100% { opacity: 0.25; transform: scale(0.85); } 40% { opacity: 1; transform: scale(1); } }
+    \\
+    \\  .bot-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; flex-wrap: wrap; }
+    \\  .meta-pills { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    \\  .meta-pill {
+    \\    display: inline-flex;
+    \\    gap: 5px;
+    \\    align-items: center;
+    \\    padding: 2px 8px;
+    \\    border-radius: 999px;
+    \\    border: 1px solid var(--line);
+    \\    color: var(--muted);
+    \\    font-size: 11px;
+    \\    font-family: var(--font-mono);
+    \\    font-variant-numeric: tabular-nums;
+    \\  }
+    \\  .meta-pill svg { flex-shrink: 0; opacity: 0.72; }
+    \\  .actions-row {
+    \\    display: inline-flex;
+    \\    gap: 2px;
+    \\    align-items: center;
+    \\    opacity: 0;
+    \\    transition: opacity 140ms var(--ease);
+    \\  }
+    \\  .msg:hover .actions-row, .msg:focus-within .actions-row, .msg:last-child .actions-row { opacity: 1; }
+    \\  .user-actions { margin-top: 4px; }
+    \\  .action-btn {
+    \\    border: 0;
+    \\    background: transparent;
+    \\    color: var(--muted);
+    \\    cursor: pointer;
+    \\    width: 26px;
+    \\    height: 26px;
+    \\    display: inline-grid;
+    \\    place-items: center;
+    \\    border-radius: var(--r-sm);
+    \\    transition: background 120ms var(--ease), color 120ms var(--ease);
+    \\  }
+    \\  .action-btn:hover { color: var(--text); background: var(--hover); }
+    \\  .action-btn.copied { color: var(--ok); }
+    \\
+    \\  /* Composer */
+    \\  .composer-wrap { padding: 8px 20px calc(14px + env(safe-area-inset-bottom)); background: var(--bg); flex-shrink: 0; }
+    \\  .composer {
+    \\    max-width: 46rem;
+    \\    margin: 0 auto;
+    \\    background: var(--surface);
+    \\    border: 1px solid var(--line);
+    \\    border-radius: var(--r-xl);
+    \\    box-shadow: var(--shadow-sm);
+    \\    transition: border-color 140ms var(--ease), box-shadow 140ms var(--ease);
+    \\  }
+    \\  .composer:focus-within { border-color: var(--line-strong); box-shadow: var(--shadow-md); }
+    \\  .composer form { padding: 12px 12px 10px 16px; }
+    \\  #q {
+    \\    width: 100%;
+    \\    min-width: 0;
+    \\    border: 0;
+    \\    outline: none;
+    \\    resize: none;
+    \\    background: transparent;
+    \\    color: var(--text);
+    \\    font-size: 14.5px;
+    \\    line-height: 1.55;
+    \\    min-height: 24px;
+    \\    max-height: 180px;
+    \\    padding: 0;
+    \\  }
+    \\  #q::placeholder { color: var(--muted); }
+    \\  .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; }
+    \\  .composer-hint { font-size: 11.5px; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    \\  .send {
+    \\    width: 32px;
+    \\    height: 32px;
+    \\    border: 0;
+    \\    border-radius: 999px;
+    \\    background: var(--accent);
+    \\    color: var(--accent-fg);
+    \\    cursor: pointer;
+    \\    display: grid;
+    \\    place-items: center;
+    \\    flex: 0 0 32px;
+    \\    transition: background 120ms var(--ease), opacity 120ms var(--ease);
+    \\  }
+    \\  .send:hover:not(:disabled) { background: var(--accent-hover); }
+    \\  .send:disabled { opacity: 0.3; cursor: default; }
+    \\  .footnote { max-width: 46rem; margin: 8px auto 0; text-align: center; font-size: 11.5px; color: var(--muted); }
+    \\
+    \\  /* Modal */
+    \\  .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); display: none; place-items: center; z-index: 50; padding: 16px; }
+    \\  .modal-backdrop.open { display: grid; }
+    \\  html.dark .modal-backdrop { background: rgba(0, 0, 0, 0.6); }
+    \\  .modal { width: min(500px, 100%); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-xl); box-shadow: var(--shadow-lg); overflow: hidden; }
+    \\  .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--line); }
+    \\  .modal-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+    \\  .modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 18px; }
+    \\  .setting-group { display: flex; flex-direction: column; gap: 8px; }
+    \\  .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    \\  .setting-title { font-size: 13.5px; font-weight: 500; }
+    \\  .setting-desc { color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+    \\  .setting-meta { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+    \\  .setting-divider { height: 1px; background: var(--line); }
+    \\  .segmented { display: inline-flex; padding: 2px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--side); gap: 2px; }
+    \\  .seg-btn { border: 0; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 500; padding: 4px 10px; border-radius: 7px; cursor: pointer; transition: background 120ms var(--ease), color 120ms var(--ease); }
+    \\  .seg-btn:hover { color: var(--text); }
+    \\  .seg-btn.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
+    \\  .token-row { display: flex; gap: 6px; }
+    \\  .token-input { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg); color: var(--text); font-family: var(--font-mono); font-size: 12.5px; }
+    \\  .token-input:focus { border-color: var(--line-strong); outline: none; }
+    \\  .btn-ghost { border: 1px solid var(--line); background: var(--surface); color: var(--text-secondary); padding: 6px 10px; border-radius: var(--r-md); font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+    \\  .btn-ghost:hover { background: var(--hover); color: var(--text); }
+    \\  .btn-danger { border: 1px solid var(--danger); background: transparent; color: var(--danger); padding: 6px 11px; border-radius: var(--r-md); font-size: 12.5px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background 120ms var(--ease); }
+    \\  .btn-danger:hover { background: var(--danger-bg); }
+    \\  .shortcuts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 16px; font-size: 12px; color: var(--muted); }
+    \\  .shortcut-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    \\
+    \\  /* Toast */
+    \\  .toast {
+    \\    position: fixed;
+    \\    bottom: 20px;
+    \\    left: 50%;
+    \\    transform: translateX(-50%) translateY(8px);
+    \\    background: var(--accent);
+    \\    color: var(--accent-fg);
+    \\    padding: 7px 13px;
+    \\    border-radius: 999px;
+    \\    font-size: 12.5px;
+    \\    font-weight: 500;
+    \\    box-shadow: var(--shadow-md);
+    \\    opacity: 0;
+    \\    pointer-events: none;
+    \\    transition: opacity 150ms var(--ease), transform 150ms var(--ease);
+    \\    z-index: 60;
+    \\  }
+    \\  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+    \\
+    \\  @media (hover: none) {
+    \\    .actions-row, .session-del { opacity: 1; }
+    \\  }
+    \\  @media (max-width: 900px) {
+    \\    .sidebar { position: fixed; left: 0; top: 0; bottom: 0; z-index: 40; transform: translateX(-105%); margin-left: 0 !important; transition: transform 200ms var(--ease); }
+    \\    .sidebar.open { transform: translateX(0); box-shadow: var(--shadow-lg); }
+    \\    .side-overlay { display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.35); z-index: 35; }
+    \\    .side-overlay.open { display: block; }
+    \\    .kbd-hide-mobile { display: none; }
+    \\  }
+    \\  @media (max-width: 600px) {
+    \\    #log { padding: 20px 14px 16px; }
+    \\    .composer-wrap { padding-left: 12px; padding-right: 12px; }
+    \\    .suggestions { grid-template-columns: 1fr; }
+    \\    .shortcuts { grid-template-columns: 1fr; }
+    \\    .msg.user .bubble { max-width: 88%; }
+    \\  }
+    \\  @media (prefers-reduced-motion: reduce) {
+    \\    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+    \\  }
     \\</style>
     \\</head>
     \\<body>
-    \\<div class="app">
-    \\  <aside class="sidebar" id="sidebar">
+    \\<div class="app" id="app">
+    \\  <aside class="sidebar" id="sidebar" aria-label="Chat history">
     \\    <div class="side-top">
-    \\      <div class="side-brand"><img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiI+CiAgPGRlZnM+CiAgICA8c3R5bGU+CiAgICAgIC5jbHMtMXtmb250LWZhbWlseTpDYXJsaXRvLCBzYW5zLXNlcmlmO2ZvbnQtc2l6ZToyMDBweDtmaWxsOiMwMDU3NTF9CiAgICAgIC5jbHMtMntmaWxsOiMwMDhhYzJ9CiAgICAgIC5jbHMtM3tmaWxsOiNhMzA4NDJ9CiAgICAgIC5jbHMtNHtmaWxsOiMwMDdkYTN9CiAgICA8L3N0eWxlPgogIDwvZGVmcz4KICA8dGl0bGU+QXJ0Ym9hcmQgMTwvdGl0bGU+CiAgPGcgaWQ9IkxheWVyXzEiIGRhdGEtbmFtZT0iTGF5ZXIgMSI+CiAgICA8dGV4dCB0cmFuc2Zvcm09Im1hdHJpeCgxLjUwMSAwIDAgMS43MDIgMjkuMzcxIDM1NS40NDMpIiB4PSIwIiB5PSIwIiB4bWw6c3BhY2U9InByZXNlcnZlIiBjbGFzcz0iY2xzLTEiPjx0c3BhbiB4PSIwIiB5PSIwIj5nPC90c3Bhbj48dHNwYW4geD0iOTQuMTQxIiB5PSIwIiBjbGFzcz0iY2xzLTIiPig8L3RzcGFuPjx0c3BhbiB4PSIxNTQuNzg1IiB5PSIwIiBjbGFzcz0iY2xzLTMiPng8L3RzcGFuPjx0c3BhbiB4PSIyNDEuNDA2IiB5PSIwIiBjbGFzcz0iY2xzLTQiPik8L3RzcGFuPjwvdGV4dD4KICA8L2c+Cjwvc3ZnPgo=" alt="gx_ai" class="logo-img"><span>gx_ai</span></div>
+    \\      <div class="side-brand">
+    \\        <img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiI+CiAgPGRlZnM+CiAgICA8c3R5bGU+CiAgICAgIC5jbHMtMXtmb250LWZhbWlseTpDYXJsaXRvLCBzYW5zLXNlcmlmO2ZvbnQtc2l6ZToyMDBweDtmaWxsOiMwMDU3NTF9CiAgICAgIC5jbHMtMntmaWxsOiMwMDhhYzJ9CiAgICAgIC5jbHMtM3tmaWxsOiNhMzA4NDJ9CiAgICAgIC5jbHMtNHtmaWxsOiMwMDdkYTN9CiAgICA8L3N0eWxlPgogIDwvZGVmcz4KICA8dGl0bGU+QXJ0Ym9hcmQgMTwvdGl0bGU+CiAgPGcgaWQ9IkxheWVyXzEiIGRhdGEtbmFtZT0iTGF5ZXIgMSI+CiAgICA8dGV4dCB0cmFuc2Zvcm09Im1hdHJpeCgxLjUwMSAwIDAgMS43MDIgMjkuMzcxIDM1NS40NDMpIiB4PSIwIiB5PSIwIiB4bWw6c3BhY2U9InByZXNlcnZlIiBjbGFzcz0iY2xzLTEiPjx0c3BhbiB4PSIwIiB5PSIwIj5nPC90c3Bhbj48dHNwYW4geD0iOTQuMTQxIiB5PSIwIiBjbGFzcz0iY2xzLTIiPig8L3RzcGFuPjx0c3BhbiB4PSIxNTQuNzg1IiB5PSIwIiBjbGFzcz0iY2xzLTMiPng8L3RzcGFuPjx0c3BhbiB4PSIyNDEuNDA2IiB5PSIwIiBjbGFzcz0iY2xzLTQiPik8L3RzcGFuPjwvdGV4dD4KICA8L2c+Cjwvc3ZnPgo=" alt="gx_ai" class="logo-img">
+    \\        <span>gx_ai</span>
+    \\      </div>
     \\    </div>
-    \\    <div class="side-actions"><button class="new-chat-btn" id="newChatSide" type="button"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>New chat</button></div>
-    \\    <div class="side-section">Recent chats</div>
+    \\    <div class="side-actions">
+    \\      <button class="new-chat-btn" id="newChatSide" type="button">
+    \\        <span class="new-chat-left"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>New chat</span>
+    \\        <span class="kbd kbd-hide-mobile" id="newChatKbd">Ctrl+K</span>
+    \\      </button>
+    \\    </div>
+    \\    <div class="side-section"><span>Chats</span><span id="sessionCount"></span></div>
     \\    <div class="sessions" id="sessions"></div>
     \\    <div class="side-foot">
-    \\      <button class="side-icon-btn" id="themeToggle" type="button" aria-label="Toggle theme" title="Toggle theme">
-    \\        <svg id="iconSun" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-    \\        <svg id="iconMoon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="display:none"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
-    \\      </button>
-    \\      <button class="side-icon-btn" id="settingsBtn" type="button" aria-label="Settings" title="Settings">
-    \\        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 1-2.1-.27l-.13-.13a2 2 0 0 0-2.83 0l-.31.31a2 2 0 0 0 0 2.83l.13.13a2 2 0 0 1 .27 2.1l-.09.15a2 2 0 0 1-1.74 1H2a2 2 0 0 0-2 2v.44a2 2 0 0 0 2 2h.18a2 2 0 0 1 1.74 1l.09.15a2 2 0 0 1-.27 2.1l-.13.13a2 2 0 0 0 0 2.83l.31.31a2 2 0 0 0 2.83 0l.13-.13a2 2 0 0 1 2.1-.27l.15.09a2 2 0 0 1 1 1.74V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 1 2.1.27l.13.13a2 2 0 0 0 2.83 0l.31-.31a2 2 0 0 0 0-2.83l-.13-.13a2 2 0 0 1-.27-2.1l.09-.15a2 2 0 0 1 1.74-1H22a2 2 0 0 0 2-2v-.44a2 2 0 0 0-2-2h-.18a2 2 0 0 1-1.74-1l-.09-.15a2 2 0 0 1 .27-2.1l.13-.13a2 2 0 0 0 0-2.83l-.31-.31a2 2 0 0 0-2.83 0l-.13.13a2 2 0 0 1-2.1.27l-.15-.09a2 2 0 0 1-1-1.74V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
-    \\      </button>
+    \\      <div class="status-line"><span class="status-dot" id="statusDot"></span><span id="statusText">Checking...</span></div>
+    \\      <div class="side-foot-btns">
+    \\        <button class="icon-btn" id="themeToggle" type="button" aria-label="Toggle theme" title="Toggle theme">
+    \\          <svg id="iconSun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+    \\          <svg id="iconMoon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="display:none"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+    \\        </button>
+    \\        <button class="icon-btn" id="settingsBtn" type="button" aria-label="Settings" title="Settings">
+    \\          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    \\        </button>
+    \\      </div>
     \\    </div>
     \\  </aside>
     \\  <div class="side-overlay" id="sideOverlay"></div>
     \\  <div class="main-wrap">
-    \\    <header class="topbar">
+    \\    <header class="topbar" id="topbar">
     \\      <div class="topbar-left">
-    \\        <button class="icon-btn" id="menuBtn" type="button" aria-label="Toggle sidebar" title="Toggle sidebar"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
-    \\        <span class="model-top" id="modelTop">local model</span>
+    \\        <button class="icon-btn" id="menuBtn" type="button" aria-label="Toggle sidebar" title="Toggle sidebar (Ctrl+B)"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg></button>
+    \\        <span class="model-badge" id="modelBadge"><span class="status-dot" id="topStatusDot"></span><span id="modelName">gx_ai-local</span></span>
     \\      </div>
-    \\      <div class="actions"></div>
+    \\      <div class="topbar-right">
+    \\        <button class="icon-btn" id="newChatTop" type="button" aria-label="New chat" title="New chat (Ctrl+K)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
+    \\      </div>
     \\    </header>
     \\    <main class="main">
-    \\      <div id="log">
-    \\        <div class="empty" id="welcome">
-    \\          <h1>Hello there</h1>
-    \\          <p>How can I help you today?</p>
-    \\          <div class="suggestions">
-    \\            <button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button>
-    \\            <button class="suggestion" type="button" data-q="What is energy?">What is energy?</button>
-    \\            <button class="suggestion" type="button" data-q="Hello">Hello</button>
-    \\          </div>
-    \\        </div>
-    \\      </div>
+    \\      <div id="log" role="log" aria-live="polite"></div>
     \\    </main>
     \\    <div class="composer-wrap">
     \\      <div class="composer">
     \\        <form id="form">
-    \\          <textarea id="q" rows="1" placeholder="Type a message..." autofocus></textarea>
+    \\          <textarea id="q" rows="1" placeholder="Message gx_ai..." autofocus></textarea>
     \\          <div class="composer-bar">
-    \\            <div class="left-tools"><span class="model-chip"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg><span id="modelName">gx_ai-local</span></span></div>
-    \\            <button id="send" class="send" type="submit" aria-label="Send"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg></button>
+    \\            <span class="composer-hint"><span class="kbd kbd-hide-mobile">Enter</span><span class="kbd-hide-mobile">to send ·</span><span class="kbd kbd-hide-mobile">Shift+Enter</span><span class="kbd-hide-mobile">for newline</span></span>
+    \\            <button id="send" class="send" type="submit" aria-label="Send message"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg></button>
     \\          </div>
     \\        </form>
     \\      </div>
-    \\      <div class="footnote">gx_ai can make mistakes. Check important info.</div>
+    \\      <div class="footnote">Local inference on your machine. Verify important facts.</div>
     \\    </div>
     \\  </div>
     \\</div>
-    \\<div class="modal-backdrop" id="settingsModal">
+    \\
+    \\<div class="modal-backdrop" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
     \\  <div class="modal">
-    \\    <div class="modal-head"><h2>Settings</h2><button class="icon-btn" id="closeSettings" type="button" aria-label="Close"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
+    \\    <div class="modal-head"><h2 id="settingsTitle">Settings</h2><button class="icon-btn" id="closeSettings" type="button" aria-label="Close settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
     \\    <div class="modal-body">
-    \\      <div class="setting-row"><div><div class="setting-title">Chat history</div><div class="setting-desc">Saved locally in this project's <code>history/</code> folder. gx_ai uses recent messages for context.</div></div></div>
-    \\      <div class="setting-row"><div class="setting-meta" id="historyMeta">Loading...</div><button class="btn-danger" id="clearHistoryBtn" type="button">Delete current chat</button></div>
+    \\      <div class="setting-row">
+    \\        <div><div class="setting-title">Appearance</div><div class="setting-desc">Match system or pick a fixed theme.</div></div>
+    \\        <div class="segmented" role="group" aria-label="Theme">
+    \\          <button class="seg-btn" type="button" data-theme="light">Light</button>
+    \\          <button class="seg-btn" type="button" data-theme="dark">Dark</button>
+    \\          <button class="seg-btn" type="button" data-theme="system">System</button>
+    \\        </div>
+    \\      </div>
+    \\      <div class="setting-divider"></div>
+    \\      <div class="setting-group">
+    \\        <div><div class="setting-title">API token</div><div class="setting-desc">Only required if the server sets <code>GX_API_TOKEN</code>. Stored locally in this browser.</div></div>
+    \\        <div class="token-row">
+    \\          <input class="token-input" id="apiTokenInput" type="password" placeholder="Optional bearer token" autocomplete="off">
+    \\          <button class="btn-ghost" id="toggleTokenBtn" type="button">Show</button>
+    \\          <button class="btn-ghost" id="saveTokenBtn" type="button">Save</button>
+    \\        </div>
+    \\      </div>
+    \\      <div class="setting-divider"></div>
+    \\      <div class="setting-row">
+    \\        <div><div class="setting-title">Chat history</div><div class="setting-meta" id="historyMeta">Loading...</div></div>
+    \\        <button class="btn-danger" id="clearHistoryBtn" type="button">Clear chat</button>
+    \\      </div>
+    \\      <div class="setting-divider"></div>
+    \\      <div class="setting-group">
+    \\        <div class="setting-title">Keyboard shortcuts</div>
+    \\        <div class="shortcuts">
+    \\          <div class="shortcut-item"><span>New chat</span><span class="kbd" id="scNew">Ctrl+K</span></div>
+    \\          <div class="shortcut-item"><span>Toggle sidebar</span><span class="kbd" id="scSide">Ctrl+B</span></div>
+    \\          <div class="shortcut-item"><span>Send message</span><span class="kbd">Enter</span></div>
+    \\          <div class="shortcut-item"><span>Close dialog</span><span class="kbd">Esc</span></div>
+    \\        </div>
+    \\      </div>
     \\    </div>
     \\  </div>
     \\</div>
+    \\
+    \\<div class="toast" id="toast" role="status" aria-live="polite"></div>
+    \\
     \\<script>
+    \\const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+    \\const modLabel = isMac ? '⌘' : 'Ctrl+';
+    \\document.getElementById('newChatKbd').textContent = modLabel + 'K';
+    \\document.getElementById('scNew').textContent = modLabel + 'K';
+    \\document.getElementById('scSide').textContent = modLabel + 'B';
+    \\
+    \\const appEl = document.getElementById('app');
+    \\const topbar = document.getElementById('topbar');
     \\const log = document.getElementById('log');
     \\const form = document.getElementById('form');
     \\const input = document.getElementById('q');
     \\const send = document.getElementById('send');
     \\const themeBtn = document.getElementById('themeToggle');
     \\const modelNameEl = document.getElementById('modelName');
-    \\const modelTop = document.getElementById('modelTop');
     \\const sessionsEl = document.getElementById('sessions');
-    \\function applyTheme(mode){ const dark = mode==='dark'; document.documentElement.classList.toggle('dark', dark); document.getElementById('iconSun').style.display = dark?'none':'block'; document.getElementById('iconMoon').style.display = dark?'block':'none'; themeBtn.title = dark?'Switch to light mode':'Switch to dark mode'; }
-    \\(function(){ const saved = localStorage.getItem('gx_theme'); applyTheme(saved || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')); })();
-    \\themeBtn.addEventListener('click', () => { const next = document.documentElement.classList.contains('dark') ? 'light' : 'dark'; localStorage.setItem('gx_theme', next); applyTheme(next); });
+    \\const sessionCountEl = document.getElementById('sessionCount');
+    \\const statusDot = document.getElementById('statusDot');
+    \\const topStatusDot = document.getElementById('topStatusDot');
+    \\const statusText = document.getElementById('statusText');
+    \\const toastEl = document.getElementById('toast');
+    \\const sidebar = document.getElementById('sidebar');
+    \\const overlay = document.getElementById('sideOverlay');
+    \\const settingsModal = document.getElementById('settingsModal');
+    \\const apiTokenInput = document.getElementById('apiTokenInput');
     \\
+    \\const LOGO_SRC = document.querySelector('.logo-img').src;
     \\const I = {
-    \\  copy:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>',
-    \\  edit:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>',
-    \\  regen:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
-    \\  del:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
-    \\  model:'<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><polyline points="3.29 7 12 12 20.71 7"/><path d="m7.5 4.27 9 5.15"/></svg>',
-    \\  tok:'<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7" cy="12" r="3"/><path d="M10 9v6"/><circle cx="17" cy="12" r="3"/><path d="M14 7v8"/><path d="M22 17v1c0 .5-.5 1-1 1H3c-.5 0-1-.5-1-1v-1"/></svg>',
-    \\  clk:'<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>',
-    \\  spd:'<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>'
+    \\  copy: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>',
+    \\  check: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
+    \\  edit: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>',
+    \\  regen: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
+    \\  del: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>',
+    \\  arrow: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>',
+    \\  model: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>',
+    \\  tok: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h16"/><path d="M4 15h16"/><path d="M10 3 8 21"/><path d="M16 3l-2 18"/></svg>',
+    \\  clk: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>',
+    \\  spd: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>'
     \\};
+    \\
     \\let lastQuestion = '';
-    \\function iconBtn(title, svg, onClick){ const b=document.createElement('button'); b.className='action-btn'; b.type='button'; b.title=title; b.setAttribute('aria-label',title); b.innerHTML=svg; b.addEventListener('click', onClick); return b; }
-    \\function mkPill(svg,t){ const s=document.createElement('span'); s.className='meta-pill'; s.innerHTML=svg+'<span>'+t+'</span>'; return s; }
-    \\function add(role, text, metaInfo){
-    \\  const welcome = document.getElementById('welcome'); if (welcome) welcome.remove();
-    \\  const msg = document.createElement('div'); msg.className = 'msg ' + role;
-    \\  const bubble = document.createElement('div'); bubble.className = 'bubble';
-    \\  const content = document.createElement('div'); content.className = 'content'; content.textContent = text; bubble.appendChild(content);
-    \\  if (role === 'bot') {
-    \\    const meta = document.createElement('div'); meta.className = 'meta';
-    \\    if (metaInfo) {
-    \\      const wrap = document.createElement('span'); wrap.className='meta-pills';
-    \\      if (metaInfo.model) wrap.appendChild(mkPill(I.model, metaInfo.model));
-    \\      if (metaInfo.tokens) wrap.appendChild(mkPill(I.tok, metaInfo.tokens));
-    \\      if (metaInfo.time) wrap.appendChild(mkPill(I.clk, metaInfo.time));
-    \\      if (metaInfo.speed) wrap.appendChild(mkPill(I.spd, metaInfo.speed));
-    \\      meta.appendChild(wrap);
-    \\    }
-    \\    bubble.appendChild(meta);
-    \\    const actions = document.createElement('div'); actions.className='actions-row';
-    \\    actions.appendChild(iconBtn('Copy', I.copy, async ()=>{ try{ await navigator.clipboard.writeText(content.textContent||''); }catch(e){} }));
-    \\    actions.appendChild(iconBtn('Edit', I.edit, ()=>{ input.value = content.textContent||''; input.focus(); autoGrow(); }));
-    \\    actions.appendChild(iconBtn('Regenerate', I.regen, ()=>{ if (lastQuestion) { input.value = lastQuestion; if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true})); } }));
-    \\    actions.appendChild(iconBtn('Delete', I.del, ()=>{ msg.remove(); if (!log.querySelector('.msg')) showWelcome(); }));
-    \\    bubble.appendChild(actions);
-    \\    msg.appendChild(bubble); log.appendChild(msg); log.scrollTop = log.scrollHeight; return { msg, content, meta };
-    \\  } else {
-    \\    msg.appendChild(bubble);
-    \\    const meta = document.createElement('div'); meta.className = 'meta';
-    \\    if (metaInfo) {
-    \\      const wrap = document.createElement('span'); wrap.className='meta-pills';
-    \\      if (metaInfo.tokensIn) wrap.appendChild(mkPill(I.tok, metaInfo.tokensIn));
-    \\      if (metaInfo.time) wrap.appendChild(mkPill(I.clk, metaInfo.time));
-    \\      if (metaInfo.speed) wrap.appendChild(mkPill(I.spd, metaInfo.speed));
-    \\      meta.appendChild(wrap);
-    \\    }
-    \\    msg.appendChild(meta);
-    \\    const actions = document.createElement('div'); actions.className='actions-row user-actions';
-    \\    actions.appendChild(iconBtn('Copy', I.copy, async ()=>{ try{ await navigator.clipboard.writeText(content.textContent||''); }catch(e){} }));
-    \\    actions.appendChild(iconBtn('Edit', I.edit, ()=>{ input.value = content.textContent||''; input.focus(); autoGrow(); }));
-    \\    actions.appendChild(iconBtn('Delete', I.del, ()=>{ msg.remove(); if (!log.querySelector('.msg')) showWelcome(); }));
-    \\    msg.appendChild(actions);
-    \\    log.appendChild(msg); log.scrollTop = log.scrollHeight; return { msg, content, meta };
+    \\let toastTimer = null;
+    \\function toast(msg){
+    \\  toastEl.textContent = msg;
+    \\  toastEl.classList.add('show');
+    \\  clearTimeout(toastTimer);
+    \\  toastTimer = setTimeout(()=>toastEl.classList.remove('show'), 1800);
+    \\}
+    \\
+    \\const mediaDark = window.matchMedia('(prefers-color-scheme: dark)');
+    \\function getThemePref(){ return localStorage.getItem('gx_theme') || 'system'; }
+    \\function applyTheme(pref){
+    \\  const dark = pref === 'dark' || (pref === 'system' && mediaDark.matches);
+    \\  document.documentElement.classList.toggle('dark', dark);
+    \\  document.getElementById('iconSun').style.display = dark ? 'none' : 'block';
+    \\  document.getElementById('iconMoon').style.display = dark ? 'block' : 'none';
+    \\  themeBtn.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
+    \\  document.querySelectorAll('.seg-btn').forEach(b=>b.classList.toggle('active', b.dataset.theme === pref));
+    \\}
+    \\applyTheme(getThemePref());
+    \\mediaDark.addEventListener('change', ()=>{ if (getThemePref() === 'system') applyTheme('system'); });
+    \\themeBtn.addEventListener('click', ()=>{
+    \\  const next = document.documentElement.classList.contains('dark') ? 'light' : 'dark';
+    \\  localStorage.setItem('gx_theme', next);
+    \\  applyTheme(next);
+    \\});
+    \\document.querySelectorAll('.seg-btn').forEach(b=>b.addEventListener('click', ()=>{
+    \\  localStorage.setItem('gx_theme', b.dataset.theme);
+    \\  applyTheme(b.dataset.theme);
+    \\}));
+    \\
+    \\function apiFetch(url, opts){
+    \\  opts = opts || {};
+    \\  const hdrs = Object.assign({}, opts.headers || {});
+    \\  const tok = localStorage.getItem('gx_api_token') || '';
+    \\  if (tok) hdrs['Authorization'] = 'Bearer ' + tok;
+    \\  return fetch(url, Object.assign({}, opts, { headers: hdrs }));
+    \\}
+    \\
+    \\async function checkHealth(){
+    \\  try {
+    \\    const r = await fetch('/health', { cache: 'no-store' });
+    \\    const ok = r.ok;
+    \\    statusDot.className = 'status-dot ' + (ok ? 'online' : 'offline');
+    \\    topStatusDot.className = 'status-dot ' + (ok ? 'online' : 'offline');
+    \\    statusText.textContent = ok ? 'Online' : 'Unavailable';
+    \\  } catch (e) {
+    \\    statusDot.className = 'status-dot offline';
+    \\    topStatusDot.className = 'status-dot offline';
+    \\    statusText.textContent = 'Offline';
     \\  }
     \\}
-    \\function autoGrow(){ input.style.height='auto'; input.style.height=Math.min(input.scrollHeight,200)+'px'; }
+    \\checkHealth();
+    \\setInterval(checkHealth, 30000);
+    \\
+    \\function msgIndexOf(el){ return Array.from(log.querySelectorAll('.msg')).indexOf(el); }
+    \\function iconBtn(title, svg, onClick){
+    \\  const b = document.createElement('button');
+    \\  b.className = 'action-btn';
+    \\  b.type = 'button';
+    \\  b.title = title;
+    \\  b.setAttribute('aria-label', title);
+    \\  b.innerHTML = svg;
+    \\  b.addEventListener('click', onClick);
+    \\  return b;
+    \\}
+    \\function mkPill(svg, text){
+    \\  const s = document.createElement('span');
+    \\  s.className = 'meta-pill';
+    \\  if (svg){
+    \\    const icon = document.createElement('span');
+    \\    icon.style.display = 'inline-flex';
+    \\    icon.innerHTML = svg;
+    \\    if (icon.firstChild) s.appendChild(icon.firstChild);
+    \\  }
+    \\  const label = document.createElement('span');
+    \\  label.textContent = text;
+    \\  s.appendChild(label);
+    \\  return s;
+    \\}
+    \\function copyWithFeedback(btn, text){
+    \\  if (!text) return;
+    \\  navigator.clipboard.writeText(text).then(()=>{
+    \\    btn.classList.add('copied');
+    \\    btn.innerHTML = I.check;
+    \\    toast('Copied');
+    \\    setTimeout(()=>{ btn.classList.remove('copied'); btn.innerHTML = I.copy; }, 1400);
+    \\  }).catch(()=>{});
+    \\}
+    \\
+    \\/* Safe DOM-only markdown-lite renderer (never uses innerHTML on untrusted text) */
+    \\function appendInline(parent, text){
+    \\  const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    \\  let last = 0, m;
+    \\  while ((m = re.exec(text)) !== null){
+    \\    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    \\    const tok = m[0];
+    \\    if (tok.startsWith('**')){
+    \\      const el = document.createElement('strong');
+    \\      el.textContent = tok.slice(2, -2);
+    \\      parent.appendChild(el);
+    \\    } else {
+    \\      const el = document.createElement('code');
+    \\      el.textContent = tok.slice(1, -1);
+    \\      parent.appendChild(el);
+    \\    }
+    \\    last = re.lastIndex;
+    \\  }
+    \\  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+    \\}
+    \\function renderMarkdown(container, raw){
+    \\  container.textContent = '';
+    \\  const text = String(raw || '').replace(/\r\n/g, '\n');
+    \\  const fences = text.split(/```/);
+    \\  for (let i = 0; i < fences.length; i++){
+    \\    if (i % 2 === 1){
+    \\      const lines = fences[i].split('\n');
+    \\      const lang = (lines.shift() || '').trim() || 'text';
+    \\      const codeText = lines.join('\n').replace(/\n$/, '');
+    \\      const box = document.createElement('div'); box.className = 'code-block';
+    \\      const head = document.createElement('div'); head.className = 'code-head';
+    \\      const label = document.createElement('span'); label.textContent = lang;
+    \\      const cbtn = document.createElement('button'); cbtn.className = 'code-copy'; cbtn.type = 'button'; cbtn.textContent = 'Copy';
+    \\      cbtn.addEventListener('click', ()=>{
+    \\        navigator.clipboard.writeText(codeText).then(()=>{ cbtn.textContent = 'Copied'; setTimeout(()=>cbtn.textContent = 'Copy', 1400); }).catch(()=>{});
+    \\      });
+    \\      head.appendChild(label); head.appendChild(cbtn);
+    \\      const pre = document.createElement('pre');
+    \\      const code = document.createElement('code'); code.textContent = codeText;
+    \\      pre.appendChild(code); box.appendChild(head); box.appendChild(pre);
+    \\      container.appendChild(box);
+    \\    } else {
+    \\      const blocks = fences[i].split(/\n{2,}/);
+    \\      for (const blk of blocks){
+    \\        const trimmed = blk.trim();
+    \\        if (!trimmed) continue;
+    \\        const lines = trimmed.split('\n');
+    \\        const isList = lines.every(l => /^\s*[-*]\s+/.test(l));
+    \\        if (isList){
+    \\          const ul = document.createElement('ul');
+    \\          for (const l of lines){
+    \\            const li = document.createElement('li');
+    \\            appendInline(li, l.replace(/^\s*[-*]\s+/, ''));
+    \\            ul.appendChild(li);
+    \\          }
+    \\          container.appendChild(ul);
+    \\        } else {
+    \\          const p = document.createElement('p');
+    \\          lines.forEach((l, li)=>{ if (li > 0) p.appendChild(document.createElement('br')); appendInline(p, l); });
+    \\          container.appendChild(p);
+    \\        }
+    \\      }
+    \\    }
+    \\  }
+    \\}
+    \\
+    \\function add(role, text, opts){
+    \\  opts = opts || {};
+    \\  const welcome = document.getElementById('welcome'); if (welcome) welcome.remove();
+    \\  const msg = document.createElement('div');
+    \\  msg.className = 'msg ' + role + (opts.error ? ' error' : '');
+    \\  const bubble = document.createElement('div'); bubble.className = 'bubble';
+    \\  const content = document.createElement('div'); content.className = 'content';
+    \\  let rawText = text || '';
+    \\  if (opts.pending){
+    \\    const dots = document.createElement('div'); dots.className = 'dots';
+    \\    dots.appendChild(document.createElement('span'));
+    \\    dots.appendChild(document.createElement('span'));
+    \\    dots.appendChild(document.createElement('span'));
+    \\    content.appendChild(dots);
+    \\  } else if (role === 'bot'){
+    \\    renderMarkdown(content, rawText);
+    \\  } else {
+    \\    content.textContent = rawText;
+    \\  }
+    \\  bubble.appendChild(content);
+    \\
+    \\  const entry = { msg, content, setText(t, isErr){ rawText = t; msg.classList.toggle('error', !!isErr); if (role === 'bot' && !isErr) renderMarkdown(content, t); else content.textContent = t; }, meta: null, footer: null };
+    \\
+    \\  if (role === 'bot'){
+    \\    const footer = document.createElement('div'); footer.className = 'bot-footer';
+    \\    const meta = document.createElement('div'); meta.className = 'meta-pills';
+    \\    const actions = document.createElement('div'); actions.className = 'actions-row';
+    \\    const copyBtn = iconBtn('Copy', I.copy, ()=>copyWithFeedback(copyBtn, rawText));
+    \\    actions.appendChild(copyBtn);
+    \\    actions.appendChild(iconBtn('Regenerate', I.regen, ()=>{ if (lastQuestion) submitQuestion(lastQuestion); }));
+    \\    actions.appendChild(iconBtn('Delete', I.del, async ()=>{
+    \\      const idx = msgIndexOf(msg);
+    \\      msg.remove();
+    \\      if (idx >= 0) await apiFetch('/v1/history/delete-message',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:idx})}).catch(()=>{});
+    \\      if (!log.querySelector('.msg')) showWelcome();
+    \\      refreshHistoryMeta();
+    \\    }));
+    \\    footer.appendChild(actions);
+    \\    footer.appendChild(meta);
+    \\    bubble.appendChild(footer);
+    \\    msg.appendChild(bubble);
+    \\    entry.meta = meta; entry.footer = footer;
+    \\  } else {
+    \\    msg.appendChild(bubble);
+    \\    const actions = document.createElement('div'); actions.className = 'actions-row user-actions';
+    \\    const copyBtn = iconBtn('Copy', I.copy, ()=>copyWithFeedback(copyBtn, rawText));
+    \\    actions.appendChild(copyBtn);
+    \\    actions.appendChild(iconBtn('Edit', I.edit, ()=>{ input.value = rawText; input.focus(); autoGrow(); }));
+    \\    actions.appendChild(iconBtn('Delete', I.del, async ()=>{
+    \\      const idx = msgIndexOf(msg);
+    \\      msg.remove();
+    \\      if (idx >= 0) await apiFetch('/v1/history/delete-message',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:idx})}).catch(()=>{});
+    \\      if (!log.querySelector('.msg')) showWelcome();
+    \\      refreshHistoryMeta();
+    \\    }));
+    \\    msg.appendChild(actions);
+    \\  }
+    \\  log.appendChild(msg);
+    \\  log.scrollTop = log.scrollHeight;
+    \\  return entry;
+    \\}
+    \\
+    \\function showWelcome(){
+    \\  log.textContent = '';
+    \\  const w = document.createElement('div'); w.className = 'empty'; w.id = 'welcome';
+    \\  const mark = document.createElement('div'); mark.className = 'empty-mark';
+    \\  const img = document.createElement('img'); img.src = LOGO_SRC; img.alt = 'gx_ai';
+    \\  mark.appendChild(img);
+    \\  const h = document.createElement('h1'); h.textContent = 'Ask gx_ai';
+    \\  const p = document.createElement('p'); p.textContent = 'Fast, local, offline-ready answers.';
+    \\  const grid = document.createElement('div'); grid.className = 'suggestions';
+    \\  ['What is gravity?', 'Why is the sky blue?', 'What is energy?', 'What does AI mean?'].forEach(q=>{
+    \\    const btn = document.createElement('button'); btn.className = 'suggestion'; btn.type = 'button';
+    \\    const span = document.createElement('span'); span.textContent = q;
+    \\    const icon = document.createElement('span'); icon.innerHTML = I.arrow;
+    \\    btn.appendChild(span); btn.appendChild(icon.firstChild);
+    \\    btn.addEventListener('click', ()=>submitQuestion(q));
+    \\    grid.appendChild(btn);
+    \\  });
+    \\  w.appendChild(mark); w.appendChild(h); w.appendChild(p); w.appendChild(grid);
+    \\  log.appendChild(w);
+    \\}
+    \\
+    \\function autoGrow(){ input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 180) + 'px'; }
     \\input.addEventListener('input', autoGrow);
-    \\input.addEventListener('keydown', (e)=>{ if (e.key==='Enter' && !e.shiftKey){ e.preventDefault(); if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true})); } });
-    \\function showWelcome(){ log.innerHTML=''; const w=document.createElement('div'); w.className='empty'; w.id='welcome'; w.innerHTML='<h1>Hello there</h1><p>How can I help you today?</p><div class="suggestions"><button class="suggestion" type="button" data-q="What is gravity?">What is gravity?</button><button class="suggestion" type="button" data-q="What is energy?">What is energy?</button><button class="suggestion" type="button" data-q="Hello">Hello</button></div>'; log.appendChild(w); wireSuggestions(); }
-    \\function wireSuggestions(){ log.querySelectorAll('.suggestion').forEach(btn=>{ btn.addEventListener('click', ()=>{ input.value = btn.getAttribute('data-q') || btn.textContent; if (form.requestSubmit) form.requestSubmit(); else form.dispatchEvent(new Event('submit',{cancelable:true,bubbles:true})); }); }); }
-    \\wireSuggestions();
-    \\
-    \\async function refreshHistoryMeta(){ try{ const r=await fetch('/v1/history'); const d=await r.json(); const n=(d.messages||[]).length; document.getElementById('historyMeta').textContent = n + ' message' + (n===1?'':'s') + ' in current chat'; }catch(e){ document.getElementById('historyMeta').textContent='History unavailable'; } }
-    \\async function loadHistory(){ try{ const r=await fetch('/v1/history'); const d=await r.json(); const msgs=d.messages||[]; if(!msgs.length){ showWelcome(); return; } log.innerHTML=''; for(const m of msgs){ if(m.role==='user'||m.role==='assistant') add(m.role==='user'?'user':'bot', m.content||''); } log.scrollTop = log.scrollHeight; }catch(e){} }
-    \\async function loadSessions(){ try{ const r=await fetch('/v1/sessions'); const d=await r.json(); sessionsEl.innerHTML=''; const cur=d.current; (d.sessions||[]).forEach(s=>{ const item=document.createElement('div'); item.className='session-item'+(s.id===cur?' active':''); const title=document.createElement('div'); title.className='session-title'; title.textContent=s.title||'New chat'; title.title=s.title||'New chat'; title.onclick=async()=>{ await fetch('/v1/sessions/open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:s.id})}); await loadSessions(); await loadHistory(); closeSidebar(); };
-    \\  const del=document.createElement('button'); del.className='session-del'; del.type='button'; del.title='Delete'; del.innerHTML='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>'; del.onclick=async(e)=>{ e.stopPropagation(); await fetch('/v1/sessions/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:s.id})}); await loadSessions(); await loadHistory(); };
-    \\  item.appendChild(title); item.appendChild(del); sessionsEl.appendChild(item); }); }catch(e){} }
-    \\async function newChat(){ await fetch('/v1/sessions/new',{method:'POST'}); await loadSessions(); showWelcome(); input.focus(); refreshHistoryMeta(); closeSidebar(); }
-    \\document.getElementById('newChatSide').addEventListener('click', newChat);
-    \\const settingsModal=document.getElementById('settingsModal');
-    \\document.getElementById('settingsBtn').addEventListener('click', ()=>{ settingsModal.classList.add('open'); refreshHistoryMeta(); });
-    \\document.getElementById('closeSettings').addEventListener('click', ()=>settingsModal.classList.remove('open'));
-    \\settingsModal.addEventListener('click', (e)=>{ if(e.target===settingsModal) settingsModal.classList.remove('open'); });
-    \\document.getElementById('clearHistoryBtn').addEventListener('click', async ()=>{ await fetch('/v1/history/clear',{method:'POST'}); showWelcome(); refreshHistoryMeta(); await loadSessions(); });
-    \\
-    \\const sidebar=document.getElementById('sidebar'); const overlay=document.getElementById('sideOverlay');
-    \\function closeSidebar(){ sidebar.classList.remove('open'); overlay.classList.remove('open'); }
-    \\document.getElementById('menuBtn').addEventListener('click', ()=>{
-    \\  if (window.innerWidth <= 900) { sidebar.classList.toggle('open'); overlay.classList.toggle('open'); }
-    \\  else { document.querySelector('.app').classList.toggle('sidebar-collapsed'); }
+    \\input.addEventListener('keydown', (e)=>{
+    \\  if (e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true })); }
     \\});
+    \\log.addEventListener('scroll', ()=>topbar.classList.toggle('scrolled', log.scrollTop > 8));
+    \\
+    \\function toggleSidebar(){
+    \\  if (window.innerWidth <= 900){ sidebar.classList.toggle('open'); overlay.classList.toggle('open'); }
+    \\  else { appEl.classList.toggle('sidebar-collapsed'); }
+    \\}
+    \\function closeSidebar(){ sidebar.classList.remove('open'); overlay.classList.remove('open'); }
+    \\document.getElementById('menuBtn').addEventListener('click', toggleSidebar);
     \\overlay.addEventListener('click', closeSidebar);
     \\
-    \\fetch('/v1/models').then(r=>r.json()).then(d=>{ const id=d?.data?.[0]?.id; if(id){ modelNameEl.textContent=id; modelTop.textContent=id; } }).catch(()=>{});
-    \\loadSessions(); loadHistory();
-    \\form.addEventListener('submit', async (event) => {
-    \\  event.preventDefault();
-    \\  const question = input.value.trim(); if (!question) return;
-    \\  input.value = ''; autoGrow(); lastQuestion = question;
-    \\  const userMsg = add('user', question);
-    \\  send.disabled = true; const pending = add('bot', 'Thinking...');
+    \\async function refreshHistoryMeta(){
     \\  try {
-    \\    const res = await fetch('/v1/chat/completions', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ model: modelNameEl.textContent || 'gx_ai-local', messages:[{role:'user', content: question}] }) });
-    \\    const data = await res.json();
-    \\    pending.content.textContent = data.choices?.[0]?.message?.content || data.error?.message || 'No answer.';
-    \\    if (data.model) { modelNameEl.textContent = data.model; modelTop.textContent = data.model; }
-    \\    const botMeta = pending.msg.querySelector('.meta');
-    \\    if (data.timings && botMeta) {
-    \\      const wrap = document.createElement('span'); wrap.className='meta-pills';
-    \\      wrap.appendChild(mkPill(I.model, data.model || modelNameEl.textContent || 'gx_ai-local'));
-    \\      wrap.appendChild(mkPill(I.tok, data.usage.prompt_tokens + ' in · ' + data.usage.completion_tokens + ' out'));
-    \\      wrap.appendChild(mkPill(I.clk, data.timings.answer_ms.toFixed(2) + ' ms'));
-    \\      wrap.appendChild(mkPill(I.spd, data.timings.tokens_per_second.toLocaleString(undefined,{maximumFractionDigits:1}) + ' tok/s'));
-    \\      botMeta.appendChild(wrap);
+    \\    const r = await apiFetch('/v1/history');
+    \\    if (r.status === 401){ document.getElementById('historyMeta').textContent = 'Authorization required (set API token)'; return; }
+    \\    const d = await r.json();
+    \\    const n = (d.messages || []).length;
+    \\    document.getElementById('historyMeta').textContent = n + ' message' + (n === 1 ? '' : 's') + ' in current chat';
+    \\  } catch (e) {
+    \\    document.getElementById('historyMeta').textContent = 'History unavailable';
+    \\  }
+    \\}
+    \\async function loadHistory(){
+    \\  try {
+    \\    const r = await apiFetch('/v1/history');
+    \\    if (!r.ok){ showWelcome(); return; }
+    \\    const d = await r.json();
+    \\    const msgs = d.messages || [];
+    \\    if (!msgs.length){ showWelcome(); return; }
+    \\    log.textContent = '';
+    \\    for (const m of msgs){
+    \\      if (m.role === 'user') lastQuestion = m.content || lastQuestion;
+    \\      if (m.role === 'user' || m.role === 'assistant') add(m.role === 'user' ? 'user' : 'bot', m.content || '');
     \\    }
-    \\    if (data.timings && userMsg.meta) {
-    \\      userMsg.meta.innerHTML = '';
-    \\      const wrap = document.createElement('span'); wrap.className='meta-pills';
-    \\      wrap.appendChild(mkPill(I.tok, (data.usage?.prompt_tokens ?? 0) + ' in'));
-    \\      wrap.appendChild(mkPill(I.clk, data.timings.answer_ms.toFixed(2) + ' ms'));
-    \\      wrap.appendChild(mkPill(I.spd, data.timings.tokens_per_second.toLocaleString(undefined,{maximumFractionDigits:1}) + ' tok/s'));
-    \\      userMsg.meta.appendChild(wrap);
+    \\    log.scrollTop = log.scrollHeight;
+    \\  } catch (e) { showWelcome(); }
+    \\}
+    \\async function loadSessions(){
+    \\  try {
+    \\    const r = await apiFetch('/v1/sessions');
+    \\    if (!r.ok){ sessionsEl.textContent = ''; sessionCountEl.textContent = ''; return; }
+    \\    const d = await r.json();
+    \\    sessionsEl.textContent = '';
+    \\    const list = d.sessions || [];
+    \\    sessionCountEl.textContent = list.length ? String(list.length) : '';
+    \\    if (!list.length){
+    \\      const empty = document.createElement('div'); empty.className = 'sessions-empty'; empty.textContent = 'No chats yet';
+    \\      sessionsEl.appendChild(empty);
+    \\      return;
+    \\    }
+    \\    const cur = d.current;
+    \\    list.forEach(s=>{
+    \\      const item = document.createElement('div');
+    \\      item.className = 'session-item' + (s.id === cur ? ' active' : '');
+    \\      const title = document.createElement('div');
+    \\      title.className = 'session-title';
+    \\      title.textContent = s.title || 'New chat';
+    \\      title.title = s.title || 'New chat';
+    \\      item.addEventListener('click', async ()=>{
+    \\        await apiFetch('/v1/sessions/open', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:s.id}) });
+    \\        await loadSessions(); await loadHistory(); closeSidebar();
+    \\      });
+    \\      const del = document.createElement('button');
+    \\      del.className = 'session-del'; del.type = 'button'; del.title = 'Delete chat'; del.setAttribute('aria-label', 'Delete chat');
+    \\      del.innerHTML = I.del;
+    \\      del.addEventListener('click', async (e)=>{
+    \\        e.stopPropagation();
+    \\        await apiFetch('/v1/sessions/delete', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:s.id}) });
+    \\        await loadSessions(); await loadHistory();
+    \\        toast('Chat deleted');
+    \\      });
+    \\      item.appendChild(title); item.appendChild(del); sessionsEl.appendChild(item);
+    \\    });
+    \\  } catch (e) {}
+    \\}
+    \\async function newChat(){
+    \\  await apiFetch('/v1/sessions/new', { method:'POST' }).catch(()=>{});
+    \\  lastQuestion = '';
+    \\  await loadSessions();
+    \\  showWelcome();
+    \\  input.focus();
+    \\  refreshHistoryMeta();
+    \\  closeSidebar();
+    \\}
+    \\document.getElementById('newChatSide').addEventListener('click', newChat);
+    \\document.getElementById('newChatTop').addEventListener('click', newChat);
+    \\
+    \\apiTokenInput.value = localStorage.getItem('gx_api_token') || '';
+    \\document.getElementById('toggleTokenBtn').addEventListener('click', (e)=>{
+    \\  const show = apiTokenInput.type === 'password';
+    \\  apiTokenInput.type = show ? 'text' : 'password';
+    \\  e.currentTarget.textContent = show ? 'Hide' : 'Show';
+    \\});
+    \\document.getElementById('saveTokenBtn').addEventListener('click', ()=>{
+    \\  const v = apiTokenInput.value.trim();
+    \\  if (v) localStorage.setItem('gx_api_token', v); else localStorage.removeItem('gx_api_token');
+    \\  toast(v ? 'API token saved' : 'API token cleared');
+    \\  loadSessions(); loadHistory(); refreshHistoryMeta();
+    \\});
+    \\document.getElementById('settingsBtn').addEventListener('click', ()=>{ closeSidebar(); settingsModal.classList.add('open'); refreshHistoryMeta(); });
+    \\document.getElementById('closeSettings').addEventListener('click', ()=>settingsModal.classList.remove('open'));
+    \\settingsModal.addEventListener('click', (e)=>{ if (e.target === settingsModal) settingsModal.classList.remove('open'); });
+    \\document.getElementById('clearHistoryBtn').addEventListener('click', async ()=>{
+    \\  await apiFetch('/v1/history/clear', { method:'POST' }).catch(()=>{});
+    \\  lastQuestion = '';
+    \\  showWelcome(); refreshHistoryMeta(); await loadSessions();
+    \\  toast('Chat cleared');
+    \\});
+    \\
+    \\document.addEventListener('keydown', (e)=>{
+    \\  const mod = e.ctrlKey || e.metaKey;
+    \\  if (mod && e.key.toLowerCase() === 'k'){ e.preventDefault(); newChat(); }
+    \\  else if (mod && e.key.toLowerCase() === 'b'){ e.preventDefault(); toggleSidebar(); }
+    \\  else if (e.key === 'Escape'){ settingsModal.classList.remove('open'); closeSidebar(); }
+    \\});
+    \\
+    \\async function submitQuestion(rawQuestion){
+    \\  const question = String(rawQuestion || '').trim();
+    \\  if (!question || send.disabled) return;
+    \\  input.value = ''; autoGrow(); lastQuestion = question;
+    \\  add('user', question);
+    \\  send.disabled = true;
+    \\  const pending = add('bot', '', { pending: true });
+    \\  try {
+    \\    const res = await apiFetch('/v1/chat/completions', {
+    \\      method: 'POST',
+    \\      headers: { 'Content-Type': 'application/json', 'X-GX-UI': '1' },
+    \\      body: JSON.stringify({ model: modelNameEl.textContent || 'gx_ai-local', messages: [{ role: 'user', content: question }] })
+    \\    });
+    \\    const data = await res.json();
+    \\    if (!res.ok){
+    \\      pending.setText(data.error?.message || ('Error ' + res.status), true);
+    \\    } else {
+    \\      const answer = data.choices?.[0]?.message?.content || 'No answer.';
+    \\      pending.setText(answer, false);
+    \\      if (data.model) modelNameEl.textContent = data.model;
+    \\      if (data.timings && pending.meta){
+    \\        pending.meta.appendChild(mkPill(I.model, data.model || modelNameEl.textContent || 'gx_ai-local'));
+    \\        if (data.usage) pending.meta.appendChild(mkPill(I.tok, data.usage.prompt_tokens + '→' + data.usage.completion_tokens + ' tok'));
+    \\        pending.meta.appendChild(mkPill(I.clk, data.timings.answer_ms.toFixed(1) + ' ms'));
+    \\        pending.meta.appendChild(mkPill(I.spd, Math.round(data.timings.tokens_per_second).toLocaleString() + ' tok/s'));
+    \\      }
     \\    }
     \\    refreshHistoryMeta(); loadSessions();
-    \\  } catch (err) { pending.content.textContent = 'Request failed: ' + err; }
-    \\  finally { send.disabled = false; input.focus(); }
-    \\});
+    \\  } catch (err) {
+    \\    pending.setText('Request failed: ' + err, true);
+    \\  } finally {
+    \\    send.disabled = false;
+    \\    log.scrollTop = log.scrollHeight;
+    \\    input.focus();
+    \\  }
+    \\}
+    \\
+    \\form.addEventListener('submit', (e)=>{ e.preventDefault(); submitQuestion(input.value); });
+    \\apiFetch('/v1/models').then(r=>r.ok?r.json():null).then(d=>{ const id=d?.data?.[0]?.id; if (id) modelNameEl.textContent = id; }).catch(()=>{});
+    \\loadSessions(); loadHistory();
     \\</script>
     \\</body>
     \\</html>
@@ -1423,4 +2510,197 @@ test "chat response is valid JSON with escaped answer" {
     try std.testing.expectEqual(@as(i64, 14), usage.object.get("total_tokens").?.integer);
     const timings = parsed.value.object.get("timings").?;
     try std.testing.expect(timings.object.get("tokens_per_second").?.float > 0);
+}
+
+test "sanitizeUtf8 replaces bad bytes and keeps valid text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const ok = try sanitizeUtf8(a, "hello é");
+    try std.testing.expectEqualStrings("hello é", ok);
+
+    const fixed = try sanitizeUtf8(a, "a\xff\xfe" ++ "b");
+    try std.testing.expect(std.unicode.utf8ValidateSlice(fixed));
+    try std.testing.expectEqualStrings("a\u{FFFD}\u{FFFD}b", fixed);
+
+    const cut = try sanitizeUtf8(a, "x\xc3");
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
+    try std.testing.expectEqualStrings("x\u{FFFD}", cut);
+}
+
+test "env parsing handles quotes, comments, export, and bad lines" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const env = parseEnvData(a,
+        \\# comment line
+        \\GX_PORT=8080
+        \\GX_HOST = "127.0.0.1" # trailing comment
+        \\export GX_API_TOKEN='secret-token'
+        \\GX_MODEL_NAME=My Bot # note
+        \\GX_CORS_ORIGIN=http://x/#frag
+        \\not a key value line
+        \\1BAD=x
+        \\=novalue
+        \\GX_TOP_K=5
+    );
+    try std.testing.expectEqualStrings("8080", envGet(env, "GX_PORT").?);
+    try std.testing.expectEqualStrings("127.0.0.1", envGet(env, "GX_HOST").?);
+    try std.testing.expectEqualStrings("secret-token", envGet(env, "GX_API_TOKEN").?);
+    try std.testing.expectEqualStrings("My Bot", envGet(env, "GX_MODEL_NAME").?);
+    try std.testing.expectEqualStrings("http://x/#frag", envGet(env, "GX_CORS_ORIGIN").?);
+    try std.testing.expectEqualStrings("5", envGet(env, "GX_TOP_K").?);
+    try std.testing.expect(envGet(env, "1BAD") == null);
+    try std.testing.expect(envGet(env, "not a key value line") == null);
+    try std.testing.expectEqual(@as(usize, 6), env.entries.items.len);
+}
+
+test "session ids use wall time and differ" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const id1 = try makeSessionId(a, io);
+    defer a.free(id1);
+    const id2 = try makeSessionId(a, io);
+    defer a.free(id2);
+    try std.testing.expect(validSessionId(id1));
+    try std.testing.expect(validSessionId(id2));
+    try std.testing.expect(!std.mem.eql(u8, id1, id2));
+    const dash = std.mem.indexOfScalar(u8, id1, '-') orelse return error.TestUnexpectedResult;
+    const ts = try std.fmt.parseInt(i96, id1[1..dash], 10);
+    const now = std.Io.Clock.Timestamp.now(io, .real).raw.toNanoseconds();
+    const diff = if (now > ts) now - ts else ts - now;
+    try std.testing.expect(diff < 60 * 1_000_000_000);
+}
+
+test "history larger than 2 MB is kept when a message is appended" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir = try a.dupe(u8, dir_buf[0..dir_len]);
+    defer a.free(dir);
+    const hist_path = try std.fmt.allocPrint(a, "{s}/chat.json", .{dir});
+    defer a.free(hist_path);
+
+    const big = try a.alloc(u8, 3 * 1024 * 1024);
+    defer a.free(big);
+    @memset(big, 'a');
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try out.writer.writeAll("[{\"role\":\"user\",\"content\":\"");
+    try out.writer.writeAll(big);
+    try out.writer.writeAll("\"}]");
+    ensureDir(io, dir);
+    try writeFile(io, dir, hist_path, out.written());
+
+    const state = ServerState{ .answerer = undefined, .history_path = hist_path };
+    appendHistory(&state, io, "hello", "world");
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const json = try historyJson(arena, io, hist_path);
+    try std.testing.expect(json.len > 2 * 1024 * 1024);
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, json, .{});
+    const msgs = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), msgs.len);
+    try std.testing.expectEqualStrings("hello", msgs[1].object.get("content").?.string);
+    try std.testing.expectEqualStrings("world", msgs[2].object.get("content").?.string);
+}
+
+test "originAllowed accepts same origin and rejects foreign origins" {
+    try std.testing.expect(originAllowed("http://127.0.0.1:8080", "127.0.0.1:8080", null));
+    try std.testing.expect(originAllowed("https://localhost:8443", "localhost:8443", null));
+    try std.testing.expect(!originAllowed("https://evil.example", "127.0.0.1:8080", null));
+    try std.testing.expect(!originAllowed("http://127.0.0.1:8080.evil.example", "127.0.0.1:8080", null));
+    try std.testing.expect(!originAllowed("null", "127.0.0.1:8080", null));
+    try std.testing.expect(!originAllowed("http://127.0.0.1:8080", null, null));
+    try std.testing.expect(originAllowed("https://app.example", "127.0.0.1:8080", "https://app.example"));
+}
+
+test "truncateUtf8, constantTimeEqual, and jsonGetString" {
+    // 2-byte UTF-8 "é" (0xC3 0xA9): cutting at byte 2 must not split it.
+    try std.testing.expectEqualStrings("a", truncateUtf8("aé", 2));
+    try std.testing.expectEqualStrings("aé", truncateUtf8("aé", 3));
+    try std.testing.expect(constantTimeEqual("secret-token", "secret-token"));
+    try std.testing.expect(!constantTimeEqual("secret-token", "secret-tokeN"));
+    try std.testing.expect(!constantTimeEqual("short", "longer"));
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("s123", jsonGetString(arena, "{\"nested\":{\"id\":\"wrong\"},\"id\":\"s123\"}", "id").?);
+    try std.testing.expect(jsonGetString(arena, "{\"nested\":{\"id\":\"wrong\"}}", "id") == null);
+    try std.testing.expectEqualStrings("a\"b", jsonGetString(arena, "{\"id\":\"a\\\"b\"}", "id").?);
+}
+
+test "session helpers store, list, open, and delete sessions" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir = dir_buf[0..dir_len];
+
+    // Session id validation.
+    try std.testing.expect(validSessionId("s123-abcd"));
+    try std.testing.expect(!validSessionId(""));
+    try std.testing.expect(!validSessionId("../x"));
+    try std.testing.expect(!validSessionId("has space"));
+    try std.testing.expect(!validSessionId("toolongtoolongtoolongtoolongtoolongtoolongtoolongtoolongtoolongtoolongx"));
+
+    // History folder names.
+    try std.testing.expectEqualStrings("history", historyDir(null));
+    try std.testing.expectEqualStrings("history", historyDir("history/chat.json"));
+    try std.testing.expectEqualStrings("history", historyDir("chat.json"));
+    try std.testing.expectEqualStrings("saved/chats", historyDir("saved/chats"));
+
+    const id_a = try makeSessionId(a, io);
+    const id_b = try makeSessionId(a, io);
+    try std.testing.expect(validSessionId(id_a));
+    try std.testing.expect(validSessionId(id_b));
+
+    // Current session round trip.
+    try setCurrentSession(a, io, dir, id_a);
+    try std.testing.expectEqualStrings(id_a, try currentSessionId(a, io, dir));
+
+    // Save and load messages, including JSON special characters.
+    const msgs = [_]ChatMsg{
+        .{ .role = "user", .content = "Say \"hi\"\nplease" },
+        .{ .role = "assistant", .content = "Hi\\there" },
+    };
+    try saveHistoryById(a, io, dir, id_a, &msgs);
+    const got = try loadHistoryById(a, io, dir, id_a);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings("user", got[0].role);
+    try std.testing.expectEqualStrings("Say \"hi\"\nplease", got[0].content);
+    try std.testing.expectEqualStrings("assistant", got[1].role);
+    try std.testing.expectEqualStrings("Hi\\there", got[1].content);
+
+    // A missing session reads as empty.
+    const missing = try loadHistoryById(a, io, dir, id_b);
+    try std.testing.expectEqual(@as(usize, 0), missing.len);
+
+    // Session index: newest first, then delete one.
+    try upsertSessionIndex(a, io, dir, id_a, "First chat");
+    try upsertSessionIndex(a, io, dir, id_b, "Second chat");
+    var index = try readSessionsIndex(a, io, dir);
+    try std.testing.expectEqual(@as(usize, 2), index.len);
+    try std.testing.expectEqualStrings(id_b, index[0].id);
+    try std.testing.expectEqualStrings("Second chat", index[0].title);
+    try std.testing.expectEqualStrings(id_a, index[1].id);
+    try std.testing.expectEqualStrings("First chat", index[1].title);
+
+    try deleteSessionFromIndex(a, io, dir, id_a);
+    index = try readSessionsIndex(a, io, dir);
+    try std.testing.expectEqual(@as(usize, 1), index.len);
+    try std.testing.expectEqualStrings(id_b, index[0].id);
+    try std.testing.expectEqualStrings("Second chat", index[0].title);
 }

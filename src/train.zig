@@ -15,20 +15,27 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var data_path: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        const arg = args[i];
+        const raw = args[i];
+        const eq = std.mem.indexOfScalar(u8, raw, '=');
+        const arg = if (eq) |idx| raw[0..idx] else raw;
+        const inline_val: ?[]const u8 = if (eq) |idx| raw[idx + 1 ..] else null;
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            printUsage();
+            printUsageStdout(io);
             return;
         } else if (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o")) {
-            i += 1;
-            if (i >= args.len) return argError("Missing value for --out");
-            out_path = args[i];
+            out_path = inline_val orelse blk: {
+                i += 1;
+                if (i >= args.len) return argError("Missing value for --out");
+                break :blk args[i];
+            };
         } else if (std.mem.eql(u8, arg, "--data") or std.mem.eql(u8, arg, "-d")) {
-            i += 1;
-            if (i >= args.len) return argError("Missing value for --data");
-            data_path = args[i];
+            data_path = inline_val orelse blk: {
+                i += 1;
+                if (i >= args.len) return argError("Missing value for --data");
+                break :blk args[i];
+            };
         } else {
-            std.debug.print("Unknown argument: {s}\n", .{arg});
+            std.debug.print("Unknown argument: {s}\n", .{raw});
             printUsage();
             return error.UnknownArgument;
         }
@@ -452,6 +459,25 @@ fn argError(msg: []const u8) error{InvalidArgument} {
     return error.InvalidArgument;
 }
 
+fn printUsageStdout(io: std.Io) void {
+    std.Io.File.stdout().writeStreamingAll(io,
+        \\Usage:
+        \\  gx_ai train [--data <file-or-dir>] [--out <model.model>]
+        \\
+        \\Options:
+        \\  --data, -d <path>   Data file or directory (default: ./data, fallback: built-in facts)
+        \\  --out, -o <path>    Output model file (default: asset/gx_ai-local.model)
+        \\  --help, -h          Show this help
+        \\
+        \\Supported formats:
+        \\  .json    [{"q": "Question", "a": "Answer"}] or {"facts": [...]}
+        \\  .jsonl   one {"q": "...", "a": "..."} per line
+        \\  .txt     "Q: question" / "A: answer" blocks, or "question => answer" lines
+        \\  .csv     question,answer (header optional; quoted fields supported)
+        \\
+    ) catch {};
+}
+
 fn printUsage() void {
     std.debug.print(
         \\Usage:
@@ -468,4 +494,99 @@ fn printUsage() void {
         \\  .csv     question,answer (header optional; quoted fields supported)
         \\
     , .{default_model_path});
+}
+
+fn testHasFact(facts: []const qa.Fact, question: []const u8, answer: []const u8) bool {
+    for (facts) |f| {
+        if (std.mem.eql(u8, f.q, question) and std.mem.eql(u8, f.a, answer)) return true;
+    }
+    return false;
+}
+
+test "parsers read JSON, JSONL, TXT, and CSV facts" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir = dir_buf[0..dir_len];
+
+    // JSON array with one bad entry that must be skipped.
+    const json_path = try std.fs.path.join(a, &.{ dir, "a.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = json_path, .data =
+        \\[
+        \\  {"q": "What is gravity?", "a": "A force that pulls objects."},
+        \\  {"question": "What is light?", "answer": "Energy that we can see."},
+        \\  {"q": "", "a": "empty question is skipped"}
+        \\]
+    });
+    var facts: std.ArrayList(qa.Fact) = .empty;
+    try loadPath(a, io, json_path, &facts);
+    try std.testing.expectEqual(@as(usize, 2), facts.items.len);
+    try std.testing.expect(testHasFact(facts.items, "What is gravity?", "A force that pulls objects."));
+    try std.testing.expect(testHasFact(facts.items, "What is light?", "Energy that we can see."));
+
+    // JSON object with a "facts" array.
+    const obj_json_path = try std.fs.path.join(a, &.{ dir, "b.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = obj_json_path, .data =
+        \\{"facts":[{"q":"Q obj","a":"A obj"}]}
+    });
+    facts.clearRetainingCapacity();
+    try loadPath(a, io, obj_json_path, &facts);
+    try std.testing.expectEqual(@as(usize, 1), facts.items.len);
+    try std.testing.expect(testHasFact(facts.items, "Q obj", "A obj"));
+
+    // JSONL with a comment line and one bad line.
+    const jsonl_path = try std.fs.path.join(a, &.{ dir, "c.jsonl" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = jsonl_path, .data =
+        "{\"q\":\"J1\",\"a\":\"A1\"}\n" ++
+        "# comment\n" ++
+        "not json\n" ++
+        "{\"q\":\"J2\",\"a\":\"A2\"}\n"
+    });
+    facts.clearRetainingCapacity();
+    try loadPath(a, io, jsonl_path, &facts);
+    try std.testing.expectEqual(@as(usize, 2), facts.items.len);
+    try std.testing.expect(testHasFact(facts.items, "J1", "A1"));
+    try std.testing.expect(testHasFact(facts.items, "J2", "A2"));
+
+    // TXT with blocks, a multi-line answer, and an inline "=>" fact.
+    const txt_path = try std.fs.path.join(a, &.{ dir, "d.txt" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = txt_path, .data =
+        "Q: First question\n" ++
+        "A: First answer\n" ++
+        "\n" ++
+        "Q: Multi question\n" ++
+        "A: Line one\n" ++
+        "continued line\n" ++
+        "\n" ++
+        "Inline question => Inline answer\n"
+    });
+    facts.clearRetainingCapacity();
+    try loadPath(a, io, txt_path, &facts);
+    try std.testing.expectEqual(@as(usize, 3), facts.items.len);
+    try std.testing.expect(testHasFact(facts.items, "First question", "First answer"));
+    try std.testing.expect(testHasFact(facts.items, "Multi question", "Line one continued line"));
+    try std.testing.expect(testHasFact(facts.items, "Inline question", "Inline answer"));
+
+    // CSV with a header, quoted fields, and a doubled quote.
+    const csv_path = try std.fs.path.join(a, &.{ dir, "e.csv" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = csv_path, .data =
+        "question,answer\n" ++
+        "\"What is \"\"quoted\"\"?\",\"An answer, with comma\"\n" ++
+        "plain question,Plain answer\n"
+    });
+    facts.clearRetainingCapacity();
+    try loadPath(a, io, csv_path, &facts);
+    try std.testing.expectEqual(@as(usize, 2), facts.items.len);
+    try std.testing.expect(testHasFact(facts.items, "What is \"quoted\"?", "An answer, with comma"));
+    try std.testing.expect(testHasFact(facts.items, "plain question", "Plain answer"));
+
+    // Loading the whole directory reads every supported file in name order.
+    facts.clearRetainingCapacity();
+    try loadPath(a, io, dir, &facts);
+    try std.testing.expectEqual(@as(usize, 10), facts.items.len);
 }

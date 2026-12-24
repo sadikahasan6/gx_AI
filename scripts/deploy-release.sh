@@ -14,7 +14,8 @@ git clone --branch pages --depth 1 git@codeberg.org:sadikahasan6/gx_AI.git "$TMP
 mkdir -p "$TMP/pages/dist"
 cp -f dist/* "$TMP/pages/dist/"
 # publish version for `gx_ai upgrade` checks
-VERSION=$(grep -oP 'pub const version = "\K[^"]+' src/main.zig | head -1)
+VERSION=$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon | head -n 1)
+[ -n "$VERSION" ] || { echo "error: could not read .version from build.zig.zon" >&2; exit 1; }
 printf '%s\n' "$VERSION" > "$TMP/pages/version"
 # keep the install page
 if [ -f "$TMP/pages/index.html" ]; then

@@ -130,33 +130,43 @@ pub const BpeTokenizer = struct {
     }
 
     pub fn save(self: *const BpeTokenizer, io: std.Io, path: []const u8) !void {
-        var file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
         defer file.close(io);
         var buffer: [4096]u8 = undefined;
         var fw = file.writer(io, &buffer);
-        const w = &fw.interface;
+        try self.saveToWriter(&fw.interface);
+        try fw.interface.flush();
+    }
+
+    pub fn saveToWriter(self: *const BpeTokenizer, w: *std.Io.Writer) !void {
+        if (self.merges.items.len > std.math.maxInt(u32)) return error.TooManyMerges;
         try w.writeAll("GXBPEv1\x00");
         try writeU32(w, @intCast(self.merges.items.len));
         for (self.merges.items) |m| {
             try writeU32(w, m.a);
             try writeU32(w, m.b);
         }
-        try w.flush();
     }
 
     pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !BpeTokenizer {
         const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024));
         defer allocator.free(data);
+        return loadFromBytes(allocator, data);
+    }
+
+    pub fn loadFromBytes(allocator: std.mem.Allocator, data: []const u8) !BpeTokenizer {
         if (data.len < 12 or !std.mem.eql(u8, data[0..8], "GXBPEv1\x00")) return error.InvalidFile;
         const count = std.mem.readInt(u32, data[8..12], .little);
+        if (256 + @as(usize, count) > std.math.maxInt(u16) + 1) return error.InvalidFile;
         var tok = try BpeTokenizer.init(allocator);
         errdefer tok.deinit();
         var off: usize = 12;
         for (0..count) |_| {
-            if (off + 8 > data.len) return error.InvalidFile;
+            const end = std.math.add(usize, off, 8) catch return error.InvalidFile;
+            if (end > data.len) return error.InvalidFile;
             const a = std.mem.readInt(u32, data[off..][0..4], .little);
             const b = std.mem.readInt(u32, data[off + 4 ..][0..4], .little);
-            off += 8;
+            off = end;
             if (a >= tok.vocab.items.len or b >= tok.vocab.items.len) return error.InvalidFile;
             const merged = try std.mem.concat(allocator, u8, &.{ tok.vocab.items[a], tok.vocab.items[b] });
             try tok.vocab.append(allocator, merged);
@@ -171,4 +181,33 @@ fn writeU32(w: *std.Io.Writer, v: u32) !void {
     var bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &bytes, v, .little);
     try w.writeAll(&bytes);
+}
+
+test "bpe train encode decode and serialization round trip" {
+    const allocator = std.testing.allocator;
+    var tok = try BpeTokenizer.init(allocator);
+    defer tok.deinit();
+    try tok.train("banana banana bandana banana", 262);
+    try std.testing.expect(tok.vocabSize() > 256);
+
+    const enc = try tok.encode(allocator, "banana");
+    defer allocator.free(enc);
+    try std.testing.expect(enc.len < "banana".len);
+
+    const dec = try tok.decode(allocator, enc);
+    defer allocator.free(dec);
+    try std.testing.expectEqualStrings("banana", dec);
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try tok.saveToWriter(&out.writer);
+
+    var loaded = try BpeTokenizer.loadFromBytes(allocator, out.written());
+    defer loaded.deinit();
+    try std.testing.expectEqual(tok.vocabSize(), loaded.vocabSize());
+    const dec2 = try loaded.decode(allocator, enc);
+    defer allocator.free(dec2);
+    try std.testing.expectEqualStrings("banana", dec2);
+
+    try std.testing.expectError(error.InvalidFile, BpeTokenizer.loadFromBytes(allocator, "bad"));
 }

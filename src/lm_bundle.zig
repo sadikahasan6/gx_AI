@@ -14,66 +14,117 @@ pub const Loaded = struct {
     }
 };
 
+pub fn isBundleBytes(data: []const u8) bool {
+    return data.len >= magic.len and std.mem.eql(u8, data[0..magic.len], magic);
+}
+
 pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, model: *const LanguageModel, tok: ?*const BpeTokenizer) !void {
-    // write parts to temp files then bundle
-    const tok_tmp = try std.fmt.allocPrint(allocator, "{s}.tok.tmp", .{path});
-    defer allocator.free(tok_tmp);
-    const model_tmp = try std.fmt.allocPrint(allocator, "{s}.model.tmp", .{path});
-    defer allocator.free(model_tmp);
+    return saveWithOptions(allocator, io, path, model, tok, false);
+}
 
-    var tok_bytes: []u8 = &.{};
-    if (tok) |t| {
-        try t.save(io, tok_tmp);
-        tok_bytes = try std.Io.Dir.cwd().readFileAlloc(io, tok_tmp, allocator, .limited(32 * 1024 * 1024));
-        std.Io.Dir.cwd().deleteFile(io, tok_tmp) catch {};
+pub fn saveCheckpoint(allocator: std.mem.Allocator, io: std.Io, path: []const u8, model: *const LanguageModel, tok: ?*const BpeTokenizer) !void {
+    return saveWithOptions(allocator, io, path, model, tok, true);
+}
+
+fn saveWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    model: *const LanguageModel,
+    tok: ?*const BpeTokenizer,
+    include_adam: bool,
+) !void {
+    var tok_out: std.Io.Writer.Allocating = .init(allocator);
+    defer tok_out.deinit();
+    if (tok) |t| try t.saveToWriter(&tok_out.writer);
+    const tok_bytes = tok_out.written();
+
+    var model_out: std.Io.Writer.Allocating = .init(allocator);
+    defer model_out.deinit();
+    try model.saveToWriter(&model_out.writer, include_adam);
+    const model_bytes = model_out.written();
+
+    if (tok_bytes.len > std.math.maxInt(u32) or model_bytes.len > std.math.maxInt(u32)) {
+        return error.BundleTooLarge;
     }
-    defer if (tok_bytes.len > 0) allocator.free(tok_bytes);
 
-    try model.save(io, model_tmp);
-    const model_bytes = try std.Io.Dir.cwd().readFileAlloc(io, model_tmp, allocator, .limited(256 * 1024 * 1024));
-    defer allocator.free(model_bytes);
-    std.Io.Dir.cwd().deleteFile(io, model_tmp) catch {};
+    // Write atomically via sibling temp file then rename.
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.saving", .{path});
+    defer allocator.free(tmp_path);
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
 
-    var file = try std.Io.Dir.cwd().createFile(io, path, .{});
-    defer file.close(io);
-    var buffer: [8192]u8 = undefined;
-    var fw = file.writer(io, &buffer);
-    const w = &fw.interface;
-    try w.writeAll(magic);
-    var hdr: [8]u8 = undefined;
-    std.mem.writeInt(u32, hdr[0..4], @intCast(tok_bytes.len), .little);
-    std.mem.writeInt(u32, hdr[4..8], @intCast(model_bytes.len), .little);
-    try w.writeAll(&hdr);
-    if (tok_bytes.len > 0) try w.writeAll(tok_bytes);
-    try w.writeAll(model_bytes);
-    try w.flush();
+    {
+        var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+        defer file.close(io);
+        var buffer: [8192]u8 = undefined;
+        var fw = file.writer(io, &buffer);
+        const w = &fw.interface;
+        try w.writeAll(magic);
+        var hdr: [8]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], @intCast(tok_bytes.len), .little);
+        std.mem.writeInt(u32, hdr[4..8], @intCast(model_bytes.len), .little);
+        try w.writeAll(&hdr);
+        if (tok_bytes.len > 0) try w.writeAll(tok_bytes);
+        try w.writeAll(model_bytes);
+        try w.flush();
+    }
+    try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io);
 }
 
 pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Loaded {
     const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024));
     defer allocator.free(data);
+    return loadFromBytes(allocator, data);
+}
+
+pub fn loadFromBytes(allocator: std.mem.Allocator, data: []const u8) !Loaded {
     if (data.len < magic.len + 8 or !std.mem.eql(u8, data[0..magic.len], magic)) return error.InvalidBundle;
     const tok_len: usize = std.mem.readInt(u32, data[magic.len..][0..4], .little);
     const model_len: usize = std.mem.readInt(u32, data[magic.len + 4 ..][0..4], .little);
     const off = magic.len + 8;
-    if (off + tok_len + model_len != data.len) return error.InvalidBundle;
-
-    // write parts to temp files to reuse existing loaders
-    const tok_tmp = try std.fmt.allocPrint(allocator, "{s}.tok.tmp.load", .{path});
-    defer allocator.free(tok_tmp);
-    const model_tmp = try std.fmt.allocPrint(allocator, "{s}.model.tmp.load", .{path});
-    defer allocator.free(model_tmp);
+    const tok_end = std.math.add(usize, off, tok_len) catch return error.InvalidBundle;
+    const model_end = std.math.add(usize, tok_end, model_len) catch return error.InvalidBundle;
+    if (model_end != data.len) return error.InvalidBundle;
 
     var tok: ?BpeTokenizer = null;
     if (tok_len > 0) {
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tok_tmp, .data = data[off .. off + tok_len] });
-        tok = try BpeTokenizer.load(allocator, io, tok_tmp);
-        std.Io.Dir.cwd().deleteFile(io, tok_tmp) catch {};
+        tok = try BpeTokenizer.loadFromBytes(allocator, data[off..tok_end]);
     }
     errdefer if (tok) |*t| t.deinit();
 
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = model_tmp, .data = data[off + tok_len .. off + tok_len + model_len] });
-    const model = try LanguageModel.load(allocator, io, model_tmp);
-    std.Io.Dir.cwd().deleteFile(io, model_tmp) catch {};
+    const model = try LanguageModel.loadFromBytes(allocator, data[tok_end..model_end]);
     return .{ .model = model, .tok = tok };
+}
+
+test "lm_bundle in-memory save/load round trip without temp files" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var prng = std.Random.DefaultPrng.init(99);
+    const cfg = @import("lm.zig").Config{
+        .vocab_size = 258,
+        .context_len = 4,
+        .embed_dim = 4,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 8,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    var tok = try BpeTokenizer.init(allocator);
+    defer tok.deinit();
+    try tok.train("hello hello world", 258);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const path = try std.fmt.allocPrint(allocator, "{s}/bundle.model", .{dir_buf[0..dir_len]});
+    defer allocator.free(path);
+
+    try saveCheckpoint(allocator, io, path, &model, &tok);
+    var loaded = try load(allocator, io, path);
+    defer loaded.deinit();
+    try std.testing.expectEqual(model.parameterCount(), loaded.model.parameterCount());
+    try std.testing.expect(loaded.tok != null);
+    try std.testing.expectEqual(tok.vocabSize(), loaded.tok.?.vocabSize());
 }

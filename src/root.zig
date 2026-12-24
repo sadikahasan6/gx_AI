@@ -7,6 +7,7 @@ pub const server = @import("server.zig");
 pub const train = @import("train.zig");
 pub const tokenizer = @import("tokenizer.zig");
 pub const bpe = @import("bpe.zig");
+pub const gx_bundle = @import("gx_bundle.zig");
 pub const lm_bundle = @import("lm_bundle.zig");
 pub const init_cmd = @import("init_cmd.zig");
 pub const lm = @import("lm.zig");
@@ -19,5 +20,8 @@ test {
     _ = @import("train.zig");
     _ = @import("tokenizer.zig");
     _ = @import("bpe.zig");
+    _ = @import("gx_bundle.zig");
+    _ = @import("lm_bundle.zig");
     _ = @import("lm.zig");
+    _ = @import("init_cmd.zig");
 }

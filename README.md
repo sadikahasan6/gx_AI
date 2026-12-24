@@ -1,35 +1,60 @@
 # gx_ai
 
-Small local AI server in Zig (CLI + web).
+Small local AI server in Zig (CLI + web) with zero external dependencies.
 
-It uses a **separate trained QA model file** (`.model`, binary) built from `src/facts.zig`.
+It uses compact binary `.model` files (sparse `gx_ai-qa-v4` for QA retrieval, `GXLMv2` `f32` for the optional transformer LM).
 
 ## Build
 
 ```sh
-zig build
+zig build -Doptimize=ReleaseFast
 ```
 
-## Train model (separate `.model` file)
+## Quick Start
 
 ```sh
-./zig-out/bin/gx_ai train --out asset/gx_ai-local.model
-```
+# Create .env, data/<name>.json, and models/
+./zig-out/bin/gx_ai init my_bot
 
-## Run server (CLI + web)
+# Train compact QA model (.json, .jsonl, .txt, or .csv supported)
+./zig-out/bin/gx_ai train --data data --out asset/gx_ai-local.model
 
-```sh
+# Run server (CLI + web UI)
 ./zig-out/bin/gx_ai serve --host 127.0.0.1 --port 8080 --model asset/gx_ai-local.model
 ```
 
 If `--model` is not given, `serve` tries `asset/gx_ai-local.model` by default. If the file is missing, it trains in memory.
 
+## Commands
+
+- `gx_ai init [name]` — create `.env`, sample `data/<name>.json`, and `models/`
+- `gx_ai train [--data <file-or-dir>] [--out <model.model>]` — train QA model from `.json`, `.jsonl`, `.txt`, or `.csv`
+- `gx_ai serve [--host IP] [--port PORT] [--model PATH] [--data DIR] [--lm-model PATH] [--lm-tok PATH] [--history PATH]` — start HTTP server & web chat UI
+- `gx_ai lm [options]` — train/run the scratch transformer LM (supports `--corpus`, `--bpe`, `--vocab`, `--steps`, `--accum`, `--threads`, `--schedule`, `--warmup`, `--save`, `--load`, `--compact`, `--save-every`)
+- `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model>` — merge QA, LM, and optional BPE tokenizer into one bundle
+- `gx_ai version` / `gx_ai upgrade` — print version (from `build.zig.zon`) or upgrade
+
+## `.env` Configuration
+
+- `GX_HOST` — bind address (default `127.0.0.1`)
+- `GX_PORT` — port (default `8080`)
+- `GX_MODEL_PATH` — path to `.model` file
+- `GX_MODEL_NAME` — display model name for `/v1/models`
+- `GX_DATA_DIR` — training data file/directory
+- `GX_LM_MODEL` / `GX_LM_TOK` — optional LM model and BPE tokenizer for hybrid mode
+- `GX_HISTORY_PATH` — chat history file/directory (default `history/chat.json`)
+- `GX_TOP_K` — retrieved facts context count (default `3`)
+- `GX_API_TOKEN` — optional Bearer token required on `/v1/*` routes
+- `GX_CORS_ORIGIN` — optional `Access-Control-Allow-Origin` header value
+
 ## Endpoints
 
 - `GET /` — web chat page
 - `GET /health` — health check
-- `GET /v1/models` — model list
+- `GET /v1/models` — OpenAI-compatible model list
 - `POST /v1/chat/completions` — OpenAI-compatible chat completion
+- `GET /v1/history`, `POST /v1/history/clear`, `POST /v1/history/delete-message` — chat history API
+- `GET /v1/sessions`, `POST /v1/sessions/new`, `POST /v1/sessions/open`, `POST /v1/sessions/delete` — session management API
 
 Example:
 

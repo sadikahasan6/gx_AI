@@ -1,4 +1,4 @@
-//! Local question-answer model used by the `gx_ai ask` and `gx_ai serve` commands.
+//! Local question-answer model used by the `gx_ai train` and `gx_ai serve` commands.
 //!
 //! The model learns which hand-written fact answers which question with plain
 //! gradient descent written in Zig.
@@ -271,26 +271,45 @@ pub const ModelBundle = struct {
     }
 };
 
-/// Save model + facts into one self-contained file (v3, f32 weights).
+/// Save model + facts into one compact self-contained file (v4, sparse f32 weights).
 pub fn saveBundle(self: *const Model, io: std.Io, path: []const u8, facts: []const Fact) !void {
-    if (self.class_count > std.math.maxInt(u32)) return error.ModelTooLarge;
-    if (facts.len != self.class_count) return error.FactCountMismatch;
-    var file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
     defer file.close(io);
     var buffer: [4096]u8 = undefined;
     var file_writer = file.writer(io, &buffer);
-    const w = &file_writer.interface;
+    try writeBundleTo(self, &file_writer.interface, facts);
+    try file_writer.interface.flush();
+}
+
+/// Write a compact v4 sparse bundle (only non-zero weights stored as (u16 idx, f32 val)).
+pub fn writeBundleTo(self: *const Model, w: *std.Io.Writer, facts: []const Fact) !void {
+    if (self.class_count > std.math.maxInt(u32)) return error.ModelTooLarge;
+    if (facts.len != self.class_count) return error.FactCountMismatch;
 
     var header: [save_header_len]u8 = @splat(0);
-    @memcpy(header[0..11], "gx_ai-qa-v3");
+    @memcpy(header[0..11], "gx_ai-qa-v4");
     std.mem.writeInt(u32, header[12..16], @intCast(self.class_count), .little);
     std.mem.writeInt(u32, header[16..20], @intCast(feature_count), .little);
     try w.writeAll(&header);
 
-    for (self.weights) |row| {
-        for (row) |value| try writeF32(w, @floatCast(value));
+    for (self.weights, self.bias) |row, bias_val| {
+        var nnz: u16 = 0;
+        for (row) |value| {
+            if (@as(f32, @floatCast(value)) != 0.0) nnz += 1;
+        }
+        var nnz_bytes: [2]u8 = undefined;
+        std.mem.writeInt(u16, &nnz_bytes, nnz, .little);
+        try w.writeAll(&nnz_bytes);
+        for (row, 0..) |value, idx| {
+            const v: f32 = @floatCast(value);
+            if (v == 0.0) continue;
+            var idx_bytes: [2]u8 = undefined;
+            std.mem.writeInt(u16, &idx_bytes, @intCast(idx), .little);
+            try w.writeAll(&idx_bytes);
+            try writeF32(w, v);
+        }
+        try writeF32(w, @floatCast(bias_val));
     }
-    for (self.bias) |value| try writeF32(w, @floatCast(value));
 
     for (facts) |f| {
         if (f.q.len > std.math.maxInt(u32) or f.a.len > std.math.maxInt(u32)) return error.FactTooLarge;
@@ -301,36 +320,72 @@ pub fn saveBundle(self: *const Model, io: std.Io, path: []const u8, facts: []con
         try w.writeAll(f.q);
         try w.writeAll(f.a);
     }
-    try w.flush();
 }
 
-/// Load a self-contained model bundle (v3 f32, v2 f64, v1 weights-only).
+/// Load a self-contained model bundle (v4 sparse f32, v3 f32, v2 f64, v1 weights-only).
 pub fn loadBundle(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !ModelBundle {
     const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_model_file_bytes));
     defer allocator.free(data);
+    return loadBundleFromBytes(allocator, data);
+}
+
+/// Load a self-contained model bundle directly from memory.
+pub fn loadBundleFromBytes(allocator: std.mem.Allocator, data: []const u8) !ModelBundle {
     if (data.len < save_header_len) return error.InvalidFile;
+    const is_v4 = std.mem.eql(u8, data[0..11], "gx_ai-qa-v4");
     const is_v3 = std.mem.eql(u8, data[0..11], "gx_ai-qa-v3");
     const is_v2 = std.mem.eql(u8, data[0..11], "gx_ai-qa-v2");
     const is_v1 = std.mem.eql(u8, data[0..save_tag.len], save_tag);
-    if (!is_v3 and !is_v2 and !is_v1) return error.InvalidFile;
+    if (!is_v4 and !is_v3 and !is_v2 and !is_v1) return error.InvalidFile;
 
     const class_count: usize = std.mem.readInt(u32, data[12..16], .little);
     const stored_features = std.mem.readInt(u32, data[16..20], .little);
     if (stored_features != feature_count or class_count == 0) return error.InvalidFile;
 
-    const model = try readWeightsFrom(allocator, data, class_count, is_v2 or is_v3, is_v1 or is_v2);
+    var offset: usize = save_header_len;
+
+    const model = if (is_v4) blk: {
+        const m = try Model.init(allocator, class_count);
+        errdefer {
+            allocator.free(m.weights);
+            allocator.free(m.bias);
+        }
+        for (0..class_count) |c| {
+            if (offset + 2 > data.len) return error.InvalidFile;
+            const nnz: usize = std.mem.readInt(u16, data[offset..][0..2], .little);
+            offset += 2;
+            if (nnz > feature_count) return error.InvalidFile;
+            const entries_bytes = std.math.mul(usize, nnz, 6) catch return error.InvalidFile;
+            const row_end = std.math.add(usize, offset, entries_bytes) catch return error.InvalidFile;
+            const bias_end = std.math.add(usize, row_end, @sizeOf(f32)) catch return error.InvalidFile;
+            if (bias_end > data.len) return error.InvalidFile;
+            for (0..nnz) |_| {
+                const idx: usize = std.mem.readInt(u16, data[offset..][0..2], .little);
+                offset += 2;
+                if (idx >= feature_count) return error.InvalidFile;
+                m.weights[c][idx] = readF32(data, &offset);
+            }
+            m.bias[c] = readF32(data, &offset);
+        }
+        break :blk m;
+    } else blk: {
+        const m = try readWeightsFrom(allocator, data, class_count, is_v2 or is_v3, is_v1 or is_v2);
+        errdefer {
+            allocator.free(m.weights);
+            allocator.free(m.bias);
+        }
+        if (is_v1) {
+            return .{ .model = m, .facts = try allocator.alloc(Fact, 0) };
+        }
+        const value_count = std.math.mul(usize, class_count, feature_count + 1) catch return error.InvalidFile;
+        const value_bytes = std.math.mul(usize, value_count, if (is_v3) @sizeOf(f32) else @sizeOf(f64)) catch return error.InvalidFile;
+        offset = std.math.add(usize, save_header_len, value_bytes) catch return error.InvalidFile;
+        break :blk m;
+    };
     errdefer {
         allocator.free(model.weights);
         allocator.free(model.bias);
     }
-
-    if (is_v1) {
-        return .{ .model = model, .facts = try allocator.alloc(Fact, 0) };
-    }
-
-    const value_count = std.math.mul(usize, class_count, feature_count + 1) catch return error.InvalidFile;
-    const value_bytes = std.math.mul(usize, value_count, if (is_v3) @sizeOf(f32) else @sizeOf(f64)) catch return error.InvalidFile;
-    var offset = std.math.add(usize, save_header_len, value_bytes) catch return error.InvalidFile;
 
     const facts = try allocator.alloc(Fact, class_count);
     var loaded: usize = 0;
@@ -339,15 +394,18 @@ pub fn loadBundle(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !M
         allocator.free(facts);
     }
     for (0..class_count) |idx| {
-        if (offset + 8 > data.len) return error.InvalidFile;
+        const len_end = std.math.add(usize, offset, 8) catch return error.InvalidFile;
+        if (len_end > data.len) return error.InvalidFile;
         const q_len: usize = std.mem.readInt(u32, data[offset..][0..4], .little);
         const a_len: usize = std.mem.readInt(u32, data[offset + 4 ..][0..4], .little);
-        offset += 8;
-        if (offset + q_len + a_len > data.len) return error.InvalidFile;
-        const q = try allocator.dupe(u8, data[offset .. offset + q_len]);
-        offset += q_len;
-        const a = try allocator.dupe(u8, data[offset .. offset + a_len]);
-        offset += a_len;
+        offset = len_end;
+        const q_end = std.math.add(usize, offset, q_len) catch return error.InvalidFile;
+        const a_end = std.math.add(usize, q_end, a_len) catch return error.InvalidFile;
+        if (a_end > data.len) return error.InvalidFile;
+        const q = try allocator.dupe(u8, data[offset..q_end]);
+        offset = q_end;
+        const a = try allocator.dupe(u8, data[offset..a_end]);
+        offset = a_end;
         facts[idx] = .{ .q = q, .a = a };
         loaded += 1;
     }
@@ -379,6 +437,8 @@ fn readFrom(allocator: std.mem.Allocator, data: []const u8) !Model {
     if (data.len < save_header_len) return error.InvalidFile;
     if (!std.mem.eql(u8, data[0..save_tag.len], save_tag)) return error.InvalidFile;
     const class_count: usize = std.mem.readInt(u32, data[12..16], .little);
+    const stored_features = std.mem.readInt(u32, data[16..20], .little);
+    if (stored_features != feature_count or class_count == 0) return error.InvalidFile;
     return readWeightsFrom(allocator, data, class_count, false, true);
 }
 
@@ -620,4 +680,126 @@ test "model save and load round trip" {
 
     try std.testing.expectError(error.InvalidFile, readFrom(std.testing.allocator, "bad"));
     try std.testing.expectError(error.InvalidFile, readFrom(std.testing.allocator, saved[0 .. saved.len - 1]));
+}
+
+test "qa v4 sparse bundle round trip is compact and exact" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const test_facts = [_]Fact{
+        .{ .q = "Why is the sky blue", .a = "Air scatters blue light more than red light." },
+        .{ .q = "What is gravity", .a = "Gravity pulls objects with mass toward each other." },
+    };
+    var model = try Model.init(std.testing.allocator, test_facts.len);
+    defer {
+        std.testing.allocator.free(model.weights);
+        std.testing.allocator.free(model.bias);
+    }
+    try model.train(std.testing.allocator, &test_facts);
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try writeBundleTo(&model, &out.writer, &test_facts);
+    const saved = out.written();
+    // Sparse v4 must be dramatically smaller than dense f64 (2 * 2048 * 8 = 32KB).
+    try std.testing.expect(saved.len < 2048);
+
+    var bundle = try loadBundleFromBytes(std.testing.allocator, saved);
+    defer bundle.deinit(std.testing.allocator);
+    try std.testing.expectEqual(test_facts.len, bundle.facts.len);
+    const got = try bundle.model.predict(arena, "What is gravity?");
+    try std.testing.expectEqualStrings(test_facts[1].a, bundle.facts[got.class].a);
+
+    try std.testing.expectError(error.InvalidFile, loadBundleFromBytes(std.testing.allocator, saved[0 .. saved.len - 1]));
+}
+
+/// Build an old dense QA file: v1 = f64 weights only, v2 = f64 weights + facts,
+/// v3 = f32 weights + facts.
+fn writeLegacyBundle(allocator: std.mem.Allocator, tag: []const u8, model: *const Model, use_f32: bool, facts: []const Fact) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    const w = &out.writer;
+    var header: [save_header_len]u8 = @splat(0);
+    @memcpy(header[0..tag.len], tag);
+    std.mem.writeInt(u32, header[12..16], @intCast(model.class_count), .little);
+    std.mem.writeInt(u32, header[16..20], @intCast(feature_count), .little);
+    try w.writeAll(&header);
+    if (use_f32) {
+        for (model.weights) |row| {
+            for (row) |value| try writeF32(w, @floatCast(value));
+        }
+        for (model.bias) |value| try writeF32(w, @floatCast(value));
+    } else {
+        for (model.weights) |row| {
+            for (row) |value| try writeF64(w, value);
+        }
+        for (model.bias) |value| try writeF64(w, value);
+    }
+    for (facts) |f| {
+        var lens: [8]u8 = undefined;
+        std.mem.writeInt(u32, lens[0..4], @intCast(f.q.len), .little);
+        std.mem.writeInt(u32, lens[4..8], @intCast(f.a.len), .little);
+        try w.writeAll(&lens);
+        try w.writeAll(f.q);
+        try w.writeAll(f.a);
+    }
+    return try out.toOwnedSlice();
+}
+
+test "qa v1, v2, and v3 bundles load weights and facts" {
+    const allocator = std.testing.allocator;
+    const legacy_facts = [_]Fact{
+        .{ .q = "Why is the sky blue", .a = "Air scatters blue light." },
+        .{ .q = "What is gravity", .a = "Gravity pulls objects with mass." },
+    };
+    var model = try Model.init(allocator, legacy_facts.len);
+    defer {
+        allocator.free(model.weights);
+        allocator.free(model.bias);
+    }
+    // Values chosen so f32 and f64 store them exactly.
+    model.weights[0][7] = 0.5;
+    model.weights[1][100] = -0.25;
+    model.bias[0] = 0.125;
+    model.bias[1] = -0.5;
+
+    const v1 = try writeLegacyBundle(allocator, "gx_ai-qa-v1", &model, false, &.{});
+    defer allocator.free(v1);
+    const v2 = try writeLegacyBundle(allocator, "gx_ai-qa-v2", &model, false, &legacy_facts);
+    defer allocator.free(v2);
+    const v3 = try writeLegacyBundle(allocator, "gx_ai-qa-v3", &model, true, &legacy_facts);
+    defer allocator.free(v3);
+
+    var b1 = try loadBundleFromBytes(allocator, v1);
+    defer b1.deinit(allocator);
+    try std.testing.expectEqual(model.class_count, b1.model.class_count);
+    try std.testing.expectEqual(@as(usize, 0), b1.facts.len);
+    try std.testing.expectEqual(@as(f64, 0.5), b1.model.weights[0][7]);
+    try std.testing.expectEqual(@as(f64, -0.25), b1.model.weights[1][100]);
+    try std.testing.expectEqual(@as(f64, 0.0), b1.model.weights[0][8]);
+    try std.testing.expectEqual(@as(f64, 0.125), b1.model.bias[0]);
+    try std.testing.expectEqual(@as(f64, -0.5), b1.model.bias[1]);
+
+    const with_facts = [_][]const u8{ v2, v3 };
+    for (with_facts) |bytes| {
+        var b = try loadBundleFromBytes(allocator, bytes);
+        defer b.deinit(allocator);
+        try std.testing.expectEqual(model.class_count, b.model.class_count);
+        try std.testing.expectEqual(legacy_facts.len, b.facts.len);
+        for (legacy_facts, 0..) |f, i| {
+            try std.testing.expectEqualStrings(f.q, b.facts[i].q);
+            try std.testing.expectEqualStrings(f.a, b.facts[i].a);
+        }
+        try std.testing.expectEqual(@as(f64, 0.5), b.model.weights[0][7]);
+        try std.testing.expectEqual(@as(f64, -0.25), b.model.weights[1][100]);
+        try std.testing.expectEqual(@as(f64, 0.125), b.model.bias[0]);
+        try std.testing.expectEqual(@as(f64, 0.0), b.model.weights[1][7]);
+        const ranked = try b.model.rank(allocator, "Why is the sky blue?");
+        defer allocator.free(ranked);
+        try std.testing.expectEqual(@as(usize, 2), ranked.len);
+    }
+
+    // Short files must fail cleanly.
+    try std.testing.expectError(error.InvalidFile, loadBundleFromBytes(allocator, v1[0 .. v1.len - 1]));
+    try std.testing.expectError(error.InvalidFile, loadBundleFromBytes(allocator, v2[0 .. v2.len - 1]));
+    try std.testing.expectError(error.InvalidFile, loadBundleFromBytes(allocator, v3[0 .. v3.len - 1]));
 }

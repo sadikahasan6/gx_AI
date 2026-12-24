@@ -4,8 +4,26 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     const io = init.io;
 
     var name: []const u8 = "gx_ai";
-    if (args.len > 0 and args[0].len > 0) {
-        name = args[0];
+    if (args.len > 0) {
+        const first = args[0];
+        if (std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h")) {
+            std.Io.File.stdout().writeStreamingAll(io,
+                \\Usage: gx_ai init [name]
+                \\
+                \\Creates .env, data/<name>.json, README.md, and models/.
+                \\
+            ) catch {};
+            return;
+        }
+        if (std.mem.startsWith(u8, first, "-")) {
+            std.debug.print("Unknown argument: {s}\nUsage: gx_ai init [name]\n", .{first});
+            return error.UnknownArgument;
+        }
+        if (args.len > 1) {
+            std.debug.print("Too many arguments.\nUsage: gx_ai init [name]\n", .{});
+            return error.TooManyArguments;
+        }
+        if (first.len > 0) name = first;
     } else {
         std.debug.print("Model name (default: gx_ai): ", .{});
         if (try readLine(allocator, io)) |line| {
@@ -19,6 +37,8 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     for (name, 0..) |c, i| {
         safe[i] = if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_') c else '-';
     }
+    // Display name must be safe inside one .env line and in the README title.
+    const display_name = try sanitizeDisplayName(allocator, name);
 
     try std.Io.Dir.cwd().createDirPath(io, "data");
     try std.Io.Dir.cwd().createDirPath(io, "models");
@@ -31,7 +51,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\GX_DATA_DIR=data
         \\GX_MODEL_PATH=models/{s}.model
         \\
-    , .{ name, safe });
+    , .{ display_name, safe });
     try writeFileIfMissing(io, ".env", env_content);
 
     // sample data file
@@ -78,7 +98,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\
         \\Then retrain with the command above.
         \\
-    , .{ name, safe, safe });
+    , .{ display_name, safe, safe });
     try writeFileIfMissing(io, "README.md", readme);
 
     std.debug.print("Initialized gx_ai project.\n", .{});
@@ -89,12 +109,40 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     std.debug.print("\nNext:\n  gx_ai train --data data --out models/{s}.model\n  gx_ai serve --model models/{s}.model\n", .{ safe, safe });
 }
 
+/// Make a name safe for one `.env` line and text files: control characters
+/// and characters with special meaning in `.env` become `-`.
+fn sanitizeDisplayName(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    for (name) |c| {
+        const ok = c >= 0x20 and c < 0x7f and c != '#' and c != '=' and c != '"' and c != '\'';
+        try out.append(allocator, if (ok) c else '-');
+    }
+    const trimmed = std.mem.trim(u8, out.items, " \t\r\n");
+    const limited = if (trimmed.len > 64) trimmed[0..64] else trimmed;
+    if (limited.len == 0) return try allocator.dupe(u8, "gx_ai");
+    return try allocator.dupe(u8, limited);
+}
+
 fn writeFileIfMissing(io: std.Io, path: []const u8, content: []const u8) !void {
     std.Io.Dir.cwd().access(io, path, .{}) catch {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = content });
         return;
     };
     std.debug.print("  (skip existing {s})\n", .{path});
+}
+
+test "display name is safe for .env lines" {
+    const a = std.testing.allocator;
+    const n = try sanitizeDisplayName(a, "My Bot\nGX_API_TOKEN=evil#1");
+    defer a.free(n);
+    try std.testing.expectEqualStrings("My Bot-GX_API_TOKEN-evil-1", n);
+    const quoted = try sanitizeDisplayName(a, "a\"b'c");
+    defer a.free(quoted);
+    try std.testing.expectEqualStrings("a-b-c", quoted);
+    const empty = try sanitizeDisplayName(a, "   ");
+    defer a.free(empty);
+    try std.testing.expectEqualStrings("gx_ai", empty);
 }
 
 fn readLine(allocator: std.mem.Allocator, io: std.Io) !?[]u8 {

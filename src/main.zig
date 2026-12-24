@@ -1,22 +1,40 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const gx_ai = @import("gx_ai");
 const server = gx_ai.server;
 const train = gx_ai.train;
 const init_cmd = gx_ai.init_cmd;
 const lm_cmd = gx_ai.lm_cmd;
 
-pub const version = "0.0.5";
+pub const version = build_options.version;
 const install_sh_url = "https://codeberg.org/sadikahasan6/gx_AI/raw/branch/main/install.sh";
 const install_ps1_url = "https://codeberg.org/sadikahasan6/gx_AI/raw/branch/main/install.ps1";
 const version_url = "https://sadikahasan6.codeberg.page/gx_ai/version";
 
 pub fn main(init: std.process.Init) !void {
+    runMain(init) catch |err| switch (err) {
+        // Argument/input errors: command already printed a message.
+        error.UnknownCommand,
+        error.UnknownArgument,
+        error.InvalidArgument,
+        error.InvalidValue,
+        error.InvalidPort,
+        error.MissingValue,
+        error.TooManyArguments,
+        error.NoFacts,
+        error.CorpusTooSmall,
+        => std.process.exit(2),
+        else => return err,
+    };
+}
+
+fn runMain(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
 
     if (args.len < 2) {
-        printUsage();
+        printUsage(init.io);
         return;
     }
 
@@ -33,16 +51,17 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "merge")) {
         return server.runMerge(init, allocator, rest);
     } else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
-        std.debug.print("gx_ai {s}\n", .{version});
+        const line = try std.fmt.allocPrint(allocator, "gx_ai {s}\n", .{version});
+        try std.Io.File.stdout().writeStreamingAll(init.io, line);
         return;
     } else if (std.mem.eql(u8, cmd, "upgrade") or std.mem.eql(u8, cmd, "update")) {
         return runUpgrade(init, allocator);
     } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
-        printUsage();
+        printUsage(init.io);
         return;
     } else {
         std.debug.print("Unknown command: {s}\n\n", .{cmd});
-        printUsage();
+        printUsageErr();
         return error.UnknownCommand;
     }
 }
@@ -114,21 +133,30 @@ fn fetchLatestVersion(init: std.process.Init, allocator: std.mem.Allocator) ![]u
     return result.stdout;
 }
 
-fn printUsage() void {
-    std.debug.print(
-        \\gx_ai - local AI server (CLI + web)
-        \\
-        \\Usage:
-        \\  gx_ai init [name]                         Create .env + data/<name>.json + models/
-        \\  gx_ai train [--data data] [--out models/name.model]
-        \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--model models/name.model]
-        \\  gx_ai lm [--corpus file] [--steps N]      Train/run tiny transformer LM (experimental)
-        \\  gx_ai version
-        \\  gx_ai upgrade
-        \\
-        \\Notes:
-        \\  - The trained model is a separate .model file (binary).
-        \\  - Train first, then serve. If no model file is given/found, serve trains in memory.
-        \\
-    , .{});
+const usage_text =
+    \\gx_ai - local AI server (CLI + web)
+    \\
+    \\Usage:
+    \\  gx_ai init [name]                         Create .env, data/<name>.json, and models/
+    \\  gx_ai train [--data path] [--out path]    Train compact QA model (.json/.jsonl/.txt/.csv)
+    \\  gx_ai serve [options]                     Start HTTP server and web chat UI
+    \\  gx_ai lm [options]                        Train/run transformer LM (experimental)
+    \\  gx_ai merge [options] --out path          Bundle QA, LM, and optional BPE tokenizer
+    \\  gx_ai version                             Print version (also --version / -v)
+    \\  gx_ai upgrade                             Upgrade to the latest release
+    \\  gx_ai help                                Show this help (also --help / -h)
+    \\
+    \\Notes:
+    \\  - Run `gx_ai <command> --help` for command-specific options.
+    \\  - Flags accept both `--flag value` and `--flag=value`.
+    \\  - If no model file is given/found, `serve` trains in memory.
+    \\
+;
+
+fn printUsage(io: std.Io) void {
+    std.Io.File.stdout().writeStreamingAll(io, usage_text) catch {};
+}
+
+fn printUsageErr() void {
+    std.debug.print("{s}", .{usage_text});
 }

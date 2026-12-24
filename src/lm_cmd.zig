@@ -58,6 +58,7 @@ const Options = struct {
     grad_clip: f64 = 1.0,
     schedule: Schedule = .cosine,
     warmup: usize = 0, // 0 = 5% of steps
+    compact: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -69,8 +70,11 @@ pub fn main(init: std.process.Init) !void {
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
     const io = init.io;
     const opts = parseArgs(args) catch |err| {
-        if (err == error.Help) return;
-        printUsage();
+        if (err == error.Help) {
+            std.Io.File.stdout().writeStreamingAll(io, usage_text) catch {};
+            return;
+        }
+        // parseArgs already printed a specific message for arg/value errors.
         return err;
     };
 
@@ -92,17 +96,20 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     // Load bundle if --load points to a bundle, or --bundle given for loading.
     const bundle_load_path = opts.load_path orelse opts.bundle_path;
     if (bundle_load_path) |bp| {
-        if (lm_bundle.load(allocator, io, bp)) |bundle| {
-            loaded_model = bundle.model;
-            bpe = bundle.tok;
-            std.debug.print("Loaded LM bundle from {s} ({d} parameters, vocab {d})\n", .{
-                bp,
-                loaded_model.?.parameterCount(),
-                if (bpe) |*t| t.vocabSize() else ByteTokenizer.vocab_size,
-            });
-        } else |_| {
-            // not a bundle; fall back below
-        }
+        if (std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(256 * 1024 * 1024))) |raw| {
+            defer allocator.free(raw);
+            if (lm_bundle.isBundleBytes(raw)) {
+                const bundle = try lm_bundle.loadFromBytes(allocator, raw);
+                loaded_model = bundle.model;
+                bpe = bundle.tok;
+                std.debug.print("Loaded LM bundle from {s} ({d} parameters, vocab {d}, step {d})\n", .{
+                    bp,
+                    loaded_model.?.parameterCount(),
+                    if (bpe) |*t| t.vocabSize() else ByteTokenizer.vocab_size,
+                    loaded_model.?.step_count,
+                });
+            }
+        } else |_| {}
     }
 
     if (bpe == null) {
@@ -155,7 +162,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         try ByteTokenizer.encode(allocator, corpus);
     defer allocator.free(tokens);
 
-    var final_step: usize = 0;
+    var final_step: usize = model.step_count;
     if (should_train) {
         const block = model.config.context_len;
         if (tokens.len <= block) {
@@ -163,12 +170,16 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             return error.CorpusTooSmall;
         }
 
-        var start_step: usize = 0;
-        if (opts.load_path orelse opts.bundle_path) |resume_path| {
-            if (readProgressStep(allocator, io, resume_path)) |st| {
-                start_step = st;
-                std.debug.print("Resuming from step {d} (target {d}).\n", .{ st, opts.steps });
+        var start_step: usize = model.step_count;
+        if (start_step == 0) {
+            if (opts.load_path orelse opts.bundle_path) |resume_path| {
+                if (readProgressStep(allocator, io, resume_path)) |st| {
+                    start_step = st;
+                    std.debug.print("Resuming from step {d} (target {d}).\n", .{ st, opts.steps });
+                }
             }
+        } else {
+            std.debug.print("Resuming from step {d} (target {d}, optimizer state restored).\n", .{ start_step, opts.steps });
         }
         final_step = start_step;
 
@@ -192,7 +203,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
                     const start = rng.uintLessThan(usize, max_start + 1);
                     loss_sum += try model.accumulateStep(tokens[start .. start + block], tokens[start + 1 .. start + block + 1]);
                 }
-                model.finishBatch(opts.grad_clip);
+                model.finishBatchScaled(opts.grad_clip, accum);
                 const loss = loss_sum / @as(f64, @floatFromInt(accum));
                 final_step = step + 1;
                 if (step == start_step or (step + 1) % 100 == 0 or step + 1 == opts.steps) {
@@ -201,7 +212,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
                 if (opts.save_every > 0 and (step + 1) % opts.save_every == 0) {
                     const cp = opts.bundle_path orelse opts.save_path;
                     if (cp) |p| {
-                        try lm_bundle.save(allocator, io, p, &model, if (bpe) |*t| t else null);
+                        try lm_bundle.saveCheckpoint(allocator, io, p, &model, if (bpe) |*t| t else null);
                         writeProgressStep(allocator, io, p, step + 1);
                         std.debug.print("  checkpoint saved to {s} (step {d})\n", .{ p, step + 1 });
                     }
@@ -210,14 +221,23 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         }
     } else {
         std.debug.print("Skipping training (loaded model, no --corpus given).\n", .{});
+        if (final_step == 0) {
+            if (opts.load_path orelse opts.bundle_path) |resume_path| {
+                final_step = readProgressStep(allocator, io, resume_path) orelse 0;
+            }
+        }
     }
 
-    // Save as a single .model bundle by default.
+    // Save as a single .model bundle by default (compact inference format when --compact is set).
     const out_path = opts.bundle_path orelse opts.save_path;
     if (out_path) |path| {
-        try lm_bundle.save(allocator, io, path, &model, if (bpe) |*t| t else null);
+        if (opts.compact or !should_train) {
+            try lm_bundle.save(allocator, io, path, &model, if (bpe) |*t| t else null);
+        } else {
+            try lm_bundle.saveCheckpoint(allocator, io, path, &model, if (bpe) |*t| t else null);
+        }
         if (should_train) writeProgressStep(allocator, io, path, final_step);
-        std.debug.print("Saved model to {s} (step {d})\n", .{ path, final_step });
+        std.debug.print("Saved model to {s} (step {d}{s})\n", .{ path, final_step, if (opts.compact or !should_train) ", compact f32" else ", checkpoint w/ Adam" });
     }
     // Optional: also save separate tokenizer if explicitly requested.
     if (opts.tok_path) |tp| {
@@ -242,114 +262,103 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     std.debug.print("\nPrompt: {s}\n---\n{s}\n", .{ opts.prompt, generated });
 }
 
+fn flagValue(args: []const []const u8, i: *usize, inline_val: ?[]const u8, name: []const u8) ![]const u8 {
+    if (inline_val) |v| return v;
+    i.* += 1;
+    if (i.* >= args.len) {
+        std.debug.print("Missing value for {s}.\n", .{name});
+        return error.MissingValue;
+    }
+    return args[i.*];
+}
+
+fn parseUsizeFlag(args: []const []const u8, i: *usize, inline_val: ?[]const u8, name: []const u8) !usize {
+    const raw = try flagValue(args, i, inline_val, name);
+    return std.fmt.parseInt(usize, raw, 10) catch {
+        std.debug.print("Invalid integer for {s}: {s}\n", .{ name, raw });
+        return error.InvalidValue;
+    };
+}
+
+fn parseFloatFlag(args: []const []const u8, i: *usize, inline_val: ?[]const u8, name: []const u8) !f64 {
+    const raw = try flagValue(args, i, inline_val, name);
+    return std.fmt.parseFloat(f64, raw) catch {
+        std.debug.print("Invalid number for {s}: {s}\n", .{ name, raw });
+        return error.InvalidValue;
+    };
+}
+
 fn parseArgs(args: []const []const u8) !Options {
     var opts = Options{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        const arg = args[i];
+        const raw = args[i];
+        const eq = std.mem.indexOfScalar(u8, raw, '=');
+        const arg = if (eq) |idx| raw[0..idx] else raw;
+        const val: ?[]const u8 = if (eq) |idx| raw[idx + 1 ..] else null;
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            printUsage();
             return error.Help;
         } else if (std.mem.eql(u8, arg, "--corpus")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.corpus_path = args[i];
-        } else if (std.mem.eql(u8, arg, "--save") or std.mem.eql(u8, arg, "--out")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.save_path = args[i];
+            opts.corpus_path = try flagValue(args, &i, val, "--corpus");
+        } else if (std.mem.eql(u8, arg, "--save") or std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o")) {
+            opts.save_path = try flagValue(args, &i, val, "--save");
         } else if (std.mem.eql(u8, arg, "--load")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.load_path = args[i];
+            opts.load_path = try flagValue(args, &i, val, "--load");
         } else if (std.mem.eql(u8, arg, "--tok")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.tok_path = args[i];
+            opts.tok_path = try flagValue(args, &i, val, "--tok");
         } else if (std.mem.eql(u8, arg, "--bpe")) {
             opts.use_bpe = true;
         } else if (std.mem.eql(u8, arg, "--vocab")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.vocab_size = try std.fmt.parseInt(usize, args[i], 10);
+            opts.vocab_size = try parseUsizeFlag(args, &i, val, "--vocab");
         } else if (std.mem.eql(u8, arg, "--save-every")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.save_every = try std.fmt.parseInt(usize, args[i], 10);
+            opts.save_every = try parseUsizeFlag(args, &i, val, "--save-every");
         } else if (std.mem.eql(u8, arg, "--bundle")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.bundle_path = args[i];
+            opts.bundle_path = try flagValue(args, &i, val, "--bundle");
         } else if (std.mem.eql(u8, arg, "--prompt")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.prompt = args[i];
+            opts.prompt = try flagValue(args, &i, val, "--prompt");
         } else if (std.mem.eql(u8, arg, "--steps")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.steps = try std.fmt.parseInt(usize, args[i], 10);
+            opts.steps = try parseUsizeFlag(args, &i, val, "--steps");
         } else if (std.mem.eql(u8, arg, "--gen")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.gen = try std.fmt.parseInt(usize, args[i], 10);
+            opts.gen = try parseUsizeFlag(args, &i, val, "--gen");
         } else if (std.mem.eql(u8, arg, "--temp")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.temperature = try std.fmt.parseFloat(f64, args[i]);
+            opts.temperature = try parseFloatFlag(args, &i, val, "--temp");
         } else if (std.mem.eql(u8, arg, "--context")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.context_len = try std.fmt.parseInt(usize, args[i], 10);
+            opts.context_len = try parseUsizeFlag(args, &i, val, "--context");
         } else if (std.mem.eql(u8, arg, "--embed")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.embed_dim = try std.fmt.parseInt(usize, args[i], 10);
+            opts.embed_dim = try parseUsizeFlag(args, &i, val, "--embed");
         } else if (std.mem.eql(u8, arg, "--heads")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.n_heads = try std.fmt.parseInt(usize, args[i], 10);
+            opts.n_heads = try parseUsizeFlag(args, &i, val, "--heads");
         } else if (std.mem.eql(u8, arg, "--layers")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.n_layers = try std.fmt.parseInt(usize, args[i], 10);
+            opts.n_layers = try parseUsizeFlag(args, &i, val, "--layers");
         } else if (std.mem.eql(u8, arg, "--mlp")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.mlp_dim = try std.fmt.parseInt(usize, args[i], 10);
+            opts.mlp_dim = try parseUsizeFlag(args, &i, val, "--mlp");
         } else if (std.mem.eql(u8, arg, "--lr")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.learning_rate = try std.fmt.parseFloat(f64, args[i]);
+            opts.learning_rate = try parseFloatFlag(args, &i, val, "--lr");
             opts.lr_given = true;
         } else if (std.mem.eql(u8, arg, "--threads")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.threads = try std.fmt.parseInt(usize, args[i], 10);
+            opts.threads = try parseUsizeFlag(args, &i, val, "--threads");
         } else if (std.mem.eql(u8, arg, "--accum")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.accum = try std.fmt.parseInt(usize, args[i], 10);
+            opts.accum = try parseUsizeFlag(args, &i, val, "--accum");
         } else if (std.mem.eql(u8, arg, "--grad-clip")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.grad_clip = try std.fmt.parseFloat(f64, args[i]);
+            opts.grad_clip = try parseFloatFlag(args, &i, val, "--grad-clip");
         } else if (std.mem.eql(u8, arg, "--schedule")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.schedule = if (std.mem.eql(u8, args[i], "constant"))
+            const s = try flagValue(args, &i, val, "--schedule");
+            opts.schedule = if (std.mem.eql(u8, s, "constant"))
                 .constant
-            else if (std.mem.eql(u8, args[i], "linear"))
+            else if (std.mem.eql(u8, s, "linear"))
                 .linear
-            else if (std.mem.eql(u8, args[i], "cosine"))
+            else if (std.mem.eql(u8, s, "cosine"))
                 .cosine
-            else
+            else {
+                std.debug.print("Invalid schedule: {s} (use cosine, linear, or constant)\n", .{s});
                 return error.InvalidValue;
+            };
         } else if (std.mem.eql(u8, arg, "--warmup")) {
-            i += 1;
-            if (i >= args.len) return error.MissingValue;
-            opts.warmup = try std.fmt.parseInt(usize, args[i], 10);
+            opts.warmup = try parseUsizeFlag(args, &i, val, "--warmup");
+        } else if (std.mem.eql(u8, arg, "--compact")) {
+            opts.compact = true;
         } else {
-            std.debug.print("Unknown argument: {s}\n", .{arg});
+            std.debug.print("Unknown argument: {s}\n", .{raw});
             return error.UnknownArgument;
         }
     }
@@ -426,36 +435,42 @@ fn loadCorpus(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 
     }
 }
 
+const usage_text =
+    \\Usage: gx_ai lm [options]
+    \\
+    \\Options:
+    \\  --corpus <path>   Train on a UTF-8 text file or dir (default: built-in sample)
+    \\  --save <path>     Save trained model bundle (also --out / -o / --bundle)
+    \\  --load <path>     Load a saved model bundle or raw LM file
+    \\  --tok <path>      Load/save a separate BPE tokenizer file
+    \\  --bpe             Train a BPE tokenizer on the corpus
+    \\  --vocab <n>       BPE vocabulary size (default: 512)
+    \\  --compact         Save inference-only f32 weights (omit Adam state)
+    \\  --prompt <text>   Prompt to generate from (default: "Hello")
+    \\  --steps <n>       Training steps (default: 600)
+    \\  --gen <n>         Bytes/tokens to generate (default: 120)
+    \\  --temp <x>        Sampling temperature, 0=greedy (default: 0.8)
+    \\  --context <n>     Context length for a new model (default: 32)
+    \\  --embed <n>       Embedding size for a new model (default: 48)
+    \\  --heads <n>       Attention heads for a new model (default: 4)
+    \\  --layers <n>      Transformer layers for a new model (default: 2)
+    \\  --mlp <n>         MLP hidden size for a new model (default: 96)
+    \\  --lr <x>          Learning rate for a new model (default: 0.01)
+    \\  --threads <n>     Worker threads for training (default: one per CPU)
+    \\  --accum <n>       Micro-batches per update (default: 1)
+    \\  --grad-clip <x>   Gradient clipping norm, 0 disables (default: 1.0)
+    \\  --schedule <s>    LR schedule: cosine, linear, constant (default: cosine)
+    \\  --warmup <n>      Warmup steps (default: 5% of steps)
+    \\  --save-every <n>  Save a checkpoint every n steps
+    \\  --help, -h        Show this help
+    \\
+    \\Examples:
+    \\  gx_ai lm
+    \\  gx_ai lm --corpus notes.txt --bpe --steps 3000 --save lm.model
+    \\  gx_ai lm --load lm.model --prompt "Science is" --gen 160
+    \\
+;
+
 fn printUsage() void {
-    std.debug.print(
-        \\Usage: zig build lm -Doptimize=ReleaseFast -- [options]
-        \\
-        \\Options:
-        \\  --corpus <path>   Train on a UTF-8 text file (default: built-in sample)
-        \\  --save <path>     Save trained model to a binary file
-        \\  --load <path>     Load a saved model instead of creating a new one
-        \\  --prompt <text>   Prompt to generate from (default: "Hello")
-        \\  --steps <n>       Training steps (default: 600)
-        \\  --gen <n>         Bytes/tokens to generate (default: 120)
-        \\  --temp <x>        Sampling temperature, 0=greedy (default: 0.8)
-        \\  --context <n>     Context length for a new model (default: 32)
-        \\  --embed <n>       Embedding size for a new model (default: 48)
-        \\  --heads <n>       Attention heads for a new model (default: 4)
-        \\  --layers <n>      Transformer layers for a new model (default: 2)
-        \\  --mlp <n>         MLP hidden size for a new model (default: 96)
-        \\  --lr <x>          Learning rate for a new model (default: 0.01)
-        \\  --threads <n>     Worker threads for training (default: one per CPU)
-        \\  --accum <n>       Micro-batches per update (default: 1)
-        \\  --grad-clip <x>   Gradient clipping norm, 0 disables (default: 1.0)
-        \\  --schedule <s>    LR schedule: cosine, linear, constant (default: cosine)
-        \\  --warmup <n>      Warmup steps (default: 5% of steps)
-        \\  --save-every <n>  Save a checkpoint every n steps
-        \\  --help            Show this help
-        \\
-        \\Examples:
-        \\  zig build lm -Doptimize=ReleaseFast
-        \\  zig build lm -Doptimize=ReleaseFast -- --corpus notes.txt --steps 3000 --save lm.bin
-        \\  zig build lm -Doptimize=ReleaseFast -- --load lm.bin --prompt "Science is" --gen 160
-        \\
-    , .{});
+    std.debug.print("{s}", .{usage_text});
 }

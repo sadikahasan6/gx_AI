@@ -34,7 +34,13 @@ for t in "${targets[@]}"; do
     windows-*)
       cp zig-out/bin/${APP}.exe "$pkg/${APP}.exe"
       [ -f asset/gx_ai-local.model ] && cp asset/gx_ai-local.model "$pkg/gx_ai-local.model"
-      (cd "$DIST" && python3 -m zipfile -c "${APP}-${name}.zip" "pkg-${name}")
+      (cd "$pkg" && python3 -c 'import os, sys, zipfile
+out = sys.argv[1]
+with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for name in sorted(os.listdir(".")):
+        if os.path.isfile(name):
+            zf.write(name, arcname=name)
+' "../${APP}-${name}.zip")
       ;;
     *)
       cp zig-out/bin/${APP} "$pkg/${APP}"
