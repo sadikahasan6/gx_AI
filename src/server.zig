@@ -78,7 +78,7 @@ const LmBackend = struct {
 
 const max_concurrent_connections: usize = 64;
 /// A connection is closed when its request has not finished in this time.
-const connection_lifetime_ns: i96 = 15 * 1_000_000_000;
+const connection_lifetime_ns: i96 = 300 * 1_000_000_000;
 const reaper_interval_ns: i96 = 500 * 1_000_000;
 var active_connections = std.atomic.Value(usize).init(0);
 var history_mutex: std.Io.Mutex = .init;
@@ -2242,7 +2242,7 @@ const chat_page =
     \\  if (!doc || !doc.documentElement) return null;
     \\  if (doc.getElementsByTagName('parsererror').length) return null;
     \\  const root = doc.documentElement;
-    \\  if (root.localName !== 'svg' || (root.namespaceURI !== SVG_NS && root.namespaceURI !== null)) return null;
+    \\  if (root.localName !== 'svg' || root.namespaceURI !== SVG_NS) return null;
     \\  const prefix = 'gxsvg' + (++svgSeq) + '-';
     \\  let count = 0, drawable = 0, failed = false;
     \\  const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
@@ -2252,7 +2252,7 @@ const chat_page =
     \\    if (node.nodeType !== 1) return null;
     \\    if (depth > 16 || ++count > 400){ failed = true; return null; }
     \\    const name = node.localName;
-    \\    if ((node.namespaceURI !== SVG_NS && node.namespaceURI !== null) || !has(SVG_TAGS, name)) return null;
+    \\    if (node.namespaceURI !== SVG_NS || !has(SVG_TAGS, name)) return null;
     \\    if (has(SVG_DRAW, name)) drawable++;
     \\    const el = document.createElementNS(SVG_NS, name);
     \\    for (const attr of Array.from(node.attributes || [])){

@@ -471,6 +471,4 @@ const usage_text =
     \\
 ;
 
-fn printUsage() void {
-    std.debug.print("{s}", .{usage_text});
-}
+
