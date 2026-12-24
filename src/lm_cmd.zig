@@ -39,6 +39,7 @@ const Options = struct {
     load_path: ?[]const u8 = null,
     tok_path: ?[]const u8 = null,
     bundle_path: ?[]const u8 = null,
+    export_ternary_path: ?[]const u8 = null,
     prompt: []const u8 = "Hello",
     steps: usize = 600,
     gen: usize = 120,
@@ -153,6 +154,12 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     };
     defer model.deinit();
     if (loaded_model != null and opts.lr_given) model.config.learning_rate = opts.learning_rate;
+
+    if (opts.export_ternary_path) |tp| {
+        try model.saveTernary(io, tp);
+        std.debug.print("Exported ternary model to {s} (1.58-bit weights)\n", .{tp});
+        return;
+    }
 
     const should_train = opts.load_path == null or opts.corpus_path != null;
 
@@ -302,6 +309,8 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.corpus_path = try flagValue(args, &i, val, "--corpus");
         } else if (std.mem.eql(u8, arg, "--save") or std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o")) {
             opts.save_path = try flagValue(args, &i, val, "--save");
+        } else if (std.mem.eql(u8, arg, "--export-ternary")) {
+            opts.export_ternary_path = try flagValue(args, &i, val, "--export-ternary");
         } else if (std.mem.eql(u8, arg, "--load")) {
             opts.load_path = try flagValue(args, &i, val, "--load");
         } else if (std.mem.eql(u8, arg, "--tok")) {
