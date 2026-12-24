@@ -1619,17 +1619,40 @@ fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
                 const acc = acc_buf[0..ctx.out_dim];
                 @memset(acc, 0);
                 // Integer accumulation over outputs (contiguous). Ternary weight => add/sub/skip.
+                // Vectorized (SSE/AVX-friendly) with scalar tail.
+                const V = 8;
+                const Vi32 = @Vector(V, i32);
                 for (0..ctx.in_dim) |i| {
                     const xqi: i32 = xq[i];
                     if (xqi == 0) continue;
                     const base = i * ctx.out_dim;
                     const row_w = w_i8[base .. base + ctx.out_dim];
+                    var o: usize = 0;
                     if (xqi == 1) {
-                        for (acc, row_w) |*a, wi| { a.* += @as(i32, wi); }
+                        while (o + V <= ctx.out_dim) : (o += V) {
+                            var av: Vi32 = acc[o..][0..V].*;
+                            const w8: @Vector(V, i8) = row_w[o..][0..V].*;
+                            av += @as(Vi32, @intCast(w8));
+                            acc[o..][0..V].* = av;
+                        }
+                        while (o < ctx.out_dim) : (o += 1) acc[o] += @as(i32, row_w[o]);
                     } else if (xqi == -1) {
-                        for (acc, row_w) |*a, wi| { a.* -= @as(i32, wi); }
+                        while (o + V <= ctx.out_dim) : (o += V) {
+                            var av: Vi32 = acc[o..][0..V].*;
+                            const w8: @Vector(V, i8) = row_w[o..][0..V].*;
+                            av -= @as(Vi32, @intCast(w8));
+                            acc[o..][0..V].* = av;
+                        }
+                        while (o < ctx.out_dim) : (o += 1) acc[o] -= @as(i32, row_w[o]);
                     } else {
-                        for (acc, row_w) |*a, wi| { a.* += @as(i32, wi) * xqi; }
+                        const xqv: Vi32 = @splat(xqi);
+                        while (o + V <= ctx.out_dim) : (o += V) {
+                            var av: Vi32 = acc[o..][0..V].*;
+                            const w8: @Vector(V, i8) = row_w[o..][0..V].*;
+                            av += @as(Vi32, @intCast(w8)) * xqv;
+                            acc[o..][0..V].* = av;
+                        }
+                        while (o < ctx.out_dim) : (o += 1) acc[o] += @as(i32, row_w[o]) * xqi;
                     }
                 }
                 const combined = scale_x * scale_w;
