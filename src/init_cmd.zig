@@ -66,11 +66,11 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     const data_path = try std.fmt.allocPrint(allocator, "data/{s}.json", .{safe});
     try writeFileIfMissing(io, data_path, sample);
 
-    // README with train/run commands
+    // README with the train, check, run, env, and optional LM steps
     const readme = try std.fmt.allocPrint(allocator,
         \\# {s}
         \\
-        \\Local gx_ai project.
+        \\Local gx_ai project. The commands below use `gx_ai`. If it is not installed, use `./zig-out/bin/gx_ai` from the gx_ai source folder.
         \\
         \\## Train
         \\
@@ -78,27 +78,64 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\gx_ai train --data data --out models/{s}.model
         \\```
         \\
+        \\`data` can be one file or a folder. Supported formats:
+        \\
+        \\- `.json`: `[{{"q": "...", "a": "..."}}]` or `{{"facts": [...]}}`
+        \\- `.jsonl`: one `{{"q": "...", "a": "..."}}` per line
+        \\- `.txt`: `Q: ...` / `A: ...` blocks, or `question => answer` lines
+        \\- `.csv`: `question,answer` (header optional)
+        \\
+        \\Empty questions and answers are skipped. Repeated facts are removed.
+        \\
+        \\Check the output:
+        \\
+        \\- `Parsed N facts from M file(s) (K skipped)` shows how many facts were read.
+        \\- `Training accuracy: X/Y` should be close to Y/Y.
+        \\- `Saved model to models/{s}.model` means the model was written.
+        \\- `No training facts found` (exit code 2) means `data` has no valid facts.
+        \\
+        \\After you change the data, run the train command again.
+        \\
         \\## Run
         \\
         \\```sh
         \\gx_ai serve --model models/{s}.model
         \\```
         \\
-        \\The web UI is served at the host/port configured in `.env` (default http://127.0.0.1:8080).
+        \\You can also run `gx_ai serve` alone: `.env` sets `GX_MODEL_PATH`, `GX_DATA_DIR`, and `GX_MODEL_NAME`.
         \\
-        \\## Add your own data
+        \\Open http://127.0.0.1:8080 and ask a question from your data. Or test with curl:
         \\
-        \\Put JSON files in `data/` (many files are allowed):
-        \\
-        \\```json
-        \\[
-        \\  {{"q": "Your question", "a": "Your answer"}}
-        \\]
+        \\```sh
+        \\curl http://127.0.0.1:8080/v1/chat/completions \
+        \\  -H "Content-Type: application/json" \
+        \\  -d '{{"messages":[{{"role":"user","content":"Hello"}}]}}'
         \\```
         \\
-        \\Then retrain with the command above.
+        \\## `.env`
         \\
-    , .{ display_name, safe, safe });
+        \\- `GX_HOST` — bind address (default `127.0.0.1`)
+        \\- `GX_PORT` — port (default `8080`)
+        \\- `GX_MODEL_PATH` — trained `.model` file
+        \\- `GX_MODEL_NAME` — name shown in the UI and API
+        \\- `GX_DATA_DIR` — data file or folder
+        \\- `GX_LM_MODEL`, `GX_LM_TOK` — optional LM model and tokenizer for hybrid mode
+        \\- `GX_HISTORY_PATH` — chat history file (default `history/chat.json`)
+        \\- `GX_TOP_K` — facts used per answer (default `3`)
+        \\- `GX_API_TOKEN` — optional Bearer token for `/v1/*` routes
+        \\- `GX_CORS_ORIGIN` — optional CORS origin
+        \\
+        \\## Optional: language model (LM)
+        \\
+        \\```sh
+        \\gx_ai lm --corpus notes.txt --bpe --steps 2000 --save models/lm.model
+        \\gx_ai merge --qa models/{s}.model --lm models/lm.model --out models/{s}-hybrid.model
+        \\gx_ai serve --model models/{s}-hybrid.model
+        \\```
+        \\
+        \\`--corpus` is a UTF-8 text file or a folder of `.txt`/`.md` files. `--bpe` trains a tokenizer on the corpus and stores it in the LM file. `merge` puts the QA model and LM in one file (add `--tok <file>` for a separate tokenizer). Without merge, run `gx_ai serve --lm-model models/lm.model` or set `GX_LM_MODEL`.
+        \\
+    , .{ display_name, safe, safe, safe, safe, safe, safe });
     try writeFileIfMissing(io, "README.md", readme);
 
     std.debug.print("Initialized gx_ai project.\n", .{});

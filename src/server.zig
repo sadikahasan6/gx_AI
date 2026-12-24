@@ -298,13 +298,18 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         }
 
         if (b.lm.len > 0) {
-            var lm_model = try LanguageModel.loadFromBytes(allocator, b.lm);
-            var bpe_tok: ?BpeTokenizer = null;
+            // The LM section may be an LM bundle (with its tokenizer inside)
+            // from `lm --save`, or a raw LM file.
+            var lm_loaded: lm_bundle.Loaded = if (lm_bundle.loadFromBytes(allocator, b.lm)) |loaded| loaded else |_| blk: {
+                const lm_model = try LanguageModel.loadFromBytes(allocator, b.lm);
+                break :blk .{ .model = lm_model, .tok = null };
+            };
             if (b.tok.len > 0) {
-                bpe_tok = try BpeTokenizer.loadFromBytes(allocator, b.tok);
+                if (lm_loaded.tok) |*old_tok| old_tok.deinit();
+                lm_loaded.tok = try BpeTokenizer.loadFromBytes(allocator, b.tok);
             }
-            std.debug.print("Loaded LM from combined model ({d} params). Hybrid mode enabled.\n", .{lm_model.parameterCount()});
-            lm_backend = .{ .model = lm_model, .bpe = bpe_tok };
+            std.debug.print("Loaded LM from combined model ({d} params). Hybrid mode enabled.\n", .{lm_loaded.model.parameterCount()});
+            lm_backend = .{ .model = lm_loaded.model, .bpe = lm_loaded.tok };
         }
     } else |_| {}
 
