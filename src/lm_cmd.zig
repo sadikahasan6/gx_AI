@@ -98,7 +98,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     // Load bundle if --load points to a bundle, or --bundle given for loading.
     const bundle_load_path = opts.load_path orelse opts.bundle_path;
     if (bundle_load_path) |bp| {
-        if (std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(256 * 1024 * 1024))) |raw| {
+        if (std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(1024 * 1024 * 1024))) |raw| {
             defer allocator.free(raw);
             if (lm_bundle.isBundleBytes(raw)) {
                 const bundle = try lm_bundle.loadFromBytes(allocator, raw);

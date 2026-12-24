@@ -72,7 +72,7 @@ fn saveWithOptions(
 }
 
 pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Loaded {
-    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024));
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024 * 1024));
     defer allocator.free(data);
     return loadFromBytes(allocator, data);
 }

@@ -346,7 +346,7 @@ fn paramStorageForIndex(index: usize, cfg: Config) struct { kind: ParamStorage, 
         else => .{ .kind = .f32_full, .out_dim = 0 },
     };
 }
-const max_model_file_bytes = 256 * 1024 * 1024;
+const max_model_file_bytes = 1024 * 1024 * 1024;
 
 /// A small decoder-only transformer language model.
 pub const LanguageModel = struct {
