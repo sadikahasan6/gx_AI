@@ -42,7 +42,7 @@ pub const BpeTokenizer = struct {
         for (text) |b| try ids.append(self.allocator, b);
 
         while (self.vocab.items.len < max_vocab) {
-            const pair = mostFrequentPair(ids.items) orelse break;
+            const pair = try mostFrequentPair(self.allocator, ids.items) orelse break;
             const new_id: u32 = @intCast(self.vocab.items.len);
             try self.merges.append(self.allocator, .{ .a = pair.a, .b = pair.b });
 
@@ -66,28 +66,27 @@ pub const BpeTokenizer = struct {
         }
     }
 
-    fn mostFrequentPair(ids: []const u32) ?Merge {
-        // small/simple O(n*m) scan; fine for toy corpora
-        var best_a: u32 = 0;
-        var best_b: u32 = 0;
-        var best_count: usize = 0;
+    fn mostFrequentPair(allocator: std.mem.Allocator, ids: []const u32) !?Merge {
+        // O(n) pair counting with a hash map (was O(n^2), unusable on large corpora).
+        var counts = std.AutoHashMap(Merge, usize).init(allocator);
+        defer counts.deinit();
         var i: usize = 0;
         while (i + 1 < ids.len) : (i += 1) {
-            const a = ids[i];
-            const b = ids[i + 1];
-            var count: usize = 0;
-            var j: usize = 0;
-            while (j + 1 < ids.len) : (j += 1) {
-                if (ids[j] == a and ids[j + 1] == b) count += 1;
-            }
-            if (count > best_count) {
-                best_count = count;
-                best_a = a;
-                best_b = b;
+            const pair = Merge{ .a = ids[i], .b = ids[i + 1] };
+            const gop = try counts.getOrPut(pair);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += 1;
+        }
+        var best: ?Merge = null;
+        var best_count: usize = 1;
+        var it = counts.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* > best_count) {
+                best_count = entry.value_ptr.*;
+                best = entry.key_ptr.*;
             }
         }
-        if (best_count < 2) return null;
-        return .{ .a = best_a, .b = best_b };
+        return best;
     }
 
     pub fn encode(self: *const BpeTokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u16 {
