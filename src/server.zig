@@ -19,6 +19,7 @@ const LanguageModel = @import("lm.zig").LanguageModel;
 const lm_bundle = @import("lm_bundle.zig");
 const gx_bundle = @import("gx_bundle.zig");
 const train = @import("train.zig");
+const skills = @import("skills.zig");
 const default_facts = @import("facts.zig").facts;
 
 pub const default_host = "127.0.0.1";
@@ -508,6 +509,43 @@ fn ensureDir(io: std.Io, dir: []const u8) void {
     std.Io.Dir.cwd().createDirPath(io, dir) catch {};
 }
 
+fn profileNamePathAlloc(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/profile_name.txt", .{dir});
+}
+
+fn saveUserName(io: std.Io, history_path: ?[]const u8, name: []const u8) void {
+    const dir = historyDir(history_path);
+    var buf: [256]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}/profile_name.txt", .{dir}) catch return;
+    writeFile(io, dir, path, name) catch {};
+}
+
+fn loadUserName(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8) ?[]const u8 {
+    const dir = historyDir(history_path);
+    const path = profileNamePathAlloc(allocator, dir) catch return null;
+    const data = readFileMaybe(allocator, io, path) orelse return null;
+    const name = std.mem.trim(u8, data, " \t\r\n");
+    if (name.len == 0) return null;
+    return name;
+}
+
+/// Deterministic answers that make gx_ai feel smarter without the LM:
+/// remembering the user's name and solving simple arithmetic.
+fn handleSkill(arena: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, question: []const u8) !?[]const u8 {
+    if (skills.extractName(question)) |name| {
+        saveUserName(io, history_path, name);
+        return try std.fmt.allocPrint(arena, "Got it, {s}. I will remember your name.", .{name});
+    }
+    if (skills.isNameQuestion(question)) {
+        if (loadUserName(arena, io, history_path)) |name| {
+            return try std.fmt.allocPrint(arena, "Your name is {s}.", .{name});
+        }
+        return try arena.dupe(u8, "I don't know your name yet. Say \"my name is ...\" and I will remember it.");
+    }
+    if (try skills.arithmeticAnswer(arena, question)) |result| return result;
+    return null;
+}
+
 fn sessionFileAlloc(allocator: std.mem.Allocator, dir: []const u8, id: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/sessions/{s}.json", .{ dir, id });
 }
@@ -820,6 +858,11 @@ fn buildLmPrompt(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]cons
     // Only the web chat page uses stored history. API callers get a prompt
     // built from their own question and the retrieved facts only.
     if (include_history) {
+        if (loadUserName(allocator, io, history_path)) |name| {
+            try out.appendSlice(allocator, "The user's name is ");
+            try out.appendSlice(allocator, name);
+            try out.appendSlice(allocator, ".\n");
+        }
         const dir = historyDir(history_path);
         const id = currentSessionId(allocator, io, dir) catch return question;
         const msgs = loadHistoryById(allocator, io, dir, id) catch return question;
@@ -1058,7 +1101,8 @@ fn handleRequest(
         var lm_new_tokens: usize = 0;
         const retrieved = state.answerer.retrieve(arena, chat.question, state.top_k) catch null;
         defer if (retrieved) |r| arena.free(r);
-        const qa_answer = try state.answerer.tryAnswer(arena, chat.question);
+        const skill_answer = handleSkill(arena, io, state.history_path, chat.question) catch null;
+        const qa_answer: ?[]const u8 = if (skill_answer) |s| s else try state.answerer.tryAnswer(arena, chat.question);
         if (qa_answer) |a| {
             answer = a;
         } else if (state.lm) |lm| {

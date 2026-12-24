@@ -12,6 +12,7 @@ pub const lm_bundle = @import("lm_bundle.zig");
 pub const init_cmd = @import("init_cmd.zig");
 pub const lm = @import("lm.zig");
 pub const lm_cmd = @import("lm_cmd.zig");
+pub const skills = @import("skills.zig");
 
 test {
     _ = @import("qa.zig");
@@ -24,4 +25,5 @@ test {
     _ = @import("lm_bundle.zig");
     _ = @import("lm.zig");
     _ = @import("init_cmd.zig");
+    _ = @import("skills.zig");
 }
