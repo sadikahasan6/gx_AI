@@ -84,6 +84,62 @@ const reaper_interval_ns: i96 = 500 * 1_000_000;
 var active_connections = std.atomic.Value(usize).init(0);
 var history_mutex: std.Io.Mutex = .init;
 
+const CacheValue = struct { answer: []u8, json: []u8 };
+var answer_cache: std.StringHashMapUnmanaged(CacheValue) = .empty;
+var answer_cache_mutex: std.Io.Mutex = .init;
+const max_cache_entries: usize = 512;
+
+fn normalizeQuestion(buf: []u8, question: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, question, " \t\r\n");
+    const n = @min(trimmed.len, buf.len);
+    for (trimmed[0..n], 0..) |c, i| buf[i] = std.ascii.toLower(c);
+    return buf[0..n];
+}
+
+fn cacheGet(allocator: std.mem.Allocator, io: std.Io, question: []const u8) ?struct { answer: []const u8, json: []const u8 } {
+    var key_buf: [512]u8 = undefined;
+    const key = normalizeQuestion(&key_buf, question);
+    if (key.len == 0) return null;
+    answer_cache_mutex.lock(io) catch return null;
+    defer answer_cache_mutex.unlock(io);
+    const v = answer_cache.get(key) orelse return null;
+    const answer = allocator.dupe(u8, v.answer) catch return null;
+    const json = allocator.dupe(u8, v.json) catch return null;
+    return .{ .answer = answer, .json = json };
+}
+
+fn cachePut(io: std.Io, question: []const u8, answer: []const u8, json: []const u8) void {
+    var key_buf: [512]u8 = undefined;
+    const key = normalizeQuestion(&key_buf, question);
+    if (key.len == 0 or key.len > key_buf.len) return;
+    answer_cache_mutex.lock(io) catch return;
+    defer answer_cache_mutex.unlock(io);
+    const gpa = std.heap.page_allocator;
+    if (answer_cache.getPtr(key)) |existing| {
+        gpa.free(existing.json);
+        existing.json = gpa.dupe(u8, json) catch return;
+        gpa.free(existing.answer);
+        existing.answer = gpa.dupe(u8, answer) catch return;
+        return;
+    }
+    if (answer_cache.count() >= max_cache_entries) return; // simple bounded cache
+    const owned_key = gpa.dupe(u8, key) catch return;
+    const owned_answer = gpa.dupe(u8, answer) catch {
+        gpa.free(owned_key);
+        return;
+    };
+    const owned_json = gpa.dupe(u8, json) catch {
+        gpa.free(owned_answer);
+        gpa.free(owned_key);
+        return;
+    };
+    answer_cache.put(gpa, owned_key, .{ .answer = owned_answer, .json = owned_json }) catch {
+        gpa.free(owned_json);
+        gpa.free(owned_answer);
+        gpa.free(owned_key);
+    };
+}
+
 const ConnectionSlot = struct {
     stream: std.Io.net.Stream,
     deadline_ns: i96,
@@ -1099,46 +1155,61 @@ fn handleRequest(
         var answer: []const u8 = fallback_answer;
         var used_lm = false;
         var lm_new_tokens: usize = 0;
-        const retrieved = state.answerer.retrieve(arena, chat.question, state.top_k) catch null;
-        defer if (retrieved) |r| arena.free(r);
+        var cacheable = false;
+
+        // Fast path: deterministic skills (name memory, arithmetic) need no retrieval/LM.
         const skill_answer = handleSkill(arena, io, state.history_path, chat.question) catch null;
-        const qa_answer: ?[]const u8 = if (skill_answer) |s| s else try state.answerer.tryAnswer(arena, chat.question);
-        if (qa_answer) |a| {
+        if (skill_answer) |a| {
             answer = a;
-        } else if (state.lm) |lm| {
-            var facts_ctx: std.ArrayList(u8) = .empty;
-            if (retrieved) |r| {
-                for (r) |item| {
-                    if (item.class >= state.answerer.facts.len) continue;
-                    const f = state.answerer.facts[item.class];
-                    // skip facts whose answer is already in the context
-                    if (std.mem.indexOf(u8, facts_ctx.items, f.a) != null) continue;
-                    try facts_ctx.appendSlice(arena, "- Q: ");
-                    try facts_ctx.appendSlice(arena, f.q);
-                    try facts_ctx.appendSlice(arena, "\n  A: ");
-                    try facts_ctx.appendSlice(arena, f.a);
-                    try facts_ctx.appendSlice(arena, "\n");
-                }
-            }
-            const prompt = if (from_ui) blk: {
-                history_mutex.lock(io) catch break :blk chat.question;
-                defer history_mutex.unlock(io);
-                break :blk buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items, true) catch chat.question;
-            } else buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items, false) catch chat.question;
-            if (lm.generate(io, arena, prompt)) |reply| {
-                answer = reply.text;
-                lm_new_tokens = reply.new_tokens;
-                used_lm = true;
-            } else |_| {
-                // grounded fallback: if LM fails, return the best retrieved fact
+            // Don't cache name-related answers (name can change); arithmetic is instant anyway.
+        } else if (cacheGet(arena, io, chat.question)) |cached| {
+            // Instant repeat for a previously answered deterministic/QA question.
+            if (from_ui) appendHistory(state, io, chat.question, cached.answer);
+            try respond(request, .ok, "application/json", cached.json, &.{});
+            return;
+        } else {
+            // Single retrieval pass (classifier + lexical) for LM grounding.
+            const retrieved = state.answerer.retrieve(arena, chat.question, state.top_k) catch null;
+            defer if (retrieved) |r| arena.free(r);
+            const qa_answer = try state.answerer.tryAnswer(arena, chat.question);
+            if (qa_answer) |a| {
+                answer = a;
+                cacheable = true;
+            } else if (state.lm) |lm| {
+                var facts_ctx: std.ArrayList(u8) = .empty;
                 if (retrieved) |r| {
-                    if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len) answer = state.answerer.facts[r[0].class].a;
+                    for (r) |item| {
+                        if (item.class >= state.answerer.facts.len) continue;
+                        const f = state.answerer.facts[item.class];
+                        // skip facts whose answer is already in the context
+                        if (std.mem.indexOf(u8, facts_ctx.items, f.a) != null) continue;
+                        try facts_ctx.appendSlice(arena, "- Q: ");
+                        try facts_ctx.appendSlice(arena, f.q);
+                        try facts_ctx.appendSlice(arena, "\n  A: ");
+                        try facts_ctx.appendSlice(arena, f.a);
+                        try facts_ctx.appendSlice(arena, "\n");
+                    }
                 }
-            }
-        } else if (retrieved) |r| {
-            // no LM: prefer the best retrieved fact over the generic fallback
-            if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len and qa.hasKnownWord(state.answerer.facts, chat.question)) {
-                answer = state.answerer.facts[r[0].class].a;
+                const prompt = if (from_ui) blk: {
+                    history_mutex.lock(io) catch break :blk chat.question;
+                    defer history_mutex.unlock(io);
+                    break :blk buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items, true) catch chat.question;
+                } else buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items, false) catch chat.question;
+                if (lm.generate(io, arena, prompt)) |reply| {
+                    answer = reply.text;
+                    lm_new_tokens = reply.new_tokens;
+                    used_lm = true;
+                } else |_| {
+                    // grounded fallback: if LM fails, return the best retrieved fact
+                    if (retrieved) |r| {
+                        if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len) answer = state.answerer.facts[r[0].class].a;
+                    }
+                }
+            } else if (retrieved) |r| {
+                // no LM: prefer the best retrieved fact over the generic fallback
+                if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len and qa.hasKnownWord(state.answerer.facts, chat.question)) {
+                    answer = state.answerer.facts[r[0].class].a;
+                }
             }
         }
         const answer_ns = started.raw.untilNow(io, .awake).toNanoseconds();
@@ -1147,6 +1218,7 @@ fn handleRequest(
         const model_label = if (used_lm) "gx_ai-lm" else if (std.mem.eql(u8, chat.model, model_name)) state.model_name else chat.model;
         if (from_ui) appendHistory(state, io, chat.question, answer);
         const json = try buildChatResponse(arena, model_label, answer, prompt_tokens, completion_tokens, answer_ns);
+        if (cacheable) cachePut(io, chat.question, answer, json);
         try respond(request, .ok, "application/json", json, &.{});
         return;
     }
