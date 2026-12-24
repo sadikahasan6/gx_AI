@@ -390,7 +390,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     defer listener.deinit(io);
 
     std.debug.print("gx_ai server listening on http://{s}:{d}\n", .{ host, port });
-    std.debug.print("Endpoints: GET /, GET /health, GET /v1/models, POST /v1/chat/completions\n", .{});
+    std.debug.print("Endpoints: GET /, GET /health, GET /v1/models, GET /v1/history, GET /v1/sessions, POST /v1/chat/completions\n", .{});
     std.debug.print("Press Ctrl+C to stop.\n", .{});
 
     if (std.Thread.spawn(.{}, idleConnectionReaper, .{io})) |reaper| {
@@ -493,8 +493,9 @@ const ChatMsg = struct { role: []const u8, content: []const u8 };
 
 fn historyDir(path: ?[]const u8) []const u8 {
     const p = path orelse "history/chat.json";
-    // if path points to a .json file, use its parent dir
-    if (std.mem.endsWith(u8, p, ".json")) return std.fs.path.dirname(p) orelse "history";
+    // If path points to a .json file, use its parent dir. A relative file name
+    // with no parent (for example "chat.json") uses the current directory.
+    if (std.mem.endsWith(u8, p, ".json")) return std.fs.path.dirname(p) orelse ".";
     return p;
 }
 
@@ -1413,10 +1414,17 @@ const serve_usage =
     \\  --help, -h          Show this help
     \\
     \\Endpoints:
-    \\  GET  /                       Web chat page
-    \\  GET  /health                 Health check
-    \\  GET  /v1/models              OpenAI-compatible model list
-    \\  POST /v1/chat/completions    OpenAI-compatible chat answers
+    \\  GET  /                           Web chat page
+    \\  GET  /health                     Health check
+    \\  GET  /v1/models                  OpenAI-compatible model list
+    \\  POST /v1/chat/completions        OpenAI-compatible chat answers
+    \\  GET  /v1/history                 Web chat history of the current session
+    \\  POST /v1/history/clear           Clear the current web chat
+    \\  POST /v1/history/delete-message  Delete one message from the current chat
+    \\  GET  /v1/sessions                List web chat sessions
+    \\  POST /v1/sessions/new            Start a new web chat session
+    \\  POST /v1/sessions/open           Open a saved session
+    \\  POST /v1/sessions/delete         Delete a session
     \\
     \\Examples:
     \\  gx_ai train --out asset/gx_ai-local.model
@@ -2659,7 +2667,8 @@ test "session helpers store, list, open, and delete sessions" {
     // History folder names.
     try std.testing.expectEqualStrings("history", historyDir(null));
     try std.testing.expectEqualStrings("history", historyDir("history/chat.json"));
-    try std.testing.expectEqualStrings("history", historyDir("chat.json"));
+    try std.testing.expectEqualStrings(".", historyDir("chat.json"));
+    try std.testing.expectEqualStrings(".", historyDir("./chat.json"));
     try std.testing.expectEqualStrings("saved/chats", historyDir("saved/chats"));
 
     const id_a = try makeSessionId(a, io);
@@ -2703,4 +2712,198 @@ test "session helpers store, list, open, and delete sessions" {
     try std.testing.expectEqual(@as(usize, 1), index.len);
     try std.testing.expectEqualStrings(id_b, index[0].id);
     try std.testing.expectEqualStrings("Second chat", index[0].title);
+}
+
+/// Send one raw HTTP request to a test listener and return the raw response.
+/// The response is allocated with `alloc`.
+fn testHttpRequest(
+    io: std.Io,
+    listener: *std.Io.net.Server,
+    state: *const ServerState,
+    addr: *const std.Io.net.IpAddress,
+    alloc: std.mem.Allocator,
+    request: []const u8,
+) ![]u8 {
+    var client = try addr.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    {
+        var wbuf: [4096]u8 = undefined;
+        var cw = client.writer(io, &wbuf);
+        try cw.interface.writeAll(request);
+        try cw.interface.flush();
+    }
+    const server_stream = try listener.accept(io);
+    handleConnection(io, server_stream, std.heap.page_allocator, state) catch |err| {
+        std.debug.print("test handler error: {s}\n", .{@errorName(err)});
+    };
+    server_stream.close(io);
+    var rbuf: [8192]u8 = undefined;
+    var cr = client.reader(io, &rbuf);
+    return try cr.interface.allocRemaining(alloc, .limited(64 * 1024));
+}
+
+fn testGetHistoryBody(
+    io: std.Io,
+    listener: *std.Io.net.Server,
+    state: *const ServerState,
+    addr: *const std.Io.net.IpAddress,
+    alloc: std.mem.Allocator,
+    host: []const u8,
+) ![]const u8 {
+    const req = try std.fmt.allocPrint(alloc, "GET /v1/history HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host});
+    const resp = try testHttpRequest(io, listener, state, addr, alloc, req);
+    try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200"));
+    const sep = std.mem.indexOf(u8, resp, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+    return resp[sep + 4 ..];
+}
+
+test "server request handling: bearer auth, cross-origin POST, and X-GX-UI history" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const hist_path = try std.fmt.allocPrint(a, "{s}/chat.json", .{dir_buf[0..dir_len]});
+
+    const test_facts = [_]qa.Fact{
+        .{ .q = "Why is the sky blue", .a = "Air scatters blue light more than red light." },
+        .{ .q = "What is gravity", .a = "Gravity pulls objects with mass toward each other." },
+    };
+    var answerer = try Answerer.init(a, &test_facts);
+    const state = ServerState{ .answerer = &answerer, .history_path = hist_path, .model_name = model_name, .top_k = 3 };
+
+    const old_token = api_token;
+    const old_cors = cors_origin;
+    defer {
+        api_token = old_token;
+        cors_origin = old_cors;
+    }
+
+    const localhost = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try localhost.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const host = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{port});
+
+    // ---- 1. Bearer token auth on /v1 routes ----
+    api_token = "secret-token";
+    cors_origin = null;
+
+    // /health stays open without a token.
+    const health_req = try std.fmt.allocPrint(a, "GET /health HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host});
+    const health_resp = try testHttpRequest(io, &listener, &state, &addr, a, health_req);
+    try std.testing.expect(std.mem.startsWith(u8, health_resp, "HTTP/1.1 200"));
+
+    // /v1 without a token is rejected.
+    const models_no_auth = try std.fmt.allocPrint(a, "GET /v1/models HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host});
+    const r_no_auth = try testHttpRequest(io, &listener, &state, &addr, a, models_no_auth);
+    try std.testing.expect(std.mem.startsWith(u8, r_no_auth, "HTTP/1.1 401"));
+
+    // /v1 with a wrong token is rejected.
+    const models_bad = try std.fmt.allocPrint(a, "GET /v1/models HTTP/1.1\r\nHost: {s}\r\nAuthorization: Bearer wrong-token\r\nConnection: close\r\n\r\n", .{host});
+    const r_bad = try testHttpRequest(io, &listener, &state, &addr, a, models_bad);
+    try std.testing.expect(std.mem.startsWith(u8, r_bad, "HTTP/1.1 401"));
+
+    // /v1 with the right token is allowed.
+    const models_ok = try std.fmt.allocPrint(a, "GET /v1/models HTTP/1.1\r\nHost: {s}\r\nAuthorization: Bearer secret-token\r\nConnection: close\r\n\r\n", .{host});
+    const r_ok = try testHttpRequest(io, &listener, &state, &addr, a, models_ok);
+    try std.testing.expect(std.mem.startsWith(u8, r_ok, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, r_ok, "\"id\":\"gx_ai-local\"") != null);
+
+    // Header names are case-insensitive.
+    const models_lower = try std.fmt.allocPrint(a, "GET /v1/models HTTP/1.1\r\nHost: {s}\r\nauthorization: Bearer secret-token\r\nConnection: close\r\n\r\n", .{host});
+    const r_lower = try testHttpRequest(io, &listener, &state, &addr, a, models_lower);
+    try std.testing.expect(std.mem.startsWith(u8, r_lower, "HTTP/1.1 200"));
+
+    // POST routes under /v1 also need the token.
+    const clear_no_auth = try std.fmt.allocPrint(a, "POST /v1/history/clear HTTP/1.1\r\nHost: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{host});
+    const r_clear_no_auth = try testHttpRequest(io, &listener, &state, &addr, a, clear_no_auth);
+    try std.testing.expect(std.mem.startsWith(u8, r_clear_no_auth, "HTTP/1.1 401"));
+
+    // OPTIONS preflight skips the token check.
+    const opts_req = try std.fmt.allocPrint(a, "OPTIONS /v1/models HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host});
+    const r_opts = try testHttpRequest(io, &listener, &state, &addr, a, opts_req);
+    try std.testing.expect(std.mem.startsWith(u8, r_opts, "HTTP/1.1 204"));
+
+    // ---- 2. Cross-origin POST check ----
+    api_token = null;
+    cors_origin = null;
+
+    const evil_clear = try std.fmt.allocPrint(a, "POST /v1/history/clear HTTP/1.1\r\nHost: {s}\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{host});
+    const r_evil = try testHttpRequest(io, &listener, &state, &addr, a, evil_clear);
+    try std.testing.expect(std.mem.startsWith(u8, r_evil, "HTTP/1.1 403"));
+    try std.testing.expect(std.mem.indexOf(u8, r_evil, "Cross-origin POST is not allowed.") != null);
+
+    // Cross-origin session actions are blocked too.
+    const evil_new = try std.fmt.allocPrint(a, "POST /v1/sessions/new HTTP/1.1\r\nHost: {s}\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{host});
+    const r_evil_new = try testHttpRequest(io, &listener, &state, &addr, a, evil_new);
+    try std.testing.expect(std.mem.startsWith(u8, r_evil_new, "HTTP/1.1 403"));
+
+    // Same-origin POST passes.
+    const same_origin = try std.fmt.allocPrint(a, "http://{s}", .{host});
+    const same_clear = try std.fmt.allocPrint(a, "POST /v1/history/clear HTTP/1.1\r\nHost: {s}\r\nOrigin: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{ host, same_origin });
+    const r_same = try testHttpRequest(io, &listener, &state, &addr, a, same_clear);
+    try std.testing.expect(std.mem.startsWith(u8, r_same, "HTTP/1.1 200"));
+
+    // A POST without an Origin header (curl, CLI) passes.
+    const plain_clear = try std.fmt.allocPrint(a, "POST /v1/history/clear HTTP/1.1\r\nHost: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{host});
+    const r_plain = try testHttpRequest(io, &listener, &state, &addr, a, plain_clear);
+    try std.testing.expect(std.mem.startsWith(u8, r_plain, "HTTP/1.1 200"));
+
+    // The configured GX_CORS_ORIGIN value is allowed.
+    cors_origin = "https://app.example";
+    const cors_clear = try std.fmt.allocPrint(a, "POST /v1/history/clear HTTP/1.1\r\nHost: {s}\r\nOrigin: https://app.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{host});
+    const r_cors = try testHttpRequest(io, &listener, &state, &addr, a, cors_clear);
+    try std.testing.expect(std.mem.startsWith(u8, r_cors, "HTTP/1.1 200"));
+    cors_origin = null;
+
+    // ---- 3. X-GX-UI header keeps API calls out of web chat history ----
+    const chat_body = "{\"model\":\"gx_ai-local\",\"messages\":[{\"role\":\"user\",\"content\":\"Why is the sky blue?\"}]}";
+
+    // No X-GX-UI header: a normal API call. Answer works, history stays empty.
+    const api_chat = try std.fmt.allocPrint(a,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ host, chat_body.len, chat_body },
+    );
+    const r_api = try testHttpRequest(io, &listener, &state, &addr, a, api_chat);
+    try std.testing.expect(std.mem.startsWith(u8, r_api, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, r_api, "Air scatters blue light more than red light.") != null);
+    const hist0 = try testGetHistoryBody(io, &listener, &state, &addr, a, host);
+    var j0 = try std.json.parseFromSlice(std.json.Value, a, hist0, .{});
+    defer j0.deinit();
+    try std.testing.expectEqual(@as(usize, 0), j0.value.object.get("messages").?.array.items.len);
+
+    // With X-GX-UI: 1 the web chat page call is saved to history.
+    const ui_chat = try std.fmt.allocPrint(a,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}\r\nX-GX-UI: 1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ host, chat_body.len, chat_body },
+    );
+    const r_ui = try testHttpRequest(io, &listener, &state, &addr, a, ui_chat);
+    try std.testing.expect(std.mem.startsWith(u8, r_ui, "HTTP/1.1 200"));
+    const hist1 = try testGetHistoryBody(io, &listener, &state, &addr, a, host);
+    var j1 = try std.json.parseFromSlice(std.json.Value, a, hist1, .{});
+    defer j1.deinit();
+    const msgs1 = j1.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), msgs1.len);
+    try std.testing.expectEqualStrings("user", msgs1[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("Why is the sky blue?", msgs1[0].object.get("content").?.string);
+    try std.testing.expectEqualStrings("assistant", msgs1[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("Air scatters blue light more than red light.", msgs1[1].object.get("content").?.string);
+
+    // Header name is case-insensitive; another UI call adds two more messages.
+    const ui_chat_lower = try std.fmt.allocPrint(a,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}\r\nx-gx-ui: 1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ host, chat_body.len, chat_body },
+    );
+    const r_ui_lower = try testHttpRequest(io, &listener, &state, &addr, a, ui_chat_lower);
+    try std.testing.expect(std.mem.startsWith(u8, r_ui_lower, "HTTP/1.1 200"));
+    const hist2 = try testGetHistoryBody(io, &listener, &state, &addr, a, host);
+    var j2 = try std.json.parseFromSlice(std.json.Value, a, hist2, .{});
+    defer j2.deinit();
+    try std.testing.expectEqual(@as(usize, 4), j2.value.object.get("messages").?.array.items.len);
 }

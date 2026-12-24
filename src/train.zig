@@ -345,29 +345,47 @@ fn loadCsvFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
     defer arena_state.deinit();
     const tmp = arena_state.allocator();
 
-    var lines = std.mem.splitScalar(u8, data, '\n');
-    var line_no: usize = 0;
+    var pos: usize = 0;
+    var line_no: usize = 1;
     var saw_header = false;
-    while (lines.next()) |raw| {
-        line_no += 1;
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0) continue;
+    while (pos < data.len) {
+        // Skip blank lines (only spaces, tabs, and line breaks).
+        var q = pos;
+        while (q < data.len and (data[q] == ' ' or data[q] == '\t' or data[q] == '\r')) : (q += 1) {}
+        if (q < data.len and data[q] == '\n') {
+            pos = q + 1;
+            line_no += 1;
+            continue;
+        }
+        if (q >= data.len) break;
+
         _ = arena_state.reset(.retain_capacity);
         var fields: std.ArrayList([]const u8) = .empty;
-        parseCsvLine(tmp, line, &fields) catch {
+        var extra_lines: usize = 0;
+        parseCsvRecord(tmp, data, &pos, &fields, &extra_lines) catch {
             std.debug.print("{s}:{d}: invalid CSV, skipped\n", .{ path, line_no });
             stats.skipped += 1;
+            // Move to the start of the next line.
+            while (pos < data.len and data[pos] != '\n') pos += 1;
+            if (pos < data.len) {
+                pos += 1;
+                line_no += 1;
+            }
             continue;
         };
         if (fields.items.len < 2) {
             std.debug.print("{s}:{d}: expected at least 2 columns (question, answer), skipped\n", .{ path, line_no });
             stats.skipped += 1;
+            line_no += extra_lines + 1;
             continue;
         }
         if (!saw_header) {
             saw_header = true;
             const f0 = fields.items[0];
-            if (std.ascii.eqlIgnoreCase(f0, "q") or std.ascii.eqlIgnoreCase(f0, "question")) continue;
+            if (std.ascii.eqlIgnoreCase(f0, "q") or std.ascii.eqlIgnoreCase(f0, "question")) {
+                line_no += extra_lines + 1;
+                continue;
+            }
         }
         if (try addFact(allocator, facts, fields.items[0], fields.items[1])) {
             stats.added += 1;
@@ -375,41 +393,88 @@ fn loadCsvFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
             std.debug.print("{s}:{d}: skipped (empty question or answer)\n", .{ path, line_no });
             stats.skipped += 1;
         }
+        line_no += extra_lines + 1;
     }
 }
 
-fn parseCsvLine(allocator: std.mem.Allocator, line: []const u8, fields: *std.ArrayList([]const u8)) !void {
-    var i: usize = 0;
-    while (i <= line.len) {
-        // skip leading spaces
-        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
-        if (i < line.len and line[i] == '"') {
-            i += 1;
+/// Parse one CSV record starting at `pos`. Quoted fields can hold commas,
+/// doubled quotes, and line breaks. An unclosed quote or junk after a closing
+/// quote returns error.InvalidCsv. On success `pos` moves past the record.
+fn parseCsvRecord(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    pos: *usize,
+    fields: *std.ArrayList([]const u8),
+    extra_lines: *usize,
+) !void {
+    var p = pos.*;
+    extra_lines.* = 0;
+    while (true) {
+        while (p < data.len and (data[p] == ' ' or data[p] == '\t')) : (p += 1) {}
+        if (p < data.len and data[p] == '"') {
+            p += 1;
             var buf: std.ArrayList(u8) = .empty;
-            while (i < line.len) : (i += 1) {
-                if (line[i] == '"') {
-                    if (i + 1 < line.len and line[i + 1] == '"') {
+            var closed = false;
+            while (p < data.len) {
+                const c = data[p];
+                if (c == '"') {
+                    if (p + 1 < data.len and data[p + 1] == '"') {
                         try buf.append(allocator, '"');
-                        i += 1;
+                        p += 2;
                     } else {
-                        i += 1;
+                        p += 1;
+                        closed = true;
                         break;
                     }
                 } else {
-                    try buf.append(allocator, line[i]);
+                    if (c == '\n') extra_lines.* += 1;
+                    try buf.append(allocator, c);
+                    p += 1;
                 }
             }
+            if (!closed) {
+                pos.* = p;
+                return error.InvalidCsv;
+            }
+            while (p < data.len and (data[p] == ' ' or data[p] == '\t')) : (p += 1) {}
             try fields.append(allocator, buf.items);
-            // skip until comma
-            while (i < line.len and line[i] != ',') : (i += 1) {}
+            if (p >= data.len) break;
+            if (data[p] == ',') {
+                p += 1;
+                continue;
+            }
+            if (data[p] == '\r') {
+                p += 1;
+                if (p < data.len and data[p] == '\n') p += 1;
+                break;
+            }
+            if (data[p] == '\n') {
+                p += 1;
+                break;
+            }
+            pos.* = p;
+            return error.InvalidCsv;
         } else {
-            const start = i;
-            while (i < line.len and line[i] != ',') : (i += 1) {}
-            try fields.append(allocator, std.mem.trim(u8, line[start..i], " \t"));
+            const start = p;
+            while (p < data.len and data[p] != ',' and data[p] != '\n' and data[p] != '\r') : (p += 1) {}
+            try fields.append(allocator, std.mem.trim(u8, data[start..p], " \t"));
+            if (p >= data.len) break;
+            if (data[p] == ',') {
+                p += 1;
+                continue;
+            }
+            if (data[p] == '\r') {
+                p += 1;
+                if (p < data.len and data[p] == '\n') p += 1;
+                break;
+            }
+            if (data[p] == '\n') {
+                p += 1;
+                break;
+            }
         }
-        if (i >= line.len) break;
-        i += 1; // skip comma
     }
+    pos.* = p;
 }
 
 fn addFactFromValue(allocator: std.mem.Allocator, item: std.json.Value, facts: *std.ArrayList(qa.Fact)) !bool {
@@ -572,21 +637,25 @@ test "parsers read JSON, JSONL, TXT, and CSV facts" {
     try std.testing.expect(testHasFact(facts.items, "Multi question", "Line one continued line"));
     try std.testing.expect(testHasFact(facts.items, "Inline question", "Inline answer"));
 
-    // CSV with a header, quoted fields, and a doubled quote.
+    // CSV with a header, quoted fields, a doubled quote, a line break inside
+    // quotes, and one record with an unclosed quote that must be skipped.
     const csv_path = try std.fs.path.join(a, &.{ dir, "e.csv" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = csv_path, .data =
         "question,answer\n" ++
         "\"What is \"\"quoted\"\"?\",\"An answer, with comma\"\n" ++
-        "plain question,Plain answer\n"
+        "plain question,Plain answer\n" ++
+        "\"Multi line\",\"Line one\nLine two\"\n" ++
+        "broken,\"never closed\n"
     });
     facts.clearRetainingCapacity();
     try loadPath(a, io, csv_path, &facts);
-    try std.testing.expectEqual(@as(usize, 2), facts.items.len);
+    try std.testing.expectEqual(@as(usize, 3), facts.items.len);
     try std.testing.expect(testHasFact(facts.items, "What is \"quoted\"?", "An answer, with comma"));
     try std.testing.expect(testHasFact(facts.items, "plain question", "Plain answer"));
+    try std.testing.expect(testHasFact(facts.items, "Multi line", "Line one\nLine two"));
 
     // Loading the whole directory reads every supported file in name order.
     facts.clearRetainingCapacity();
     try loadPath(a, io, dir, &facts);
-    try std.testing.expectEqual(@as(usize, 10), facts.items.len);
+    try std.testing.expectEqual(@as(usize, 11), facts.items.len);
 }
