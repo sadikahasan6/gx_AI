@@ -6,6 +6,7 @@ const server = gx_ai.server;
 const train = gx_ai.train;
 const init_cmd = gx_ai.init_cmd;
 const lm_cmd = gx_ai.lm_cmd;
+const rlm_cmd = gx_ai.rlm_cmd;
 
 pub const version = build_options.version;
 const install_sh_url = "https://raw.githubusercontent.com/sadikahasan6/gx_AI/main/install.sh";
@@ -48,6 +49,8 @@ fn runMain(init: std.process.Init) !void {
         return init_cmd.run(init, allocator, rest);
     } else if (std.mem.eql(u8, cmd, "lm")) {
         return lm_cmd.run(init, allocator, rest);
+    } else if (std.mem.eql(u8, cmd, "rlm")) {
+        return rlm_cmd.runMain(allocator, init.io, rest);
     } else if (std.mem.eql(u8, cmd, "merge")) {
         return server.runMerge(init, allocator, rest);
     } else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
