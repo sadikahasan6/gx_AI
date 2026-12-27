@@ -80,7 +80,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 FROM_SOURCE=0
 info "Downloading ${BOLD}$TARGET.tar.gz${RESET}"
-if download "$TMP_DIR/$TARGET.tar.gz" 2>/dev/null; then
+if download "$TMP_DIR/$TARGET.tar.gz"; then
   verify_checksum "$TMP_DIR/$TARGET.tar.gz" "$TARGET.tar.gz"
   tar -xzf "$TMP_DIR/$TARGET.tar.gz" -C "$INSTALL_DIR"
   chmod +x "$INSTALL_DIR/$APP_NAME"
