@@ -61,6 +61,15 @@ const Options = struct {
     schedule: Schedule = .cosine,
     warmup: usize = 0, // 0 = 5% of steps
     compact: bool = false,
+    trinary: bool = false,
+    trinary_train: bool = false,
+    octal: bool = false,
+    octal_train: bool = false,
+    binary: bool = false,
+    binary_train: bool = false,
+    mixed: bool = false,
+    mixed_train: bool = false,
+    float: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -181,6 +190,31 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     }
 
     const should_train = opts.load_path == null or opts.corpus_path != null;
+    const binary_train = should_train and opts.binary_train;
+    const trinary_train = should_train and !binary_train and opts.trinary_train;
+    const mixed_train = should_train and !binary_train and !opts.trinary_train and opts.mixed_train;
+    const octal_train = should_train and !binary_train and !opts.trinary_train and !opts.mixed_train and
+        (opts.octal_train or (!opts.float and !opts.trinary_train));
+    const binary_infer = opts.binary;
+    const mixed_infer = opts.mixed;
+    const octal_infer = !binary_infer and !mixed_infer and (opts.octal or
+        (!opts.float and !opts.trinary and !opts.trinary_train and !opts.binary_train and !opts.mixed_train));
+    if (binary_train) {
+        model.setBinaryTraining(true);
+        std.debug.print("Binary-aware training enabled (2-level sign weights with straight-through gradients).\n", .{});
+    }
+    if (trinary_train) {
+        model.setTrinaryTraining(true);
+        std.debug.print("Trinary-aware training enabled (ternary weights with straight-through gradients).\n", .{});
+    }
+    if (mixed_train) {
+        model.setMixedTraining(true);
+        std.debug.print("Mixed training enabled (trinary MLP inside octal attention/output).\n", .{});
+    }
+    if (octal_train) {
+        model.setOctalTraining(true);
+        std.debug.print("Octal-aware training enabled (8-level weights with straight-through gradients).\n", .{});
+    }
 
     const tokens = if (bpe) |*t|
         try t.encode(allocator, corpus)
@@ -254,6 +288,11 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         }
     }
 
+    if (binary_train) model.setBinaryTraining(false);
+    if (trinary_train) model.setTrinaryTraining(false);
+    if (mixed_train) model.setMixedTraining(false);
+    if (octal_train) model.setOctalTraining(false);
+
     // Save as a single .model bundle by default (compact inference format when --compact is set).
     const out_path = opts.bundle_path orelse opts.save_path;
     if (out_path) |path| {
@@ -271,6 +310,23 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             try t.save(io, tp);
             std.debug.print("Saved tokenizer to {s}\n", .{tp});
         }
+    }
+
+    if (binary_infer) {
+        try model.enableBinaryInference();
+        std.debug.print("Binary inference enabled for dense layers (2-level sign weights, int8 rows).\n", .{});
+    }
+    if (mixed_infer) {
+        try model.enableMixedInference();
+        std.debug.print("Mixed inference enabled (trinary MLP inside octal attention/output).\n", .{});
+    }
+    if (opts.trinary) {
+        try model.enableTrinaryInference();
+        std.debug.print("Trinary inference enabled for dense layers.\n", .{});
+    }
+    if (octal_infer) {
+        try model.enableOctalInference();
+        std.debug.print("Octal inference enabled for dense layers.\n", .{});
     }
 
     const prompt_tokens = if (bpe) |*t|
@@ -388,6 +444,24 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.warmup = try parseUsizeFlag(args, &i, val, "--warmup");
         } else if (std.mem.eql(u8, arg, "--compact")) {
             opts.compact = true;
+        } else if (std.mem.eql(u8, arg, "--trinary")) {
+            opts.trinary = true;
+        } else if (std.mem.eql(u8, arg, "--trinary-train")) {
+            opts.trinary_train = true;
+        } else if (std.mem.eql(u8, arg, "--octal")) {
+            opts.octal = true;
+        } else if (std.mem.eql(u8, arg, "--octal-train")) {
+            opts.octal_train = true;
+        } else if (std.mem.eql(u8, arg, "--binary")) {
+            opts.binary = true;
+        } else if (std.mem.eql(u8, arg, "--binary-train")) {
+            opts.binary_train = true;
+        } else if (std.mem.eql(u8, arg, "--mixed")) {
+            opts.mixed = true;
+        } else if (std.mem.eql(u8, arg, "--mixed-train")) {
+            opts.mixed_train = true;
+        } else if (std.mem.eql(u8, arg, "--float")) {
+            opts.float = true;
         } else {
             std.debug.print("Unknown argument: {s}\n", .{raw});
             return error.UnknownArgument;
@@ -477,6 +551,15 @@ const usage_text =
     \\  --bpe             Train a BPE tokenizer on the corpus
     \\  --vocab <n>       BPE vocabulary size (default: 512)
     \\  --compact         Save inference-only f32 weights (omit Adam state)
+    \\  --trinary         Run LM dense layers on the trinary bit-plane machine (inference)
+    \\  --trinary-train   Train with ternary weights via straight-through gradients (QAT)
+    \\  --octal           Run LM dense layers with 8-level octal weights (default base; inference)
+    \\  --octal-train     Train with 8-level octal weights via straight-through gradients (default base; QAT)
+    \\  --binary          Run LM dense layers with 2-level binary weights (inference)
+    \\  --binary-train    Train with 2-level binary weights via straight-through gradients (QAT)
+    \\  --mixed           Run LM with trinary MLP inside octal attention/output (inference)
+    \\  --mixed-train     Train with trinary MLP inside octal attention/output (QAT)
+    \\  --float           Use the float path instead of the default octal base
     \\  --prompt <text>   Prompt to generate from (default: "Hello")
     \\  --steps <n>       Training steps (default: 600)
     \\  --gen <n>         Bytes/tokens to generate (default: 120)

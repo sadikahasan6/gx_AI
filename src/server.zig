@@ -21,6 +21,7 @@ const gx_bundle = @import("gx_bundle.zig");
 const train = @import("train.zig");
 const skills = @import("skills.zig");
 const docs = @import("docs.zig");
+const trit_text = @import("trit_text.zig");
 const default_facts = @import("facts.zig").facts;
 
 pub const default_host = "127.0.0.1";
@@ -157,6 +158,7 @@ const ServerState = struct {
     model_name: []const u8 = "gx_ai-local",
     top_k: usize = 3,
     docs_store: ?*const docs.Store = null,
+    trinary_text_output: bool = false,
 };
 
 /// Trained model that answers questions from one fact list.
@@ -285,6 +287,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         if (t.len == 0) api_token = null;
     }
     qa_rephrase = envBool(env, "GX_QA_REPHRASE", true);
+    var lm_trinary: bool = envBool(env, "GX_LM_TRINARY", false);
+    var lm_octal: bool = envBool(env, "GX_LM_OCTAL", true);
+    var lm_float: bool = envBool(env, "GX_LM_FLOAT", false);
+    var trinary_text: bool = envBool(env, "GX_TRINARY_TEXT", false);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const raw = args[i];
@@ -310,6 +316,14 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             lm_model_path = try nextFlagValue(args, &i, val, "--lm-model");
         } else if (std.mem.eql(u8, arg, "--lm-tok")) {
             lm_tok_path = try nextFlagValue(args, &i, val, "--lm-tok");
+        } else if (std.mem.eql(u8, arg, "--lm-trinary")) {
+            lm_trinary = true;
+        } else if (std.mem.eql(u8, arg, "--lm-octal")) {
+            lm_octal = true;
+        } else if (std.mem.eql(u8, arg, "--lm-float")) {
+            lm_float = true;
+        } else if (std.mem.eql(u8, arg, "--trinary-text")) {
+            trinary_text = true;
         } else if (std.mem.eql(u8, arg, "--history")) {
             history_path = try nextFlagValue(args, &i, val, "--history");
         } else if (std.mem.eql(u8, arg, "--docs")) {
@@ -320,6 +334,9 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             return error.UnknownArgument;
         }
     }
+
+    // Trinary LM output also returns the trinary text form of each answer.
+    if (lm_trinary) trinary_text = true;
 
     // Load document memory (external indexed knowledge). Optional.
     var docs_store = docs.Store.empty();
@@ -454,6 +471,22 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         }
     }
     defer if (lm_backend) |*lm| lm.deinit();
+    if (lm_octal and !lm_float and !lm_trinary) {
+        if (lm_backend) |*lm| {
+            try lm.model.enableOctalInference();
+            std.debug.print("LM octal inference enabled for dense layers (8-level row-major int8 math).\n", .{});
+        } else {
+            std.debug.print("GX_LM_OCTAL/--lm-octal is set, but no LM is loaded.\n", .{});
+        }
+    }
+    if (lm_trinary) {
+        if (lm_backend) |*lm| {
+            try lm.model.enableTrinaryInference();
+            std.debug.print("LM trinary inference enabled for dense layers (bit-plane popcount math).\n", .{});
+        } else {
+            std.debug.print("GX_LM_TRINARY/--lm-trinary is set, but no LM is loaded.\n", .{});
+        }
+    }
 
     const resolved_history = history_path orelse "history/chat.json";
     ensureDir(io, historyDir(resolved_history));
@@ -463,7 +496,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             model_display_name = if (std.mem.endsWith(u8, base, ".model")) base[0 .. base.len - ".model".len] else base;
         }
     }
-    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history, .model_name = model_display_name, .top_k = top_k, .docs_store = &docs_store };
+    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history, .model_name = model_display_name, .top_k = top_k, .docs_store = &docs_store, .trinary_text_output = trinary_text };
     std.debug.print("History: {s}\n", .{resolved_history});
     std.debug.print("Model name: {s}\n", .{model_display_name});
 
@@ -637,6 +670,7 @@ fn handleSkill(arena: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, 
         return try arena.dupe(u8, "I don't know your name yet. Say \"my name is ...\" and I will remember it.");
     }
     if (try skills.arithmeticAnswer(arena, question)) |result| return result;
+    if (try skills.answer(arena, io, question)) |result| return result;
     return null;
 }
 
@@ -946,6 +980,24 @@ fn deleteHistoryMessage(state: *const ServerState, io: std.Io, index: usize) boo
     return true;
 }
 
+/// Append the user's name and recent web chat lines to an LM prompt.
+fn appendHistoryContext(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, out: *std.ArrayList(u8)) !void {
+    if (loadUserName(allocator, io, history_path)) |name| {
+        try out.appendSlice(allocator, "The user's name is ");
+        try out.appendSlice(allocator, name);
+        try out.appendSlice(allocator, ".\n");
+    }
+    const dir = historyDir(history_path);
+    const id = currentSessionId(allocator, io, dir) catch return error.HistoryUnavailable;
+    const msgs = loadHistoryById(allocator, io, dir, id) catch return error.HistoryUnavailable;
+    const start_idx: usize = if (msgs.len > 6) msgs.len - 6 else 0;
+    for (msgs[start_idx..]) |m| {
+        try out.appendSlice(allocator, if (std.mem.eql(u8, m.role, "user")) "User: " else "Assistant: ");
+        try out.appendSlice(allocator, m.content);
+        try out.appendSlice(allocator, "\n");
+    }
+}
+
 fn buildLmPrompt(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, question: []const u8, facts_context: []const u8, include_history: bool) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     if (facts_context.len > 0) {
@@ -956,25 +1008,163 @@ fn buildLmPrompt(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]cons
     // Only the web chat page uses stored history. API callers get a prompt
     // built from their own question and the retrieved facts only.
     if (include_history) {
-        if (loadUserName(allocator, io, history_path)) |name| {
-            try out.appendSlice(allocator, "The user's name is ");
-            try out.appendSlice(allocator, name);
-            try out.appendSlice(allocator, ".\n");
-        }
-        const dir = historyDir(history_path);
-        const id = currentSessionId(allocator, io, dir) catch return question;
-        const msgs = loadHistoryById(allocator, io, dir, id) catch return question;
-        const start_idx: usize = if (msgs.len > 6) msgs.len - 6 else 0;
-        for (msgs[start_idx..]) |m| {
-            try out.appendSlice(allocator, if (std.mem.eql(u8, m.role, "user")) "User: " else "Assistant: ");
-            try out.appendSlice(allocator, m.content);
-            try out.appendSlice(allocator, "\n");
-        }
+        appendHistoryContext(allocator, io, history_path, &out) catch return question;
     }
     try out.appendSlice(allocator, "User: ");
     try out.appendSlice(allocator, question);
     try out.appendSlice(allocator, "\nAssistant:");
     return out.toOwnedSlice(allocator);
+}
+
+/// Build a prompt that asks the LM to rewrite one QA fact as a short answer.
+fn buildRephrasePrompt(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    history_path: ?[]const u8,
+    question: []const u8,
+    fact: qa.Fact,
+    include_history: bool,
+) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (include_history) {
+        appendHistoryContext(allocator, io, history_path, &out) catch return question;
+    }
+    // Keep the fact and the answer cue at the end. A small LM with a short
+    // context then still sees the fact when the prompt is clipped.
+    try out.appendSlice(allocator, "Question: ");
+    try out.appendSlice(allocator, question);
+    try out.appendSlice(allocator, "\n\nUse only the fact below. Rewrite it as one short, direct answer to the question. Do not add headings, lists, or new facts.\n\nFact:\nQ: ");
+    try out.appendSlice(allocator, fact.q);
+    try out.appendSlice(allocator, "\nA: ");
+    try out.appendSlice(allocator, fact.a);
+    try out.appendSlice(allocator, "\n\nShort answer:");
+    return out.toOwnedSlice(allocator);
+}
+
+const word_separators = " \t\r\n.,!?;:'\"()[]{}<>/\\-_|*";
+
+fn isKeyStopWord(word: []const u8) bool {
+    const stops = [_][]const u8{
+        "that",   "this",  "with",  "from",  "they",  "them",   "their", "there",  "these",  "those",
+        "what",   "when",  "where", "which", "while", "have",   "does",  "will",   "would",  "could",
+        "should", "about", "because", "into", "over", "under",  "than",  "then",   "also",   "only",
+        "some",   "such",  "used",  "make",  "made",  "like",   "each",  "other",  "very",   "more",
+        "most",   "much",  "many",  "your",  "being", "been",   "here",  "just",   "same",   "both",
+        "after",  "before",
+    };
+    for (stops) |s| {
+        if (std.ascii.eqlIgnoreCase(word, s)) return true;
+    }
+    return false;
+}
+
+fn wordInList(list: []const []const u8, word: []const u8) bool {
+    for (list) |w| {
+        if (std.ascii.eqlIgnoreCase(w, word)) return true;
+    }
+    return false;
+}
+
+fn wordHasDigit(word: []const u8) bool {
+    for (word) |c| {
+        if (std.ascii.isDigit(c)) return true;
+    }
+    return false;
+}
+
+fn collectNumbers(text: []const u8, out: *[64][]const u8, len: *usize) void {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (std.ascii.isDigit(text[i])) {
+            const start = i;
+            while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
+            if (len.* < out.len) {
+                out[len.*] = text[start..i];
+                len.* += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// True when a rephrased reply stays on the selected QA fact: it is not empty,
+/// shares key words with the fact, and adds no number that the fact lacks.
+pub fn rephraseGrounded(reply: []const u8, fact: qa.Fact) bool {
+    const trimmed = std.mem.trim(u8, reply, " \t\r\n");
+    if (trimmed.len == 0) return false;
+
+    var reply_toks_buf: [256][]const u8 = undefined;
+    var reply_toks_len: usize = 0;
+    var rit = std.mem.tokenizeAny(u8, reply, word_separators);
+    while (rit.next()) |w| {
+        if (reply_toks_len >= reply_toks_buf.len) break;
+        reply_toks_buf[reply_toks_len] = w;
+        reply_toks_len += 1;
+    }
+    const reply_toks = reply_toks_buf[0..reply_toks_len];
+    if (reply_toks.len == 0) return false;
+
+    // Reject any number in the reply that does not appear in the fact.
+    var reply_nums_buf: [64][]const u8 = undefined;
+    var reply_nums_len: usize = 0;
+    collectNumbers(reply, &reply_nums_buf, &reply_nums_len);
+    if (reply_nums_len > 0) {
+        var fact_nums_buf: [64][]const u8 = undefined;
+        var fact_nums_len: usize = 0;
+        collectNumbers(fact.q, &fact_nums_buf, &fact_nums_len);
+        collectNumbers(fact.a, &fact_nums_buf, &fact_nums_len);
+        for (reply_nums_buf[0..reply_nums_len]) |rnum| {
+            var found = false;
+            for (fact_nums_buf[0..fact_nums_len]) |fnum| {
+                if (std.mem.eql(u8, rnum, fnum)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+    }
+
+    // The reply must share key words from the fact (at least two when the fact has two).
+    var key_buf: [64][]const u8 = undefined;
+    var key_len: usize = 0;
+    inline for (.{ fact.q, fact.a }) |part| {
+        var kit = std.mem.tokenizeAny(u8, part, word_separators);
+        while (kit.next()) |w| {
+            if (w.len < 4 or w.len > 32) continue;
+            if (wordHasDigit(w)) continue;
+            if (isKeyStopWord(w)) continue;
+            if (wordInList(key_buf[0..key_len], w)) continue;
+            if (key_len >= key_buf.len) continue;
+            key_buf[key_len] = w;
+            key_len += 1;
+        }
+    }
+    if (key_len == 0) return true;
+    var shared: usize = 0;
+    for (key_buf[0..key_len]) |k| {
+        if (wordInList(reply_toks, k)) shared += 1;
+    }
+    return shared >= @min(key_len, 2);
+}
+
+/// Ask the LM to rephrase one QA fact as a short answer. Returns null on failure.
+fn generateRephrase(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    state: *const ServerState,
+    lm: *LmBackend,
+    from_ui: bool,
+    question: []const u8,
+    fact: qa.Fact,
+) ?LmReply {
+    const prompt = if (from_ui) blk: {
+        history_mutex.lock(io) catch break :blk question;
+        defer history_mutex.unlock(io);
+        break :blk buildRephrasePrompt(arena, io, state.history_path, question, fact, true) catch question;
+    } else buildRephrasePrompt(arena, io, state.history_path, question, fact, false) catch question;
+    return lm.generate(io, arena, prompt) catch null;
 }
 
 /// Ask the LM with grounded context. Returns null when the LM fails.
@@ -1291,14 +1481,8 @@ fn handleRequest(
                 // or when the LM fails or returns empty text.
                 if (state.lm) |lm| {
                     if (qa_rephrase) {
-                            var facts_ctx: std.ArrayList(u8) = .empty;
-                        try facts_ctx.appendSlice(arena, "- Q: ");
-                        try facts_ctx.appendSlice(arena, fact.q);
-                        try facts_ctx.appendSlice(arena, "\n  A: ");
-                        try facts_ctx.appendSlice(arena, fact.a);
-                        try facts_ctx.appendSlice(arena, "\n");
-                        if (generateGrounded(io, arena, state, lm, from_ui, chat.question, facts_ctx.items)) |reply| {
-                            if (reply.text.len > 0) {
+                        if (generateRephrase(io, arena, state, lm, from_ui, chat.question, fact)) |reply| {
+                            if (rephraseGrounded(reply.text, fact)) {
                                 answer = reply.text;
                                 lm_new_tokens = reply.new_tokens;
                                 used_lm = true;
@@ -1364,7 +1548,7 @@ fn handleRequest(
         const completion_tokens = if (used_lm) lm_new_tokens else answer.len;
         const model_label = if (used_lm) "gx_ai-lm" else if (std.mem.eql(u8, chat.model, model_name)) state.model_name else chat.model;
         if (from_ui) appendHistory(state, io, chat.question, answer);
-        const json = try buildChatResponse(arena, model_label, answer, prompt_tokens, completion_tokens, answer_ns);
+        const json = try buildChatResponseEx(arena, model_label, answer, prompt_tokens, completion_tokens, answer_ns, state.trinary_text_output);
         if (cacheable and cache_ok) cachePut(io, chat.question, answer, json);
         try respond(request, .ok, "application/json", json, &.{});
         return;
@@ -1559,6 +1743,28 @@ pub fn buildChatResponse(
     completion_tokens: usize,
     answer_ns: i96,
 ) ![]const u8 {
+    return buildChatResponseEx(arena, model, answer, prompt_tokens, completion_tokens, answer_ns, false);
+}
+
+/// Build a chat response. When `trinary_output` is true, the finished answer
+/// is encoded to Trit Text (GXTT1) and decoded back to normal UTF-8 for
+/// `content`, and the trinary form is returned in `trinary_content`.
+pub fn buildChatResponseEx(
+    arena: std.mem.Allocator,
+    model: []const u8,
+    answer: []const u8,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    answer_ns: i96,
+    trinary_output: bool,
+) ![]const u8 {
+    var trinary_answer: ?[]const u8 = null;
+    var final_answer = answer;
+    if (trinary_output) {
+        const trits = try trit_text.encode(arena, answer);
+        final_answer = try trit_text.decode(arena, trits);
+        trinary_answer = trits;
+    }
     const safe_ns: f64 = @floatFromInt(@max(answer_ns, 1));
     const answer_ms = safe_ns / 1_000_000.0;
     const tokens_per_second = @as(f64, @floatFromInt(completion_tokens)) / (safe_ns / 1_000_000_000.0);
@@ -1568,7 +1774,11 @@ pub fn buildChatResponse(
     try w.writeAll("{\"id\":\"chatcmpl-local\",\"object\":\"chat.completion\",\"created\":0,\"model\":");
     try writeJsonString(w, model);
     try w.writeAll(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-    try writeJsonString(w, answer);
+    try writeJsonString(w, final_answer);
+    if (trinary_answer) |ta| {
+        try w.writeAll(",\"trinary_content\":");
+        try writeJsonString(w, ta);
+    }
     try w.writeAll("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":");
     try w.print("{d}", .{prompt_tokens});
     try w.writeAll(",\"completion_tokens\":");
@@ -1690,6 +1900,10 @@ const serve_usage =
     \\  --docs <path>       Doc memory dir (.txt/.md) for grounded retrieval (default: ./docs or GX_DOCS_DIR)
     \\  --lm-model <path>   Optional LM model for hybrid fallback (or GX_LM_MODEL)
     \\  --lm-tok <path>     Optional BPE tokenizer for LM (or GX_LM_TOK)
+    \\  --lm-trinary        Run LM dense layers on the trinary bit-plane machine (or GX_LM_TRINARY)
+    \\  --lm-octal          Run LM dense layers with 8-level octal weights (default base; or GX_LM_OCTAL)
+    \\  --lm-float          Use the float LM path instead of the default octal base (or GX_LM_FLOAT)
+    \\  --trinary-text      Return Trit Text output plus decoded content (or GX_TRINARY_TEXT; --lm-trinary turns this on)
     \\  --history <path>    Chat history path (default: history/chat.json or GX_HISTORY_PATH)
     \\  --host <ip>         Bind address (default: 127.0.0.1 or GX_HOST)
     \\  --port <port>       Port (default: 8080 or GX_PORT)
@@ -2930,6 +3144,22 @@ test "chat response is valid JSON with escaped answer" {
     try std.testing.expect(timings.object.get("tokens_per_second").?.float > 0);
 }
 
+test "trinary response carries trinary text that decodes to content" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const json = try buildChatResponseEx(arena, "gx_ai-local", "Hello é 世界\n", 3, 5, 1_000_000, true);
+    var parsed = try std.json.parseFromSlice(std.json.Value, arena, json, .{});
+    defer parsed.deinit();
+    const message = parsed.value.object.get("choices").?.array.items[0].object.get("message").?;
+    const content = message.object.get("content").?.string;
+    const trinary = message.object.get("trinary_content").?.string;
+    try std.testing.expectEqualStrings("Hello é 世界\n", content);
+    const back = try trit_text.decode(arena, trinary);
+    try std.testing.expectEqualStrings(content, back);
+}
+
 test "sanitizeUtf8 replaces bad bytes and keeps valid text" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -3359,6 +3589,50 @@ test "server request handling: bearer auth, cross-origin POST, and X-GX-UI histo
     try std.testing.expectEqual(@as(usize, 4), j2.value.object.get("messages").?.array.items.len);
 }
 
+test "rephrase prompt asks for a short answer from the QA fact" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const fact = qa.Fact{ .q = "Why is the sky blue", .a = "Air scatters blue light more than red light." };
+    const prompt = try buildRephrasePrompt(allocator, io, null, "Why is the sky blue?", fact, false);
+    defer allocator.free(prompt);
+
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "short, direct answer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "Use only the fact below.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "Do not add headings") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "Question: Why is the sky blue?\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "Fact:\nQ: Why is the sky blue\nA: Air scatters blue light more than red light.\n\nShort answer:") != null);
+    try std.testing.expect(std.mem.endsWith(u8, prompt, "\nShort answer:"));
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "Known facts:") == null);
+}
+
+test "rephrase check requires shared key words and no new numbers" {
+    const sky = qa.Fact{
+        .q = "Why is the sky blue",
+        .a = "The sky looks blue because air scatters sunlight. Blue light scatters more than red light, so blue spreads across the sky.",
+    };
+    // A grounded rewrite shares key words and keeps the numbers.
+    try std.testing.expect(rephraseGrounded("Air scatters blue light, so the sky looks blue.", sky));
+    // Unrelated text fails.
+    try std.testing.expect(!rephraseGrounded("The moon is made of rock and dust.", sky));
+    // Empty or blank text fails.
+    try std.testing.expect(!rephraseGrounded("", sky));
+    try std.testing.expect(!rephraseGrounded("  \n\t ", sky));
+    // A new number fails, even with shared key words.
+    try std.testing.expect(!rephraseGrounded("Air scatters blue light 7 times more than red light in the sky.", sky));
+
+    const freeze = qa.Fact{
+        .q = "At what temperature does water freeze",
+        .a = "Water freezes at 0°C (32°F) under normal conditions.",
+    };
+    try std.testing.expect(rephraseGrounded("Water freezes at 0°C (32°F).", freeze));
+    try std.testing.expect(!rephraseGrounded("Water freezes at 5°C.", freeze));
+
+    const gravity = qa.Fact{ .q = "What is gravity", .a = "Gravity is a force that pulls objects with mass toward each other." };
+    try std.testing.expect(rephraseGrounded("Gravity pulls objects toward each other.", gravity));
+    // Only one shared key word is not enough when the fact has more.
+    try std.testing.expect(!rephraseGrounded("Gravity is the answer.", gravity));
+}
+
 test "hybrid server rephrases QA answers with the LM and keeps the exact fallback" {
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -3414,10 +3688,22 @@ test "hybrid server rephrases QA answers with the LM and keeps the exact fallbac
         .{ host, body.len, body },
     );
 
-    // With an LM loaded, the QA match goes to the LM as grounded context.
+    // With an LM loaded, the QA match goes to the LM as grounded context. The
+    // tiny random LM usually fails the grounding check, so the exact QA answer
+    // comes back. If a reply passes, it must be grounded in the fact.
     const r_lm = try testHttpRequest(io, &listener, &hybrid_state, &addr, a, req);
     try std.testing.expect(std.mem.startsWith(u8, r_lm, "HTTP/1.1 200"));
-    try std.testing.expect(std.mem.indexOf(u8, r_lm, "\"model\":\"gx_ai-lm\"") != null);
+    const lm_body = r_lm[(std.mem.indexOf(u8, r_lm, "\r\n\r\n") orelse return error.TestUnexpectedResult) + 4 ..];
+    var j_lm = try std.json.parseFromSlice(std.json.Value, a, lm_body, .{});
+    defer j_lm.deinit();
+    const lm_model = j_lm.value.object.get("model").?.string;
+    const lm_content = j_lm.value.object.get("choices").?.array.items[0].object.get("message").?.object.get("content").?.string;
+    if (std.mem.eql(u8, lm_model, "gx_ai-lm")) {
+        try std.testing.expect(rephraseGrounded(lm_content, test_facts[0]));
+    } else {
+        try std.testing.expectEqualStrings("gx_ai-local", lm_model);
+        try std.testing.expectEqualStrings("The moon is mostly rock and dust.", lm_content);
+    }
 
     // With rephrasing off, the exact QA answer comes back even with the LM loaded.
     qa_rephrase = false;

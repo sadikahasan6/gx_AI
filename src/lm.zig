@@ -13,6 +13,7 @@
 
 const std = @import("std");
 pub const tokenizer = @import("tokenizer.zig");
+const trinary = @import("trinary.zig");
 
 pub const Config = struct {
     vocab_size: usize = 256,
@@ -91,6 +92,14 @@ const Param = struct {
     ternary_scale: f64 = 0,
     // Unpacked int8 ternary cache (-1,0,1) for faster integer dot.
     ternary_i8: ?[]i8 = null,
+    // Opt-in inference cache: rows stored as trinary bit planes for popcount math.
+    trit: ?trinary.TritMat = null,
+    // Opt-in inference cache: 8-level octal rows for int8 activation math.
+    oct: ?trinary.OctMat = null,
+    // Opt-in inference cache: 2-level binary rows for int8 activation math.
+    bin: ?trinary.BinMat = null,
+    // Straight-through QAT: effective quantized weights (same layout as data).
+    quant: ?[]f64 = null,
 
     fn init(allocator: std.mem.Allocator, len: usize, rng: std.Random, fill: Fill, scale: f64) !Param {
         const data = try allocator.alloc(f64, len);
@@ -122,6 +131,10 @@ const Param = struct {
         allocator.free(self.v);
         if (self.ternary_codes) |c| allocator.free(c);
         if (self.ternary_i8) |c| allocator.free(c);
+        if (self.trit) |*t| t.deinit(allocator);
+        if (self.oct) |*o| o.deinit(allocator);
+        if (self.bin) |*b| b.deinit(allocator);
+        if (self.quant) |q| allocator.free(q);
     }
 
     fn zeroGrad(self: *Param) void {
@@ -138,6 +151,145 @@ const Param = struct {
             allocator.free(c);
             self.ternary_i8 = null;
         }
+        self.clearTrit(allocator);
+        self.clearOct(allocator);
+        self.clearBin(allocator);
+    }
+
+    fn clearTrit(self: *Param, allocator: std.mem.Allocator) void {
+        if (self.trit) |*t| {
+            t.deinit(allocator);
+            self.trit = null;
+        }
+    }
+
+    fn clearOct(self: *Param, allocator: std.mem.Allocator) void {
+        if (self.oct) |*o| {
+            o.deinit(allocator);
+            self.oct = null;
+        }
+    }
+
+    fn clearBin(self: *Param, allocator: std.mem.Allocator) void {
+        if (self.bin) |*b| {
+            b.deinit(allocator);
+            self.bin = null;
+        }
+    }
+
+    /// Refresh the straight-through trinary copy of the weights. Each output
+    /// column is quantized independently: max/3 cutoff, values become
+    /// +max, 0, or -max. This matches the inference weight quantization.
+    fn refreshQuant(self: *Param, allocator: std.mem.Allocator, in_dim: usize, out_dim: usize) !void {
+        if (self.data.len != in_dim * out_dim) return error.InvalidConfig;
+        if (self.quant == null or self.quant.?.len != self.data.len) {
+            if (self.quant) |q| allocator.free(q);
+            self.quant = try allocator.alloc(f64, self.data.len);
+        }
+        const dst = self.quant.?;
+        for (0..out_dim) |o| {
+            var max_abs: f64 = 0.0;
+            for (0..in_dim) |i| max_abs = @max(max_abs, @abs(self.data[i * out_dim + o]));
+            const cut = max_abs / 3.0;
+            for (0..in_dim) |i| {
+                const v = self.data[i * out_dim + o];
+                dst[i * out_dim + o] = if (v > cut) max_abs else if (v < -cut) -max_abs else 0.0;
+            }
+        }
+    }
+
+    fn clearQuant(self: *Param, allocator: std.mem.Allocator) void {
+        if (self.quant) |q| {
+            allocator.free(q);
+            self.quant = null;
+        }
+    }
+
+    /// Refresh the straight-through octal copy of the weights. Each output
+    /// column is quantized independently to 8 signed levels (-4..3) with
+    /// scale max_abs/4.
+    fn refreshQuantOctal(self: *Param, allocator: std.mem.Allocator, in_dim: usize, out_dim: usize) !void {
+        if (self.data.len != in_dim * out_dim) return error.InvalidConfig;
+        if (self.quant == null or self.quant.?.len != self.data.len) {
+            if (self.quant) |q| allocator.free(q);
+            self.quant = try allocator.alloc(f64, self.data.len);
+        }
+        const dst = self.quant.?;
+        for (0..out_dim) |o| {
+            var max_abs: f64 = 0.0;
+            for (0..in_dim) |i| max_abs = @max(max_abs, @abs(self.data[i * out_dim + o]));
+            const scale = max_abs / 4.0;
+            for (0..in_dim) |i| {
+                if (scale <= 0) {
+                    dst[i * out_dim + o] = 0.0;
+                } else {
+                    const q = @max(-4.0, @min(3.0, @round(self.data[i * out_dim + o] / scale)));
+                    dst[i * out_dim + o] = q * scale;
+                }
+            }
+        }
+    }
+
+    /// Refresh the straight-through binary copy of the weights. Each output
+    /// column is quantized to two levels (-scale, +scale) with scale = mean abs.
+    fn refreshQuantBinary(self: *Param, allocator: std.mem.Allocator, in_dim: usize, out_dim: usize) !void {
+        if (self.data.len != in_dim * out_dim) return error.InvalidConfig;
+        if (self.quant == null or self.quant.?.len != self.data.len) {
+            if (self.quant) |q| allocator.free(q);
+            self.quant = try allocator.alloc(f64, self.data.len);
+        }
+        const dst = self.quant.?;
+        for (0..out_dim) |o| {
+            var sum_abs: f64 = 0.0;
+            for (0..in_dim) |i| sum_abs += @abs(self.data[i * out_dim + o]);
+            const scale = if (in_dim == 0) 0.0 else sum_abs / @as(f64, @floatFromInt(in_dim));
+            for (0..in_dim) |i| {
+                const v = self.data[i * out_dim + o];
+                dst[i * out_dim + o] = if (scale <= 0) 0.0 else if (v >= 0) scale else -scale;
+            }
+        }
+    }
+
+    /// Build binary rows for inference. Weight data is [in][out]; BinMat stores
+    /// rows by output [out][in], so transpose while copying.
+    fn buildBin(self: *Param, allocator: std.mem.Allocator, in_dim: usize, out_dim: usize) !void {
+        if (self.bin != null) return;
+        if (self.data.len != in_dim * out_dim) return error.InvalidConfig;
+        const vals = try allocator.alloc(f64, self.data.len);
+        defer allocator.free(vals);
+        for (0..in_dim) |i| {
+            const row = self.data[i * out_dim .. (i + 1) * out_dim];
+            for (row, 0..) |v, o| vals[o * in_dim + i] = v;
+        }
+        self.bin = try trinary.BinMat.fromFloats(allocator, vals, out_dim, in_dim);
+    }
+
+    /// Build trinary bit-plane rows for inference. Weight data is [in][out];
+    /// TritMat stores rows by output [out][in], so transpose while copying.
+    fn buildTrit(self: *Param, allocator: std.mem.Allocator, in_dim: usize, out_dim: usize) !void {
+        if (self.trit != null) return;
+        if (self.data.len != in_dim * out_dim) return error.InvalidConfig;
+        const vals = try allocator.alloc(f64, self.data.len);
+        defer allocator.free(vals);
+        for (0..in_dim) |i| {
+            const row = self.data[i * out_dim .. (i + 1) * out_dim];
+            for (row, 0..) |v, o| vals[o * in_dim + i] = v;
+        }
+        self.trit = try trinary.TritMat.fromFloats(allocator, vals, out_dim, in_dim);
+    }
+
+    /// Build octal rows for inference. Weight data is [in][out]; OctMat stores
+    /// rows by output [out][in], so transpose while copying.
+    fn buildOct(self: *Param, allocator: std.mem.Allocator, in_dim: usize, out_dim: usize) !void {
+        if (self.oct != null) return;
+        if (self.data.len != in_dim * out_dim) return error.InvalidConfig;
+        const vals = try allocator.alloc(f64, self.data.len);
+        defer allocator.free(vals);
+        for (0..in_dim) |i| {
+            const row = self.data[i * out_dim .. (i + 1) * out_dim];
+            for (row, 0..) |v, o| vals[o * in_dim + i] = v;
+        }
+        self.oct = try trinary.OctMat.fromFloats(allocator, vals, out_dim, in_dim);
     }
 
     /// Build a packed ternary cache (2 bits/weight) for fast inference.
@@ -363,6 +515,18 @@ pub const LanguageModel = struct {
     b_out: Param,
     layers: []Layer,
     step_count: usize = 0,
+    /// Straight-through trinary weight training (QAT). When on, dense layers
+    /// use ternary quantized weights in forward and for input gradients in
+    /// backward; Adam still updates the full precision master weights.
+    trinary_training: bool = false,
+    /// Straight-through octal weight training (QAT).
+    octal_training: bool = false,
+    /// Straight-through binary (2-level) weight training (QAT).
+    binary_training: bool = false,
+    /// Mixed QAT: trinary MLP weights inside an octal attention/output base.
+    mixed_training: bool = false,
+    /// True when the QAT quantized weight cache is stale after an update.
+    qat_cache_dirty: bool = true,
 
     pub fn init(allocator: std.mem.Allocator, config: Config, rng: std.Random) !LanguageModel {
         try config.validate();
@@ -397,6 +561,10 @@ pub const LanguageModel = struct {
         return .{
             .allocator = allocator,
             .config = config,
+            .trinary_training = false,
+            .octal_training = false,
+            .binary_training = false,
+            .mixed_training = false,
             .tok_emb = tok_emb,
             .pos_emb = pos_emb,
             .lnf_gamma = lnf_gamma,
@@ -431,6 +599,220 @@ pub const LanguageModel = struct {
             try layer.params[P.w1].buildTernaryCache(self.allocator);
             try layer.params[P.w2].buildTernaryCache(self.allocator);
         }
+    }
+
+    /// Opt-in inference path: run dense layers on the virtual trinary machine
+    /// (ternary bit-plane weights with int8 activations, popcount math). Default
+    /// float path stays unchanged until this is called. Use for inference
+    /// (generate/evaluate/nextLogits) only.
+    pub fn enableTrinaryInference(self: *LanguageModel) !void {
+        const cfg = self.config;
+        const dim = cfg.embed_dim;
+        try self.w_out.buildTrit(self.allocator, dim, cfg.vocab_size);
+        for (self.layers) |*layer| {
+            try layer.params[P.wq].buildTrit(self.allocator, dim, dim);
+            try layer.params[P.wk].buildTrit(self.allocator, dim, dim);
+            try layer.params[P.wv].buildTrit(self.allocator, dim, dim);
+            try layer.params[P.wo].buildTrit(self.allocator, dim, dim);
+            try layer.params[P.w1].buildTrit(self.allocator, dim, cfg.mlp_dim);
+            try layer.params[P.w2].buildTrit(self.allocator, cfg.mlp_dim, dim);
+        }
+    }
+
+    /// Drop the trinary inference caches and return to the float path.
+    pub fn disableTrinaryInference(self: *LanguageModel) void {
+        self.w_out.clearTrit(self.allocator);
+        for (self.layers) |*layer| {
+            for (&layer.params) |*p| p.clearTrit(self.allocator);
+        }
+    }
+
+    /// Opt-in inference path: run dense layers with 8-level octal weights and
+    /// int8 activations on the vectorized row-major i8 path.
+    pub fn enableOctalInference(self: *LanguageModel) !void {
+        const cfg = self.config;
+        const dim = cfg.embed_dim;
+        try self.w_out.buildOct(self.allocator, dim, cfg.vocab_size);
+        for (self.layers) |*layer| {
+            try layer.params[P.wq].buildOct(self.allocator, dim, dim);
+            try layer.params[P.wk].buildOct(self.allocator, dim, dim);
+            try layer.params[P.wv].buildOct(self.allocator, dim, dim);
+            try layer.params[P.wo].buildOct(self.allocator, dim, dim);
+            try layer.params[P.w1].buildOct(self.allocator, dim, cfg.mlp_dim);
+            try layer.params[P.w2].buildOct(self.allocator, cfg.mlp_dim, dim);
+        }
+    }
+
+    /// Drop the octal inference caches and return to the float path.
+    pub fn disableOctalInference(self: *LanguageModel) void {
+        self.w_out.clearOct(self.allocator);
+        for (self.layers) |*layer| {
+            for (&layer.params) |*p| p.clearOct(self.allocator);
+        }
+    }
+
+    /// Opt-in inference path: run dense layers with 2-level binary weights
+    /// (sign with mean-abs row scale) and int8 activations.
+    pub fn enableBinaryInference(self: *LanguageModel) !void {
+        const cfg = self.config;
+        const dim = cfg.embed_dim;
+        try self.w_out.buildBin(self.allocator, dim, cfg.vocab_size);
+        for (self.layers) |*layer| {
+            try layer.params[P.wq].buildBin(self.allocator, dim, dim);
+            try layer.params[P.wk].buildBin(self.allocator, dim, dim);
+            try layer.params[P.wv].buildBin(self.allocator, dim, dim);
+            try layer.params[P.wo].buildBin(self.allocator, dim, dim);
+            try layer.params[P.w1].buildBin(self.allocator, dim, cfg.mlp_dim);
+            try layer.params[P.w2].buildBin(self.allocator, cfg.mlp_dim, dim);
+        }
+    }
+
+    /// Drop the binary inference caches and return to the float path.
+    pub fn disableBinaryInference(self: *LanguageModel) void {
+        self.w_out.clearBin(self.allocator);
+        for (self.layers) |*layer| {
+            for (&layer.params) |*p| p.clearBin(self.allocator);
+        }
+    }
+
+    /// Opt-in inference path: octal attention and output with trinary MLP
+    /// weights inside each transformer block.
+    pub fn enableMixedInference(self: *LanguageModel) !void {
+        const cfg = self.config;
+        const dim = cfg.embed_dim;
+        try self.w_out.buildOct(self.allocator, dim, cfg.vocab_size);
+        for (self.layers) |*layer| {
+            try layer.params[P.wq].buildOct(self.allocator, dim, dim);
+            try layer.params[P.wk].buildOct(self.allocator, dim, dim);
+            try layer.params[P.wv].buildOct(self.allocator, dim, dim);
+            try layer.params[P.wo].buildOct(self.allocator, dim, dim);
+            try layer.params[P.w1].buildTrit(self.allocator, dim, cfg.mlp_dim);
+            try layer.params[P.w2].buildTrit(self.allocator, cfg.mlp_dim, dim);
+        }
+    }
+
+    /// Drop the mixed inference caches and return to the float path.
+    pub fn disableMixedInference(self: *LanguageModel) void {
+        self.w_out.clearOct(self.allocator);
+        for (self.layers) |*layer| {
+            for (&layer.params) |*p| {
+                p.clearOct(self.allocator);
+                p.clearTrit(self.allocator);
+            }
+        }
+    }
+
+    /// Enable or disable straight-through trinary weight training (QAT).
+    pub fn setTrinaryTraining(self: *LanguageModel, enabled: bool) void {
+        self.trinary_training = enabled;
+        if (enabled) {
+            self.octal_training = false;
+            self.binary_training = false;
+            self.mixed_training = false;
+            self.qat_cache_dirty = true;
+        }
+    }
+
+    /// Return true while straight-through trinary weight training is on.
+    pub fn trinaryTraining(self: *const LanguageModel) bool {
+        return self.trinary_training;
+    }
+
+    /// Enable or disable straight-through octal weight training (QAT).
+    pub fn setOctalTraining(self: *LanguageModel, enabled: bool) void {
+        self.octal_training = enabled;
+        if (enabled) {
+            self.trinary_training = false;
+            self.binary_training = false;
+            self.mixed_training = false;
+            self.qat_cache_dirty = true;
+        }
+    }
+
+    /// Return true while straight-through octal weight training is on.
+    pub fn octalTraining(self: *const LanguageModel) bool {
+        return self.octal_training;
+    }
+
+    /// Enable or disable straight-through binary (2-level) weight training (QAT).
+    pub fn setBinaryTraining(self: *LanguageModel, enabled: bool) void {
+        self.binary_training = enabled;
+        if (enabled) {
+            self.trinary_training = false;
+            self.octal_training = false;
+            self.mixed_training = false;
+            self.qat_cache_dirty = true;
+        }
+    }
+
+    /// Return true while straight-through binary weight training is on.
+    pub fn binaryTraining(self: *const LanguageModel) bool {
+        return self.binary_training;
+    }
+
+    /// Enable or disable mixed QAT (trinary MLP inside octal attention/output).
+    pub fn setMixedTraining(self: *LanguageModel, enabled: bool) void {
+        self.mixed_training = enabled;
+        if (enabled) {
+            self.trinary_training = false;
+            self.octal_training = false;
+            self.binary_training = false;
+            self.qat_cache_dirty = true;
+        }
+    }
+
+    /// Return true while mixed octal/trinary training is on.
+    pub fn mixedTraining(self: *const LanguageModel) bool {
+        return self.mixed_training;
+    }
+
+    fn qatActive(self: *const LanguageModel) bool {
+        return self.binary_training or self.trinary_training or self.octal_training or self.mixed_training;
+    }
+
+    const QatFormat = enum { trinary, octal, binary };
+
+    fn refreshQatParamAs(self: *LanguageModel, p: *Param, in_dim: usize, out_dim: usize, format: QatFormat) !void {
+        switch (format) {
+            .binary => try p.refreshQuantBinary(self.allocator, in_dim, out_dim),
+            .octal => try p.refreshQuantOctal(self.allocator, in_dim, out_dim),
+            .trinary => try p.refreshQuant(self.allocator, in_dim, out_dim),
+        }
+    }
+
+    /// Rebuild the straight-through quantized weight copies used in QAT forward.
+    /// The cache is rebuilt only after an optimizer update, not on every call.
+    fn refreshTrinaryTrainingWeights(self: *LanguageModel) !void {
+        if (!self.qat_cache_dirty) return;
+        const cfg = self.config;
+        const dim = cfg.embed_dim;
+        const attn_format: QatFormat = if (self.binary_training)
+            .binary
+        else if (self.trinary_training)
+            .trinary
+        else
+            .octal;
+        const mlp_format: QatFormat = if (self.binary_training)
+            .binary
+        else if (self.trinary_training or self.mixed_training)
+            .trinary
+        else
+            .octal;
+        try self.refreshQatParamAs(&self.w_out, dim, cfg.vocab_size, attn_format);
+        for (self.layers) |*layer| {
+            try self.refreshQatParamAs(&layer.params[P.wq], dim, dim, attn_format);
+            try self.refreshQatParamAs(&layer.params[P.wk], dim, dim, attn_format);
+            try self.refreshQatParamAs(&layer.params[P.wv], dim, dim, attn_format);
+            try self.refreshQatParamAs(&layer.params[P.wo], dim, dim, attn_format);
+            try self.refreshQatParamAs(&layer.params[P.w1], dim, cfg.mlp_dim, mlp_format);
+            try self.refreshQatParamAs(&layer.params[P.w2], cfg.mlp_dim, dim, mlp_format);
+        }
+        self.qat_cache_dirty = false;
+    }
+
+    /// Quantize all dense weight matrices now (useful before evaluate in QAT).
+    pub fn quantizeForTrinaryTraining(self: *LanguageModel) !void {
+        try self.refreshTrinaryTrainingWeights();
     }
 
     pub fn parameterCount(self: *const LanguageModel) usize {
@@ -501,6 +883,7 @@ pub const LanguageModel = struct {
         for (self.layers) |*layer| {
             for (&layer.params) |*p| p.adamStep(self.config, self.step_count);
         }
+        self.qat_cache_dirty = true;
     }
 
     /// One training step: predict `targets` from `inputs`, backprop, Adam update.
@@ -527,6 +910,7 @@ pub const LanguageModel = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
+        if (self.qatActive()) try self.refreshTrinaryTrainingWeights();
         const fwd = try self.forward(arena, inputs);
         return self.backward(arena, inputs, targets, fwd);
     }
@@ -581,9 +965,10 @@ pub const LanguageModel = struct {
     }
 
     /// Cross-entropy loss without changing the weights.
-    pub fn evaluate(self: *const LanguageModel, allocator: std.mem.Allocator, inputs: []const u16, targets: []const u16) !f64 {
+    pub fn evaluate(self: *LanguageModel, allocator: std.mem.Allocator, inputs: []const u16, targets: []const u16) !f64 {
         if (inputs.len == 0 or inputs.len != targets.len or inputs.len > self.config.context_len)
             return error.InvalidSequence;
+        if (self.qatActive()) try self.refreshTrinaryTrainingWeights();
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
         const fwd = try self.forward(arena_state.allocator(), inputs);
@@ -608,7 +993,7 @@ pub const LanguageModel = struct {
     /// `temperature` 0 means pick the most likely token (greedy).
     /// The caller owns the returned token slice, which includes the prompt.
     pub fn generate(
-        self: *const LanguageModel,
+        self: *LanguageModel,
         allocator: std.mem.Allocator,
         prompt: []const u16,
         max_new: usize,
@@ -619,6 +1004,8 @@ pub const LanguageModel = struct {
         for (prompt) |token| {
             if (token >= self.config.vocab_size) return error.InvalidToken;
         }
+        // QAT generation reuses one quantized weight snapshot for all tokens.
+        if (self.qatActive()) try self.refreshTrinaryTrainingWeights();
 
         var tokens: std.ArrayList(u16) = .empty;
         defer tokens.deinit(allocator);
@@ -643,7 +1030,7 @@ pub const LanguageModel = struct {
     /// Encode `prompt` text, generate tokens, and decode them back to text.
     /// The caller owns the returned text.
     pub fn generateText(
-        self: *const LanguageModel,
+        self: *LanguageModel,
         allocator: std.mem.Allocator,
         prompt: []const u8,
         max_new: usize,
@@ -1287,9 +1674,9 @@ pub const LanguageModel = struct {
             const q = try arena.alloc(f64, t_count * dim);
             const k = try arena.alloc(f64, t_count * dim);
             const v = try arena.alloc(f64, t_count * dim);
-            linearForward(ln1, layer.weight(P.wq), layer.data(P.bq), q, t_count, dim, dim);
-            linearForward(ln1, layer.weight(P.wk), layer.data(P.bk), k, t_count, dim, dim);
-            linearForward(ln1, layer.weight(P.wv), layer.data(P.bv), v, t_count, dim, dim);
+            linearForward(ln1, layer.weight(P.wq), layer.data(P.bq), q, t_count, dim, dim, self.qatActive());
+            linearForward(ln1, layer.weight(P.wk), layer.data(P.bk), k, t_count, dim, dim, self.qatActive());
+            linearForward(ln1, layer.weight(P.wv), layer.data(P.bv), v, t_count, dim, dim, self.qatActive());
 
             const attn_probs = try arena.alloc(f64, heads * t_count * t_count);
             @memset(attn_probs, 0.0);
@@ -1329,7 +1716,7 @@ pub const LanguageModel = struct {
             }
 
             const attn_out = try arena.alloc(f64, t_count * dim);
-            linearForward(attn_ctx, layer.weight(P.wo), layer.data(P.bo), attn_out, t_count, dim, dim);
+            linearForward(attn_ctx, layer.weight(P.wo), layer.data(P.bo), attn_out, t_count, dim, dim, self.qatActive());
             const x1 = try arena.alloc(f64, t_count * dim);
             for (0..t_count * dim) |i| x1[i] = x[i] + attn_out[i];
 
@@ -1349,11 +1736,11 @@ pub const LanguageModel = struct {
 
             const mlp_pre = try arena.alloc(f64, t_count * mlp);
             const mlp_act = try arena.alloc(f64, t_count * mlp);
-            linearForward(ln2, layer.weight(P.w1), layer.data(P.b1), mlp_pre, t_count, dim, mlp);
+            linearForward(ln2, layer.weight(P.w1), layer.data(P.b1), mlp_pre, t_count, dim, mlp, self.qatActive());
             for (mlp_pre, 0..) |z, i| mlp_act[i] = if (z > 0.0) z else 0.0;
 
             const mlp_out = try arena.alloc(f64, t_count * dim);
-            linearForward(mlp_act, layer.weight(P.w2), layer.data(P.b2), mlp_out, t_count, mlp, dim);
+            linearForward(mlp_act, layer.weight(P.w2), layer.data(P.b2), mlp_out, t_count, mlp, dim, self.qatActive());
             const x2 = try arena.alloc(f64, t_count * dim);
             for (0..t_count * dim) |i| x2[i] = x1[i] + mlp_out[i];
 
@@ -1391,7 +1778,7 @@ pub const LanguageModel = struct {
             );
         }
         const logits = try arena.alloc(f64, t_count * cfg.vocab_size);
-        linearForward(lnf_out, &self.w_out, self.b_out.data, logits, t_count, dim, cfg.vocab_size);
+        linearForward(lnf_out, &self.w_out, self.b_out.data, logits, t_count, dim, cfg.vocab_size, self.qatActive());
 
         return .{
             .acts = acts,
@@ -1441,7 +1828,7 @@ pub const LanguageModel = struct {
         }
 
         const dxf = try arena.alloc(f64, t_count * dim);
-        linearBackward(fwd.lnf_out, self.w_out.data, dlogits, dxf, self.w_out.grad, self.b_out.grad, t_count, dim, vocab);
+        linearBackward(fwd.lnf_out, dxWeight(&self.w_out, self.qatActive()), dlogits, dxf, self.w_out.grad, self.b_out.grad, t_count, dim, vocab);
 
         var d_x = try arena.alloc(f64, t_count * dim);
         for (0..t_count) |t| {
@@ -1464,7 +1851,7 @@ pub const LanguageModel = struct {
 
             // MLP block: x2 = x1 + W2 * relu(W1 * LN2(x1) + b1) + b2
             const d_mlp_act = try arena.alloc(f64, t_count * mlp);
-            linearBackward(act.mlp_act, layer.data(P.w2), d_x, d_mlp_act, layer.grad(P.w2), layer.grad(P.b2), t_count, mlp, dim);
+            linearBackward(act.mlp_act, dxWeight(layer.weight(P.w2), self.qatActive()), d_x, d_mlp_act, layer.grad(P.w2), layer.grad(P.b2), t_count, mlp, dim);
 
             const d_mlp_pre = try arena.alloc(f64, t_count * mlp);
             for (0..t_count * mlp) |i| {
@@ -1472,7 +1859,7 @@ pub const LanguageModel = struct {
             }
 
             const d_ln2 = try arena.alloc(f64, t_count * dim);
-            linearBackward(act.ln2, layer.data(P.w1), d_mlp_pre, d_ln2, layer.grad(P.w1), layer.grad(P.b1), t_count, dim, mlp);
+            linearBackward(act.ln2, dxWeight(layer.weight(P.w1), self.qatActive()), d_mlp_pre, d_ln2, layer.grad(P.w1), layer.grad(P.b1), t_count, dim, mlp);
 
             const d_ln2_in = try arena.alloc(f64, t_count * dim);
             for (0..t_count) |t| {
@@ -1492,7 +1879,7 @@ pub const LanguageModel = struct {
 
             // Attention block: x1 = x + Wo * attention(Q, K, V) + bo
             const d_attn_ctx = try arena.alloc(f64, t_count * dim);
-            linearBackward(act.attn_ctx, layer.data(P.wo), d_x1, d_attn_ctx, layer.grad(P.wo), layer.grad(P.bo), t_count, dim, dim);
+            linearBackward(act.attn_ctx, dxWeight(layer.weight(P.wo), self.qatActive()), d_x1, d_attn_ctx, layer.grad(P.wo), layer.grad(P.bo), t_count, dim, dim);
 
             const dq = try arena.alloc(f64, t_count * dim);
             const dk = try arena.alloc(f64, t_count * dim);
@@ -1503,11 +1890,11 @@ pub const LanguageModel = struct {
             @memset(d_ln1, 0.0);
             const d_ln1_tmp = try arena.alloc(f64, t_count * dim);
 
-            linearBackward(act.ln1, layer.data(P.wq), dq, d_ln1_tmp, layer.grad(P.wq), layer.grad(P.bq), t_count, dim, dim);
+            linearBackward(act.ln1, dxWeight(layer.weight(P.wq), self.qatActive()), dq, d_ln1_tmp, layer.grad(P.wq), layer.grad(P.bq), t_count, dim, dim);
             for (0..t_count * dim) |i| d_ln1[i] += d_ln1_tmp[i];
-            linearBackward(act.ln1, layer.data(P.wk), dk, d_ln1_tmp, layer.grad(P.wk), layer.grad(P.bk), t_count, dim, dim);
+            linearBackward(act.ln1, dxWeight(layer.weight(P.wk), self.qatActive()), dk, d_ln1_tmp, layer.grad(P.wk), layer.grad(P.bk), t_count, dim, dim);
             for (0..t_count * dim) |i| d_ln1[i] += d_ln1_tmp[i];
-            linearBackward(act.ln1, layer.data(P.wv), dv, d_ln1_tmp, layer.grad(P.wv), layer.grad(P.bv), t_count, dim, dim);
+            linearBackward(act.ln1, dxWeight(layer.weight(P.wv), self.qatActive()), dv, d_ln1_tmp, layer.grad(P.wv), layer.grad(P.bv), t_count, dim, dim);
             for (0..t_count * dim) |i| d_ln1[i] += d_ln1_tmp[i];
 
             const d_ln1_in = try arena.alloc(f64, t_count * dim);
@@ -1612,13 +1999,81 @@ const LinearFwdCtx = struct {
     out: []f64,
     in_dim: usize,
     out_dim: usize,
+    trinary_training: bool,
 };
+
+/// Run one row through the opt-in trinary bit-plane kernel when available.
+fn quantizeActivationInt8(x_row: []const f64, xq: []i8) f64 {
+    var max_abs: f64 = 0.0;
+    for (x_row) |v| max_abs = @max(max_abs, @abs(v));
+    const inv: f64 = if (max_abs == 0) 0.0 else 127.0 / max_abs;
+    const x_scale: f64 = if (max_abs == 0) 1.0 else max_abs / 127.0;
+    for (x_row, 0..) |v, i| {
+        xq[i] = @intFromFloat(@round(std.math.clamp(v * inv, -127.0, 127.0)));
+    }
+    return x_scale;
+}
+
+/// Ternary weights multiply int8 activations (symmetric per-row scale) for
+/// better quality than rounding activations to trits.
+/// Returns false when no trinary cache is built or the matrix is too large.
+fn linearForwardTrit(w: *const Param, x_row: []const f64, out_row: []f64, b: ?[]const f64) bool {
+    const tm = if (w.trit) |*t| t else return false;
+    const in_dim = x_row.len;
+    if (tm.cols != in_dim or tm.rows != out_row.len) return false;
+    if (in_dim > trinary.TritMat.max_int8_cols) return false;
+    var xq_buf: [trinary.TritMat.max_int8_cols]i8 = undefined;
+    const xq = xq_buf[0..in_dim];
+    const x_scale = quantizeActivationInt8(x_row, xq);
+    tm.matvecInt8(xq, x_scale, out_row);
+    if (b) |bb| {
+        for (out_row, bb) |*dst, bv| dst.* += bv;
+    }
+    return true;
+}
+
+/// Binary weights with int8 activations on the vectorized row-major path.
+/// Returns false when no binary cache is built or the matrix is too large.
+fn linearForwardBin(w: *const Param, x_row: []const f64, out_row: []f64, b: ?[]const f64) bool {
+    const bm = if (w.bin) |*v| v else return false;
+    const in_dim = x_row.len;
+    if (bm.cols != in_dim or bm.rows != out_row.len) return false;
+    if (in_dim > trinary.TritMat.max_int8_cols) return false;
+    var xq_buf: [trinary.TritMat.max_int8_cols]i8 = undefined;
+    const xq = xq_buf[0..in_dim];
+    const x_scale = quantizeActivationInt8(x_row, xq);
+    bm.matvecInt8(xq, x_scale, out_row);
+    if (b) |bb| {
+        for (out_row, bb) |*dst, bv| dst.* += bv;
+    }
+    return true;
+}
+
+/// Octal weights with int8 activations on the vectorized row-major path.
+/// Returns false when no octal cache is built or the matrix is too large.
+fn linearForwardOct(w: *const Param, x_row: []const f64, out_row: []f64, b: ?[]const f64) bool {
+    const om = if (w.oct) |*o| o else return false;
+    const in_dim = x_row.len;
+    if (om.cols != in_dim or om.rows != out_row.len) return false;
+    if (in_dim > trinary.TritMat.max_int8_cols) return false;
+    var xq_buf: [trinary.TritMat.max_int8_cols]i8 = undefined;
+    const xq = xq_buf[0..in_dim];
+    const x_scale = quantizeActivationInt8(x_row, xq);
+    om.matvecInt8(xq, x_scale, out_row);
+    if (b) |bb| {
+        for (out_row, bb) |*dst, bv| dst.* += bv;
+    }
+    return true;
+}
 
 fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
     // Partition by token rows for contiguous row-major reads/writes.
     for (start..end) |t| {
         const x_row = ctx.x[t * ctx.in_dim .. (t + 1) * ctx.in_dim];
         const out_row = ctx.out[t * ctx.out_dim .. (t + 1) * ctx.out_dim];
+        if (linearForwardBin(ctx.w, x_row, out_row, ctx.b)) continue;
+        if (linearForwardOct(ctx.w, x_row, out_row, ctx.b)) continue;
+        if (linearForwardTrit(ctx.w, x_row, out_row, ctx.b)) continue;
         if (ctx.w.ternary_i8) |w_i8| {
             // Rule 1: int8-quantized activations + ternary weights (-1/0/1) => int32 add/sub accum.
             const scale_w = ctx.w.ternary_scale;
@@ -1725,6 +2180,7 @@ fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
                 for (out_row, bb) |*dst, bv| dst.* += bv;
             }
         } else {
+            const wdata = if (ctx.trinary_training) (ctx.w.quant orelse ctx.w.data) else ctx.w.data;
             if (ctx.b) |bb| {
                 @memcpy(out_row, bb);
             } else {
@@ -1732,7 +2188,7 @@ fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
             }
             for (0..ctx.in_dim) |i| {
                 const xi = x_row[i];
-                const w_row = ctx.w.data[i * ctx.out_dim .. (i + 1) * ctx.out_dim];
+                const w_row = wdata[i * ctx.out_dim .. (i + 1) * ctx.out_dim];
                 for (out_row, w_row) |*dst, wv| dst.* += xi * wv;
             }
         }
@@ -1748,16 +2204,20 @@ fn linearForward(
     tokens: usize,
     in_dim: usize,
     out_dim: usize,
+    trinary_training: bool,
 ) void {
     const total = tokens * out_dim;
     // Ternary path is per-output-row; parallelize when useful.
     if (train_threads > 1 and tokens >= 2 and total * in_dim >= parallel_work_threshold) {
-        runRange(LinearFwdCtx, LinearFwdCtx{ .x = x, .w = w, .b = b, .out = out, .in_dim = in_dim, .out_dim = out_dim }, linearForwardRange, tokens);
+        runRange(LinearFwdCtx, LinearFwdCtx{ .x = x, .w = w, .b = b, .out = out, .in_dim = in_dim, .out_dim = out_dim, .trinary_training = trinary_training }, linearForwardRange, tokens);
         return;
     }
     for (0..tokens) |t| {
         const x_row = x[t * in_dim .. (t + 1) * in_dim];
         const out_row = out[t * out_dim .. (t + 1) * out_dim];
+        if (linearForwardBin(w, x_row, out_row, b)) continue;
+        if (linearForwardOct(w, x_row, out_row, b)) continue;
+        if (linearForwardTrit(w, x_row, out_row, b)) continue;
         if (w.ternary_i8) |w_i8| {
             // Rule 1: int8-quantized activations + ternary weights (-1/0/1) => int32 add/sub accum.
             const scale_w = w.ternary_scale;
@@ -1846,6 +2306,7 @@ fn linearForward(
                 for (out_row, bb) |*dst, bv| dst.* += bv;
             }
         } else {
+            const wdata = if (trinary_training) (w.quant orelse w.data) else w.data;
             if (b) |bb| {
                 @memcpy(out_row, bb);
             } else {
@@ -1853,11 +2314,21 @@ fn linearForward(
             }
             for (0..in_dim) |i| {
                 const xi = x_row[i];
-                const w_row = w.data[i * out_dim .. (i + 1) * out_dim];
+                const w_row = wdata[i * out_dim .. (i + 1) * out_dim];
                 for (out_row, w_row) |*dst, wv| dst.* += xi * wv;
             }
         }
     }
+}
+
+/// Weight used for input gradients in backward. In QAT the forward pass used
+/// ternary quantized weights, so dx must use the same quantized weights; the
+/// weight gradient keeps the straight-through form (it does not depend on w).
+fn dxWeight(p: *const Param, trinary_training: bool) []const f64 {
+    if (trinary_training) {
+        if (p.quant) |q| return q;
+    }
+    return p.data;
 }
 
 const LinearBwdWeightCtx = struct {
@@ -2245,6 +2716,249 @@ test "save and load language model" {
     try std.testing.expectError(error.InvalidFile, LanguageModel.load(allocator, io, short_path));
 }
 
+test "trinary training quantization matches inference thresholds" {
+    const allocator = std.testing.allocator;
+    // Matrix is [in][out] = 2x3; each output column gets its own max/3 cutoff.
+    var data = [_]f64{
+        1.0, 0.2, -0.5,
+        -0.1, -0.9, 0.5,
+    };
+    var p = Param{ .data = &data, .grad = &.{}, .m = &.{}, .v = &.{} };
+    try p.refreshQuant(allocator, 2, 3);
+    defer p.clearQuant(allocator);
+    const q = p.quant.?;
+    const want = [_]f64{
+        1.0, 0.0, -0.5,
+        0.0, -0.9, 0.5,
+    };
+    for (want, q) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-12);
+}
+
+test "trinary-aware training keeps master weights and produces finite loss" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(77);
+    const cfg = Config{
+        .vocab_size = 4,
+        .context_len = 4,
+        .embed_dim = 4,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 8,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    model.setTrinaryTraining(true);
+    defer model.setTrinaryTraining(false);
+    const seq = [_]u16{ 1, 2, 3, 1 };
+    const tgt = [_]u16{ 2, 3, 1, 2 };
+    const loss0 = try model.trainStep(&seq, &tgt);
+    try std.testing.expect(std.math.isFinite(loss0));
+    try std.testing.expect(model.w_out.quant != null);
+    try std.testing.expect(model.layers[0].params[P.wq].quant != null);
+    for (0..20) |_| _ = try model.trainStep(&seq, &tgt);
+}
+
+test "trinary inference is opt-in and returns to float when disabled" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(5);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    const seq = [_]u16{ 1, 2, 3 };
+    const tgt = [_]u16{ 2, 3, 4 };
+    const float_before = try model.evaluate(allocator, &seq, &tgt);
+
+    try model.enableTrinaryInference();
+    const trit_loss = try model.evaluate(allocator, &seq, &tgt);
+    try std.testing.expect(std.math.isFinite(trit_loss) and trit_loss > 0);
+
+    model.disableTrinaryInference();
+    const float_after = try model.evaluate(allocator, &seq, &tgt);
+    try std.testing.expectApproxEqAbs(float_before, float_after, 1e-12);
+}
+
+test "octal training quantization matches inference thresholds" {
+    const allocator = std.testing.allocator;
+    // Matrix is [in][out] = 2x3; each output column gets its own max/4 scale.
+    var data = [_]f64{
+        1.0, 0.2, -0.5,
+        -0.1, -0.9, 0.5,
+    };
+    var p = Param{ .data = &data, .grad = &.{}, .m = &.{}, .v = &.{} };
+    try p.refreshQuantOctal(allocator, 2, 3);
+    defer p.clearQuant(allocator);
+    const q = p.quant.?;
+    const want = [_]f64{
+        0.75, 0.225, -0.5,
+        0.0, -0.9, 0.375,
+    };
+    for (want, q) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-12);
+}
+
+test "octal-aware training keeps master weights and produces finite loss" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(77);
+    const cfg = Config{
+        .vocab_size = 4,
+        .context_len = 4,
+        .embed_dim = 4,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 8,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    model.setOctalTraining(true);
+    defer model.setOctalTraining(false);
+    const seq = [_]u16{ 1, 2, 3, 1 };
+    const tgt = [_]u16{ 2, 3, 1, 2 };
+    const loss0 = try model.trainStep(&seq, &tgt);
+    try std.testing.expect(std.math.isFinite(loss0));
+    try std.testing.expect(model.w_out.quant != null);
+    try std.testing.expect(model.layers[0].params[P.wq].quant != null);
+    for (0..20) |_| _ = try model.trainStep(&seq, &tgt);
+}
+
+test "octal inference is opt-in and returns to float when disabled" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(5);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    const seq = [_]u16{ 1, 2, 3 };
+    const tgt = [_]u16{ 2, 3, 4 };
+    const float_before = try model.evaluate(allocator, &seq, &tgt);
+
+    try model.enableOctalInference();
+    const oct_loss = try model.evaluate(allocator, &seq, &tgt);
+    try std.testing.expect(std.math.isFinite(oct_loss) and oct_loss > 0);
+
+    model.disableOctalInference();
+    const float_after = try model.evaluate(allocator, &seq, &tgt);
+    try std.testing.expectApproxEqAbs(float_before, float_after, 1e-12);
+}
+
+test "binary training quantization matches inference thresholds" {
+    const allocator = std.testing.allocator;
+    // Matrix is [in][out] = 2x3; each output column gets its own mean-abs scale.
+    var data = [_]f64{
+        1.0, 0.2, -0.5,
+        -0.1, -0.9, 0.5,
+    };
+    var p = Param{ .data = &data, .grad = &.{}, .m = &.{}, .v = &.{} };
+    try p.refreshQuantBinary(allocator, 2, 3);
+    defer p.clearQuant(allocator);
+    const q = p.quant.?;
+    const want = [_]f64{
+        0.55, 0.55, -0.5,
+        -0.55, -0.55, 0.5,
+    };
+    for (want, q) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-12);
+}
+
+test "binary-aware training keeps master weights and produces finite loss" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(91);
+    const cfg = Config{
+        .vocab_size = 4,
+        .context_len = 4,
+        .embed_dim = 4,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 8,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    model.setBinaryTraining(true);
+    defer model.setBinaryTraining(false);
+    const seq = [_]u16{ 1, 2, 3, 1 };
+    const tgt = [_]u16{ 2, 3, 1, 2 };
+    const loss0 = try model.trainStep(&seq, &tgt);
+    try std.testing.expect(std.math.isFinite(loss0));
+    try std.testing.expect(model.w_out.quant != null);
+    try std.testing.expect(model.layers[0].params[P.wq].quant != null);
+    for (0..20) |_| _ = try model.trainStep(&seq, &tgt);
+}
+
+test "binary inference is opt-in and returns to float when disabled" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(5);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    const seq = [_]u16{ 1, 2, 3 };
+    const tgt = [_]u16{ 2, 3, 4 };
+    const float_before = try model.evaluate(allocator, &seq, &tgt);
+
+    try model.enableBinaryInference();
+    const bin_loss = try model.evaluate(allocator, &seq, &tgt);
+    try std.testing.expect(std.math.isFinite(bin_loss) and bin_loss > 0);
+
+    model.disableBinaryInference();
+    const float_after = try model.evaluate(allocator, &seq, &tgt);
+    try std.testing.expectApproxEqAbs(float_before, float_after, 1e-12);
+}
+
+test "mixed octal/trinary training and inference stay finite" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(101);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    model.setMixedTraining(true);
+    defer model.setMixedTraining(false);
+    const seq = [_]u16{ 1, 2, 3, 1 };
+    const tgt = [_]u16{ 2, 3, 1, 2 };
+    const loss0 = try model.trainStep(&seq, &tgt);
+    try std.testing.expect(std.math.isFinite(loss0));
+    try std.testing.expect(model.w_out.quant != null);
+    try std.testing.expect(model.layers[0].params[P.wq].quant != null);
+    try std.testing.expect(model.layers[0].params[P.w1].quant != null);
+
+    const seq3 = [_]u16{ 1, 2, 3 };
+    const tgt3 = [_]u16{ 2, 3, 4 };
+    const float_before = try model.evaluate(allocator, &seq3, &tgt3);
+    try model.enableMixedInference();
+    try std.testing.expect(model.layers[0].params[P.wq].oct != null);
+    try std.testing.expect(model.layers[0].params[P.w1].trit != null);
+    const mixed_loss = try model.evaluate(allocator, &seq3, &tgt3);
+    try std.testing.expect(std.math.isFinite(mixed_loss) and mixed_loss > 0);
+    model.disableMixedInference();
+    const float_after = try model.evaluate(allocator, &seq3, &tgt3);
+    try std.testing.expectApproxEqAbs(float_before, float_after, 1e-12);
+}
+
 test "language model rejects bad sequences" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(1);
@@ -2333,7 +3047,7 @@ test "linear forward falls back to float path when out_dim exceeds the int8 buff
         }
     }.get;
 
-    linearForward(x, &w, null, out, tokens, in_dim, out_dim);
+    linearForward(x, &w, null, out, tokens, in_dim, out_dim, false);
     for (0..tokens) |t| {
         for (0..out_dim) |o| {
             try std.testing.expectApproxEqAbs(expectedAt(x, w_i8, t, o, out_dim, 0.75), out[t * out_dim + o], 1e-12);
@@ -2342,7 +3056,7 @@ test "linear forward falls back to float path when out_dim exceeds the int8 buff
 
     // The worker-range path has the same guard.
     @memset(out, 0.0);
-    const ctx = LinearFwdCtx{ .x = x, .w = &w, .b = null, .out = out, .in_dim = in_dim, .out_dim = out_dim };
+    const ctx = LinearFwdCtx{ .x = x, .w = &w, .b = null, .out = out, .in_dim = in_dim, .out_dim = out_dim, .trinary_training = false };
     linearForwardRange(ctx, 0, tokens);
     for (0..tokens) |t| {
         for (0..out_dim) |o| {

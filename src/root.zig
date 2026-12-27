@@ -17,6 +17,8 @@ pub const docs = @import("docs.zig");
 pub const rlm = @import("rlm.zig");
 pub const rlm_cmd = @import("rlm_cmd.zig");
 pub const lp = @import("lp.zig");
+pub const trinary = @import("trinary.zig");
+pub const trit_text = @import("trit_text.zig");
 
 test {
     _ = @import("qa.zig");
@@ -33,4 +35,6 @@ test {
     _ = @import("docs.zig");
     _ = @import("lp.zig");
     _ = @import("rlm.zig");
+    _ = @import("trinary.zig");
+    _ = @import("trit_text.zig");
 }

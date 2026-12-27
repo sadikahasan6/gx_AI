@@ -29,8 +29,8 @@ If `--model` is not given, `serve` tries `asset/gx_ai-local.model` by default. I
 
 - `gx_ai init [name]` — create `.env`, sample `data/<name>.json`, and `models/`
 - `gx_ai train [--data <file-or-dir>] [--out <model.model>]` — train QA model from `.json`, `.jsonl`, `.txt`, or `.csv`
-- `gx_ai serve [--host IP] [--port PORT] [--model PATH] [--data DIR] [--lm-model PATH] [--lm-tok PATH] [--history PATH]` — start HTTP server & web chat UI
-- `gx_ai lm [options]` — train/run the scratch transformer LM (supports `--corpus`, `--bpe`, `--vocab`, `--steps`, `--accum`, `--threads`, `--schedule`, `--warmup`, `--save`, `--load`, `--compact`, `--save-every`)
+- `gx_ai serve [--host IP] [--port PORT] [--model PATH] [--data DIR] [--lm-model PATH] [--lm-tok PATH] [--lm-octal] [--lm-float] [--lm-trinary] [--history PATH]` — start HTTP server & web chat UI
+- `gx_ai lm [options]` — train/run the scratch transformer LM (supports `--corpus`, `--bpe`, `--vocab`, `--steps`, `--accum`, `--threads`, `--schedule`, `--warmup`, `--save`, `--load`, `--compact`, `--octal`, `--octal-train`, `--float`, `--trinary`, `--trinary-train`, `--binary`, `--binary-train`, `--mixed`, `--mixed-train`, `--save-every`)
 - `gx_ai rlm [options]` — train/run the constant-state recurrent LM prototype (supports `--corpus`, `--save`, `--load`, `--prompt`, `--steps`, `--gen`, `--temp`, `--embed`, `--hidden`, `--layers`, `--lr`)
 - `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model>` — merge QA, LM, and optional BPE tokenizer into one bundle
 - `gx_ai version` / `gx_ai upgrade` — print version (from `build.zig.zon`) or upgrade
@@ -43,6 +43,9 @@ If `--model` is not given, `serve` tries `asset/gx_ai-local.model` by default. I
 - `GX_MODEL_NAME` — display model name for `/v1/models`
 - `GX_DATA_DIR` — training data file/directory
 - `GX_LM_MODEL` / `GX_LM_TOK` — optional LM model and BPE tokenizer for hybrid mode
+- `GX_LM_OCTAL` — run LM dense layers with 8-level octal weights (default on). Set to `0`, `false`, `no`, or `off` to disable. The server flag is `--lm-octal`.
+- `GX_LM_FLOAT` — set to `1`, `true`, `yes`, or `on` to use the float LM path instead of the octal base (default off). The server flag is `--lm-float`.
+- `GX_LM_TRINARY` — set to `1`, `true`, `yes`, or `on` to run LM dense layers with ternary weights and int8 activations on the vectorized row-major int8 path (default off). The server flag is `--lm-trinary`; it takes precedence over octal.
 - `GX_DOCS_DIR` — doc memory dir with `.txt`/`.md` files for grounded retrieval (default `docs`)
 - `GX_HISTORY_PATH` — chat history file/directory (default `history/chat.json`)
 - `GX_TOP_K` — retrieved facts context count (default `3`)
@@ -59,6 +62,12 @@ Hybrid mode uses the QA model and an optional LM together.
 - If the LM fails or returns empty text, the exact QA answer is returned.
 - Rephrased LM replies are not cached. Cached repeats return the exact QA answer.
 - Name memory, simple arithmetic, and strong doc matches answer directly without the LM.
+- Octal base (default): `gx_ai lm` trains and runs the LM dense layers with 8-level octal weights (`-4..3`, per-row max/4 scale) by default. `gx_ai serve` enables octal inference for a loaded LM by default via `--lm-octal` / `GX_LM_OCTAL`. Use `--float` with `gx_ai lm`, or `--lm-float` / `GX_LM_FLOAT=1` with `gx_ai serve`, to use the float path instead.
+- Octal-aware training: `gx_ai lm --corpus notes.txt --octal-train ...` trains dense weights as 8-level octal values in the forward pass with straight-through gradients, while Adam updates full-precision master weights.
+- Binary and mixed modes: `--binary` / `--binary-train` use 2-level sign weights with a per-row mean-abs scale. `--mixed` / `--mixed-train` use trinary MLP weights inside octal attention and output layers.
+- Trinary opt-in: `gx_ai lm --load <model> --trinary ...` or `gx_ai serve --lm-trinary` (or `GX_LM_TRINARY=1` in `.env`) quantizes weight rows to trits and layer input rows to int8, then runs dense layers with a vectorized row-major int8 cache. Trinary takes precedence over the default octal path.
+- Trinary-aware training: `gx_ai lm --corpus notes.txt --trinary-train ...` trains dense weights as ternary values (per-output-row max/3 threshold) in the forward pass with straight-through gradients, while Adam updates full-precision master weights.
+- Trit Text output (GXTT1): a trinary text format where each UTF-8 byte is one 6-trit balanced ternary block (`+` = +1, `0` = 0, `-` = -1, byte value = byte - 128). Use `gx_ai serve --trinary-text` (or `GX_TRINARY_TEXT=1`; `--lm-trinary` turns it on) to add `trinary_content` beside the normal `content`. The finished answer is encoded to trits, then decoded back to UTF-8 for `content`.
 
 ## Endpoints
 
