@@ -48,6 +48,17 @@ If `--model` is not given, `serve` tries `asset/gx_ai-local.model` by default. I
 - `GX_TOP_K` — retrieved facts context count (default `3`)
 - `GX_API_TOKEN` — optional Bearer token required on `/v1/*` routes
 - `GX_CORS_ORIGIN` — optional `Access-Control-Allow-Origin` header value
+- `GX_QA_REPHRASE` — set to `0`, `false`, `no`, or `off` to skip LM rephrasing of QA matches and return the exact QA answer (default on)
+
+## Hybrid mode
+
+Hybrid mode uses the QA model and an optional LM together.
+
+- Without an LM, the QA classifier picks the best stored fact and returns its exact answer. This is the fast path.
+- With an LM loaded (`--lm-model` / `GX_LM_MODEL`, or a `merge` bundle), the QA classifier still picks the fact. The server then sends that fact to the LM as grounded context and returns the LM reply. Set `GX_QA_REPHRASE=0` to turn rephrasing off and get the exact QA answer instead.
+- If the LM fails or returns empty text, the exact QA answer is returned.
+- Rephrased LM replies are not cached. Cached repeats return the exact QA answer.
+- Name memory, simple arithmetic, and strong doc matches answer directly without the LM.
 
 ## Endpoints
 

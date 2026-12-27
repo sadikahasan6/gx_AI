@@ -125,6 +125,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\- `GX_TOP_K` — facts used per answer (default `3`)
         \\- `GX_API_TOKEN` — optional Bearer token for `/v1/*` routes
         \\- `GX_CORS_ORIGIN` — optional CORS origin
+        \\- `GX_QA_REPHRASE` — set to `0`/`false`/`off` to skip LM rephrasing and return the exact QA answer (default on)
         \\
         \\## Optional: language model (LM)
         \\
@@ -135,6 +136,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\```
         \\
         \\`--corpus` is a UTF-8 text file or a folder of `.txt`/`.md` files. `--bpe` trains a tokenizer on the corpus and stores it in the LM file. `merge` puts the QA model and LM in one file (add `--tok <file>` for a separate tokenizer). Without merge, run `gx_ai serve --lm-model models/lm.model` or set `GX_LM_MODEL`.
+        \\
+        \\## Hybrid mode
+        \\
+        \\The QA classifier always picks the fact. Without an LM, its exact stored answer is the reply (the fast path). With an LM loaded, the server sends the selected fact to the LM as grounded context and returns the LM reply. Set `GX_QA_REPHRASE=0` to turn rephrasing off and get the exact QA answer instead. If the LM fails or returns empty text, the exact QA answer is the reply. Rephrased LM replies are not cached.
         \\
         \\The experimental `gx_ai rlm` command trains and runs a constant-state recurrent LM: `gx_ai rlm --corpus notes.txt --steps 500 --save models/rlm.model --prompt "Hello"`. Run `gx_ai rlm --help` for all options.
         \\

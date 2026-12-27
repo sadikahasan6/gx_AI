@@ -284,6 +284,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     if (api_token) |t| {
         if (t.len == 0) api_token = null;
     }
+    qa_rephrase = envBool(env, "GX_QA_REPHRASE", true);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const raw = args[i];
@@ -1284,21 +1285,24 @@ fn handleRequest(
             const qa_fact = try state.answerer.tryFact(arena, chat.question);
             if (qa_fact) |fact| {
                 answer = fact.a;
-                // The exact QA answer is the fast path. When an LM is loaded, let it
-                // rephrase the selected fact as grounded context. Keep the exact QA
-                // answer when the LM fails or returns empty text.
+                // The exact QA answer is the fast path. When an LM is loaded and
+                // GX_QA_REPHRASE is on, let the LM rephrase the selected fact as
+                // grounded context. Keep the exact QA answer when rephrasing is off,
+                // or when the LM fails or returns empty text.
                 if (state.lm) |lm| {
-                    var facts_ctx: std.ArrayList(u8) = .empty;
-                    try facts_ctx.appendSlice(arena, "- Q: ");
-                    try facts_ctx.appendSlice(arena, fact.q);
-                    try facts_ctx.appendSlice(arena, "\n  A: ");
-                    try facts_ctx.appendSlice(arena, fact.a);
-                    try facts_ctx.appendSlice(arena, "\n");
-                    if (generateGrounded(io, arena, state, lm, from_ui, chat.question, facts_ctx.items)) |reply| {
-                        if (reply.text.len > 0) {
-                            answer = reply.text;
-                            lm_new_tokens = reply.new_tokens;
-                            used_lm = true;
+                    if (qa_rephrase) {
+                            var facts_ctx: std.ArrayList(u8) = .empty;
+                        try facts_ctx.appendSlice(arena, "- Q: ");
+                        try facts_ctx.appendSlice(arena, fact.q);
+                        try facts_ctx.appendSlice(arena, "\n  A: ");
+                        try facts_ctx.appendSlice(arena, fact.a);
+                        try facts_ctx.appendSlice(arena, "\n");
+                        if (generateGrounded(io, arena, state, lm, from_ui, chat.question, facts_ctx.items)) |reply| {
+                            if (reply.text.len > 0) {
+                                answer = reply.text;
+                                lm_new_tokens = reply.new_tokens;
+                                used_lm = true;
+                            }
                         }
                     }
                 }
@@ -1452,6 +1456,8 @@ pub fn sanitizeUtf8(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
 
 var cors_origin: ?[]const u8 = null;
 var api_token: ?[]const u8 = null;
+/// When true, a QA match goes to the loaded LM for rephrasing.
+var qa_rephrase: bool = true;
 
 fn respond(
     request: *std.http.Server.Request,
@@ -1661,6 +1667,17 @@ fn envGet(env: Env, key: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, e.key, key)) return e.value;
     }
     return null;
+}
+
+/// Parse a boolean env value. Missing or unknown values return `default_value`.
+fn envBool(env: Env, key: []const u8, default_value: bool) bool {
+    const raw = std.mem.trim(u8, envGet(env, key) orelse return default_value, " \t\r\n");
+    if (raw.len == 0) return default_value;
+    if (std.ascii.eqlIgnoreCase(raw, "0") or std.ascii.eqlIgnoreCase(raw, "false") or
+        std.ascii.eqlIgnoreCase(raw, "no") or std.ascii.eqlIgnoreCase(raw, "off")) return false;
+    if (std.ascii.eqlIgnoreCase(raw, "1") or std.ascii.eqlIgnoreCase(raw, "true") or
+        std.ascii.eqlIgnoreCase(raw, "yes") or std.ascii.eqlIgnoreCase(raw, "on")) return true;
+    return default_value;
 }
 
 const serve_usage =
@@ -2946,6 +2963,7 @@ test "env parsing handles quotes, comments, export, and bad lines" {
         \\1BAD=x
         \\=novalue
         \\GX_TOP_K=5
+        \\GX_QA_REPHRASE=off
     );
     try std.testing.expectEqualStrings("8080", envGet(env, "GX_PORT").?);
     try std.testing.expectEqualStrings("127.0.0.1", envGet(env, "GX_HOST").?);
@@ -2955,7 +2973,11 @@ test "env parsing handles quotes, comments, export, and bad lines" {
     try std.testing.expectEqualStrings("5", envGet(env, "GX_TOP_K").?);
     try std.testing.expect(envGet(env, "1BAD") == null);
     try std.testing.expect(envGet(env, "not a key value line") == null);
-    try std.testing.expectEqual(@as(usize, 6), env.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 7), env.entries.items.len);
+    try std.testing.expect(!envBool(env, "GX_QA_REPHRASE", true));
+    try std.testing.expect(!envBool(env, "GX_QA_REPHRASE", false));
+    try std.testing.expect(envBool(env, "GX_UNSET_FLAG", true));
+    try std.testing.expect(!envBool(env, "GX_UNSET_FLAG", false));
 }
 
 test "session ids use wall time and differ" {
@@ -3374,6 +3396,9 @@ test "hybrid server rephrases QA answers with the LM and keeps the exact fallbac
     const old_token = api_token;
     defer api_token = old_token;
     api_token = null;
+    const old_rephrase = qa_rephrase;
+    defer qa_rephrase = old_rephrase;
+    qa_rephrase = true;
 
     const localhost = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     var listener = try localhost.listen(io, .{ .reuse_address = true });
@@ -3393,6 +3418,14 @@ test "hybrid server rephrases QA answers with the LM and keeps the exact fallbac
     const r_lm = try testHttpRequest(io, &listener, &hybrid_state, &addr, a, req);
     try std.testing.expect(std.mem.startsWith(u8, r_lm, "HTTP/1.1 200"));
     try std.testing.expect(std.mem.indexOf(u8, r_lm, "\"model\":\"gx_ai-lm\"") != null);
+
+    // With rephrasing off, the exact QA answer comes back even with the LM loaded.
+    qa_rephrase = false;
+    const r_off = try testHttpRequest(io, &listener, &hybrid_state, &addr, a, req);
+    try std.testing.expect(std.mem.startsWith(u8, r_off, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, r_off, "The moon is mostly rock and dust.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_off, "\"model\":\"gx_ai-local\"") != null);
+    qa_rephrase = true;
 
     // Without the LM, the exact QA answer is the fast path (and was not hidden
     // by a cached rephrased reply).
