@@ -31,6 +31,7 @@ If `--model` is not given, `serve` tries `asset/gx_ai-local.model` by default. I
 - `gx_ai train [--data <file-or-dir>] [--out <model.model>]` — train QA model from `.json`, `.jsonl`, `.txt`, or `.csv`
 - `gx_ai serve [--host IP] [--port PORT] [--model PATH] [--data DIR] [--lm-model PATH] [--lm-tok PATH] [--history PATH]` — start HTTP server & web chat UI
 - `gx_ai lm [options]` — train/run the scratch transformer LM (supports `--corpus`, `--bpe`, `--vocab`, `--steps`, `--accum`, `--threads`, `--schedule`, `--warmup`, `--save`, `--load`, `--compact`, `--save-every`)
+- `gx_ai rlm [options]` — train/run the constant-state recurrent LM prototype (supports `--corpus`, `--save`, `--load`, `--prompt`, `--steps`, `--gen`, `--temp`, `--embed`, `--hidden`, `--layers`, `--lr`)
 - `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model>` — merge QA, LM, and optional BPE tokenizer into one bundle
 - `gx_ai version` / `gx_ai upgrade` — print version (from `build.zig.zon`) or upgrade
 
@@ -42,6 +43,7 @@ If `--model` is not given, `serve` tries `asset/gx_ai-local.model` by default. I
 - `GX_MODEL_NAME` — display model name for `/v1/models`
 - `GX_DATA_DIR` — training data file/directory
 - `GX_LM_MODEL` / `GX_LM_TOK` — optional LM model and BPE tokenizer for hybrid mode
+- `GX_DOCS_DIR` — doc memory dir with `.txt`/`.md` files for grounded retrieval (default `docs`)
 - `GX_HISTORY_PATH` — chat history file/directory (default `history/chat.json`)
 - `GX_TOP_K` — retrieved facts context count (default `3`)
 - `GX_API_TOKEN` — optional Bearer token required on `/v1/*` routes

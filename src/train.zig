@@ -606,12 +606,10 @@ test "parsers read JSON, JSONL, TXT, and CSV facts" {
 
     // JSONL with a comment line and one bad line.
     const jsonl_path = try std.fs.path.join(a, &.{ dir, "c.jsonl" });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = jsonl_path, .data =
-        "{\"q\":\"J1\",\"a\":\"A1\"}\n" ++
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = jsonl_path, .data = "{\"q\":\"J1\",\"a\":\"A1\"}\n" ++
         "# comment\n" ++
         "not json\n" ++
-        "{\"q\":\"J2\",\"a\":\"A2\"}\n"
-    });
+        "{\"q\":\"J2\",\"a\":\"A2\"}\n" });
     facts.clearRetainingCapacity();
     try loadPath(a, io, jsonl_path, &facts);
     try std.testing.expectEqual(@as(usize, 2), facts.items.len);
@@ -620,16 +618,14 @@ test "parsers read JSON, JSONL, TXT, and CSV facts" {
 
     // TXT with blocks, a multi-line answer, and an inline "=>" fact.
     const txt_path = try std.fs.path.join(a, &.{ dir, "d.txt" });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = txt_path, .data =
-        "Q: First question\n" ++
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = txt_path, .data = "Q: First question\n" ++
         "A: First answer\n" ++
         "\n" ++
         "Q: Multi question\n" ++
         "A: Line one\n" ++
         "continued line\n" ++
         "\n" ++
-        "Inline question => Inline answer\n"
-    });
+        "Inline question => Inline answer\n" });
     facts.clearRetainingCapacity();
     try loadPath(a, io, txt_path, &facts);
     try std.testing.expectEqual(@as(usize, 3), facts.items.len);
@@ -640,13 +636,11 @@ test "parsers read JSON, JSONL, TXT, and CSV facts" {
     // CSV with a header, quoted fields, a doubled quote, a line break inside
     // quotes, and one record with an unclosed quote that must be skipped.
     const csv_path = try std.fs.path.join(a, &.{ dir, "e.csv" });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = csv_path, .data =
-        "question,answer\n" ++
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = csv_path, .data = "question,answer\n" ++
         "\"What is \"\"quoted\"\"?\",\"An answer, with comma\"\n" ++
         "plain question,Plain answer\n" ++
         "\"Multi line\",\"Line one\nLine two\"\n" ++
-        "broken,\"never closed\n"
-    });
+        "broken,\"never closed\n" });
     facts.clearRetainingCapacity();
     try loadPath(a, io, csv_path, &facts);
     try std.testing.expectEqual(@as(usize, 3), facts.items.len);

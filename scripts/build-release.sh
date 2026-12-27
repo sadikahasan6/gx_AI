@@ -7,6 +7,8 @@ cd "$ROOT"
 APP="gx_ai"
 DIST="dist"
 mkdir -p "$DIST"
+# Clear old archives and checksums so files from removed targets do not stay in the release.
+rm -f "$DIST"/${APP}-*.tar.gz "$DIST"/${APP}-*.zip "$DIST/checksums.txt"
 
 targets=(
   "linux-x64:x86_64-linux-musl"

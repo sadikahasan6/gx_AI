@@ -201,7 +201,6 @@ pub const Answerer = struct {
     }
 };
 
-
 fn nextFlagValue(args: []const []const u8, i: *usize, inline_val: ?[]const u8, name: []const u8) ![]const u8 {
     if (inline_val) |v| return v;
     i.* += 1;
@@ -820,8 +819,10 @@ fn writeSessionsIndex(allocator: std.mem.Allocator, io: std.Io, dir: []const u8,
     try w.writeAll("[");
     for (items, 0..) |it, i| {
         if (i != 0) try w.writeByte(',');
-        try w.writeAll("{\"id\":"); try writeJsonString(w, it.id);
-        try w.writeAll(",\"title\":"); try writeJsonString(w, it.title);
+        try w.writeAll("{\"id\":");
+        try writeJsonString(w, it.id);
+        try w.writeAll(",\"title\":");
+        try writeJsonString(w, it.title);
         try w.writeByte('}');
     }
     try w.writeAll("]\n");
@@ -863,8 +864,10 @@ fn deleteSessionFromIndex(allocator: std.mem.Allocator, io: std.Io, dir: []const
         if (tv != .string) continue;
         if (!first) try w.writeByte(',');
         first = false;
-        try w.writeAll("{\"id\":"); try writeJsonString(w, idv.string);
-        try w.writeAll(",\"title\":"); try writeJsonString(w, tv.string);
+        try w.writeAll("{\"id\":");
+        try writeJsonString(w, idv.string);
+        try w.writeAll(",\"title\":");
+        try writeJsonString(w, tv.string);
         try w.writeByte('}');
     }
     try w.writeAll("]\n");
@@ -1093,12 +1096,30 @@ fn handleRequest(
 
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/history/delete-message")) {
         var body_buf: [1024]u8 = undefined;
-        const body_reader = request.readerExpectContinue(&body_buf) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
-        const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
-        const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch { try sendError(request, arena, .bad_request, "Invalid JSON."); return; };
-        if (parsed.value != .object) { try sendError(request, arena, .bad_request, "Expected JSON object."); return; }
-        const idx_v = parsed.value.object.get("index") orelse { try sendError(request, arena, .bad_request, "Missing index."); return; };
-        if (idx_v != .integer or idx_v.integer < 0) { try sendError(request, arena, .bad_request, "Invalid index."); return; }
+        const body_reader = request.readerExpectContinue(&body_buf) catch {
+            try sendError(request, arena, .bad_request, "Bad body.");
+            return;
+        };
+        const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch {
+            try sendError(request, arena, .bad_request, "Bad body.");
+            return;
+        };
+        const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch {
+            try sendError(request, arena, .bad_request, "Invalid JSON.");
+            return;
+        };
+        if (parsed.value != .object) {
+            try sendError(request, arena, .bad_request, "Expected JSON object.");
+            return;
+        }
+        const idx_v = parsed.value.object.get("index") orelse {
+            try sendError(request, arena, .bad_request, "Missing index.");
+            return;
+        };
+        if (idx_v != .integer or idx_v.integer < 0) {
+            try sendError(request, arena, .bad_request, "Invalid index.");
+            return;
+        }
         _ = deleteHistoryMessage(state, io, @intCast(idx_v.integer));
         try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
         return;
@@ -1114,8 +1135,14 @@ fn handleRequest(
         history_mutex.lock(io) catch {};
         defer history_mutex.unlock(io);
         const dir = historyDir(state.history_path);
-        const id = makeSessionId(arena, io) catch { try sendError(request, arena, .internal_server_error, "Could not create session."); return; };
-        const sp = sessionFileAlloc(arena, dir, id) catch { try sendError(request, arena, .internal_server_error, "Could not create session."); return; };
+        const id = makeSessionId(arena, io) catch {
+            try sendError(request, arena, .internal_server_error, "Could not create session.");
+            return;
+        };
+        const sp = sessionFileAlloc(arena, dir, id) catch {
+            try sendError(request, arena, .internal_server_error, "Could not create session.");
+            return;
+        };
         writeFile(io, dir, sp, "[]\n") catch {};
         setCurrentSession(arena, io, dir, id) catch {};
         // don't add to sidebar until first message is sent
@@ -1125,10 +1152,22 @@ fn handleRequest(
 
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/sessions/open")) {
         var body_buf: [1024]u8 = undefined;
-        const body_reader = request.readerExpectContinue(&body_buf) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
-        const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
-        const id = jsonGetString(arena, body, "id") orelse { try sendError(request, arena, .bad_request, "Missing id."); return; };
-        if (!validSessionId(id)) { try sendError(request, arena, .bad_request, "Invalid id."); return; }
+        const body_reader = request.readerExpectContinue(&body_buf) catch {
+            try sendError(request, arena, .bad_request, "Bad body.");
+            return;
+        };
+        const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch {
+            try sendError(request, arena, .bad_request, "Bad body.");
+            return;
+        };
+        const id = jsonGetString(arena, body, "id") orelse {
+            try sendError(request, arena, .bad_request, "Missing id.");
+            return;
+        };
+        if (!validSessionId(id)) {
+            try sendError(request, arena, .bad_request, "Invalid id.");
+            return;
+        }
         history_mutex.lock(io) catch {};
         defer history_mutex.unlock(io);
         const dir = historyDir(state.history_path);
@@ -1139,10 +1178,22 @@ fn handleRequest(
 
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/sessions/delete")) {
         var body_buf: [1024]u8 = undefined;
-        const body_reader = request.readerExpectContinue(&body_buf) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
-        const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch { try sendError(request, arena, .bad_request, "Bad body."); return; };
-        const id = jsonGetString(arena, body, "id") orelse { try sendError(request, arena, .bad_request, "Missing id."); return; };
-        if (!validSessionId(id)) { try sendError(request, arena, .bad_request, "Invalid id."); return; }
+        const body_reader = request.readerExpectContinue(&body_buf) catch {
+            try sendError(request, arena, .bad_request, "Bad body.");
+            return;
+        };
+        const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch {
+            try sendError(request, arena, .bad_request, "Bad body.");
+            return;
+        };
+        const id = jsonGetString(arena, body, "id") orelse {
+            try sendError(request, arena, .bad_request, "Missing id.");
+            return;
+        };
+        if (!validSessionId(id)) {
+            try sendError(request, arena, .bad_request, "Invalid id.");
+            return;
+        }
         history_mutex.lock(io) catch {};
         defer history_mutex.unlock(io);
         const dir = historyDir(state.history_path);
@@ -1188,13 +1239,16 @@ fn handleRequest(
         var used_lm = false;
         var lm_new_tokens: usize = 0;
         var cacheable = false;
+        // Cached JSON holds the model label. Only use the cache when the request
+        // asks for the server model name, so a custom model cannot leak through it.
+        const cache_ok = std.mem.eql(u8, chat.model, model_name);
 
         // Fast path: deterministic skills (name memory, arithmetic) need no retrieval/LM.
         const skill_answer = handleSkill(arena, io, state.history_path, chat.question) catch null;
         if (skill_answer) |a| {
             answer = a;
             // Don't cache name-related answers (name can change); arithmetic is instant anyway.
-        } else if (cacheGet(arena, io, chat.question)) |cached| {
+        } else if (if (cache_ok) cacheGet(arena, io, chat.question) else null) |cached| {
             // Instant repeat for a previously answered deterministic/QA question.
             if (from_ui) appendHistory(state, io, chat.question, cached.answer);
             try respond(request, .ok, "application/json", cached.json, &.{});
@@ -1269,7 +1323,7 @@ fn handleRequest(
         const model_label = if (used_lm) "gx_ai-lm" else if (std.mem.eql(u8, chat.model, model_name)) state.model_name else chat.model;
         if (from_ui) appendHistory(state, io, chat.question, answer);
         const json = try buildChatResponse(arena, model_label, answer, prompt_tokens, completion_tokens, answer_ns);
-        if (cacheable) cachePut(io, chat.question, answer, json);
+        if (cacheable and cache_ok) cachePut(io, chat.question, answer, json);
         try respond(request, .ok, "application/json", json, &.{});
         return;
     }
@@ -3167,7 +3221,8 @@ test "server request handling: bearer auth, cross-origin POST, and X-GX-UI histo
     const chat_body = "{\"model\":\"gx_ai-local\",\"messages\":[{\"role\":\"user\",\"content\":\"Why is the sky blue?\"}]}";
 
     // No X-GX-UI header: a normal API call. Answer works, history stays empty.
-    const api_chat = try std.fmt.allocPrint(a,
+    const api_chat = try std.fmt.allocPrint(
+        a,
         "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
         .{ host, chat_body.len, chat_body },
     );
@@ -3179,8 +3234,42 @@ test "server request handling: bearer auth, cross-origin POST, and X-GX-UI histo
     defer j0.deinit();
     try std.testing.expectEqual(@as(usize, 0), j0.value.object.get("messages").?.array.items.len);
 
+    // ---- 3b. Cached JSON must not leak a custom request model ----
+    const custom_gravity_body = "{\"model\":\"custom-leak-model\",\"messages\":[{\"role\":\"user\",\"content\":\"What is gravity?\"}]}";
+    const custom_gravity_chat = try std.fmt.allocPrint(
+        a,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ host, custom_gravity_body.len, custom_gravity_body },
+    );
+    const r_custom_gravity = try testHttpRequest(io, &listener, &state, &addr, a, custom_gravity_chat);
+    try std.testing.expect(std.mem.startsWith(u8, r_custom_gravity, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, r_custom_gravity, "\"model\":\"custom-leak-model\"") != null);
+
+    const default_gravity_body = "{\"model\":\"gx_ai-local\",\"messages\":[{\"role\":\"user\",\"content\":\"What is gravity?\"}]}";
+    const default_gravity_chat = try std.fmt.allocPrint(
+        a,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ host, default_gravity_body.len, default_gravity_body },
+    );
+    const r_default_gravity = try testHttpRequest(io, &listener, &state, &addr, a, default_gravity_chat);
+    try std.testing.expect(std.mem.startsWith(u8, r_default_gravity, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, r_default_gravity, "\"model\":\"gx_ai-local\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_default_gravity, "custom-leak-model") == null);
+
+    // A cached default-model answer must not be served to a custom-model request.
+    const custom_sky_body = "{\"model\":\"custom-leak-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Why is the sky blue?\"}]}";
+    const custom_sky_chat = try std.fmt.allocPrint(
+        a,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ host, custom_sky_body.len, custom_sky_body },
+    );
+    const r_custom_sky = try testHttpRequest(io, &listener, &state, &addr, a, custom_sky_chat);
+    try std.testing.expect(std.mem.startsWith(u8, r_custom_sky, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, r_custom_sky, "\"model\":\"custom-leak-model\"") != null);
+
     // With X-GX-UI: 1 the web chat page call is saved to history.
-    const ui_chat = try std.fmt.allocPrint(a,
+    const ui_chat = try std.fmt.allocPrint(
+        a,
         "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}\r\nX-GX-UI: 1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
         .{ host, chat_body.len, chat_body },
     );
@@ -3197,7 +3286,8 @@ test "server request handling: bearer auth, cross-origin POST, and X-GX-UI histo
     try std.testing.expectEqualStrings("Air scatters blue light more than red light.", msgs1[1].object.get("content").?.string);
 
     // Header name is case-insensitive; another UI call adds two more messages.
-    const ui_chat_lower = try std.fmt.allocPrint(a,
+    const ui_chat_lower = try std.fmt.allocPrint(
+        a,
         "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}\r\nx-gx-ui: 1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
         .{ host, chat_body.len, chat_body },
     );
@@ -3299,10 +3389,10 @@ test "web chat image and SVG rendering is safe" {
     var last_err: []const u8 = "unknown";
     for (browsers) |browser| {
         const result = std.process.run(a, io, .{ .argv = &.{
-            browser,     "--headless=new",       "--disable-gpu",
-            "--no-first-run", "--no-default-browser-check", "--disable-extensions",
-            "--disable-background-networking", "--disable-sync", profile_arg,
-            "--virtual-time-budget=2000", "--dump-dom", url.items,
+            browser,                           "--headless=new",             "--disable-gpu",
+            "--no-first-run",                  "--no-default-browser-check", "--disable-extensions",
+            "--disable-background-networking", "--disable-sync",             profile_arg,
+            "--virtual-time-budget=2000",      "--dump-dom",                 url.items,
         } }) catch |err| {
             last_err = @errorName(err);
             continue;

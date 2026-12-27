@@ -52,7 +52,9 @@ const Param = struct {
         allocator.free(self.m);
         allocator.free(self.v);
     }
-    fn zeroGrad(self: *Param) void { @memset(self.grad, 0.0); }
+    fn zeroGrad(self: *Param) void {
+        @memset(self.grad, 0.0);
+    }
     fn adam(self: *Param, cfg: Config, step: usize) void {
         const t: f64 = @floatFromInt(step);
         const bc1 = 1.0 - std.math.pow(f64, cfg.beta1, t);
@@ -73,18 +75,22 @@ fn zeros(allocator: std.mem.Allocator, n: usize) ![]f64 {
 
 fn clipGrad(params: []const *Param, max_norm: f64) void {
     var sum: f64 = 0.0;
-    for (params) |p| for (p.grad) |g| { sum += g * g; };
+    for (params) |p| for (p.grad) |g| {
+        sum += g * g;
+    };
     const norm = @sqrt(sum);
     if (norm > max_norm and norm > 0) {
         const s = max_norm / norm;
-        for (params) |p| for (p.grad) |*g| { g.* *= s; };
+        for (params) |p| for (p.grad) |*g| {
+            g.* *= s;
+        };
     }
 }
 
 const Layer = struct {
     wx: Param, // hidden x in_dim
     wh: Param, // hidden x hidden
-    b: Param,  // hidden
+    b: Param, // hidden
 
     fn init(allocator: std.mem.Allocator, in_dim: usize, hidden: usize, rng: std.Random) !Layer {
         return .{
@@ -93,7 +99,11 @@ const Layer = struct {
             .b = try Param.init(allocator, hidden, rng, 0),
         };
     }
-    fn deinit(self: *Layer, a: std.mem.Allocator) void { self.wx.deinit(a); self.wh.deinit(a); self.b.deinit(a); }
+    fn deinit(self: *Layer, a: std.mem.Allocator) void {
+        self.wx.deinit(a);
+        self.wh.deinit(a);
+        self.b.deinit(a);
+    }
 };
 
 pub const RecurrentModel = struct {
@@ -142,10 +152,20 @@ pub const RecurrentModel = struct {
         const n = 2 + 1 + self.layers.len * 3; // emb, out_w, out_b + layers
         const list = try allocator.alloc(*Param, n);
         var i: usize = 0;
-        list[i] = &self.token_emb; i += 1;
-        for (self.layers) |*l| { list[i] = &l.wx; i += 1; list[i] = &l.wh; i += 1; list[i] = &l.b; i += 1; }
-        list[i] = &self.out_w; i += 1;
-        list[i] = &self.out_b; i += 1;
+        list[i] = &self.token_emb;
+        i += 1;
+        for (self.layers) |*l| {
+            list[i] = &l.wx;
+            i += 1;
+            list[i] = &l.wh;
+            i += 1;
+            list[i] = &l.b;
+            i += 1;
+        }
+        list[i] = &self.out_w;
+        i += 1;
+        list[i] = &self.out_b;
+        i += 1;
         return list;
     }
 
@@ -153,10 +173,20 @@ pub const RecurrentModel = struct {
         const n = 2 + 1 + self.layers.len * 3;
         const list = try allocator.alloc(*const Param, n);
         var i: usize = 0;
-        list[i] = &self.token_emb; i += 1;
-        for (self.layers) |*l| { list[i] = &l.wx; i += 1; list[i] = &l.wh; i += 1; list[i] = &l.b; i += 1; }
-        list[i] = &self.out_w; i += 1;
-        list[i] = &self.out_b; i += 1;
+        list[i] = &self.token_emb;
+        i += 1;
+        for (self.layers) |*l| {
+            list[i] = &l.wx;
+            i += 1;
+            list[i] = &l.wh;
+            i += 1;
+            list[i] = &l.b;
+            i += 1;
+        }
+        list[i] = &self.out_w;
+        i += 1;
+        list[i] = &self.out_b;
+        i += 1;
         return list;
     }
 
@@ -237,7 +267,9 @@ pub const RecurrentModel = struct {
                 logits[o] = sum;
             }
             var max_v: f64 = logits[0];
-            for (logits[1..]) |v| { if (v > max_v) max_v = v; }
+            for (logits[1..]) |v| {
+                if (v > max_v) max_v = v;
+            }
             var sum_exp: f64 = 0.0;
             for (logits) |v| sum_exp += @exp(v - max_v);
             const target = tokens[t + 1];
@@ -310,7 +342,6 @@ pub const RecurrentModel = struct {
                         for (0..in_dim) |i| emb_g[i] += dp * wx_row[i];
                     }
                 }
-
             }
         }
 
@@ -410,11 +441,18 @@ pub const RecurrentModel = struct {
         if (temperature <= 0.01) {
             var best: usize = 0;
             var best_v: f64 = logits[0];
-            for (logits[1..], 1..) |v, i| { if (v > best_v) { best_v = v; best = i; } }
+            for (logits[1..], 1..) |v, i| {
+                if (v > best_v) {
+                    best_v = v;
+                    best = i;
+                }
+            }
             return @intCast(best);
         }
         var max_v: f64 = logits[0];
-        for (logits[1..]) |v| { if (v > max_v) max_v = v; }
+        for (logits[1..]) |v| {
+            if (v > max_v) max_v = v;
+        }
         var sum: f64 = 0.0;
         for (logits) |v| sum += @exp((v - max_v) / temperature);
         var r = rng.float(f64) * sum;

@@ -144,6 +144,7 @@ const usage_text =
     \\  gx_ai train [--data path] [--out path]    Train compact QA model (.json/.jsonl/.txt/.csv)
     \\  gx_ai serve [options]                     Start HTTP server and web chat UI
     \\  gx_ai lm [options]                        Train/run transformer LM (experimental)
+    \\  gx_ai rlm [options]                       Train/run constant-state recurrent LM (experimental)
     \\  gx_ai merge [options] --out path          Bundle QA, LM, and optional BPE tokenizer
     \\  gx_ai version                             Print version (also --version / -v)
     \\  gx_ai upgrade                             Upgrade to the latest release

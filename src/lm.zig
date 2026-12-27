@@ -172,7 +172,11 @@ const Param = struct {
         for (self.data, 0..) |_, idx| {
             const byte = codes[idx / 4];
             const code: u8 = (byte >> @intCast((idx % 4) * 2)) & 3;
-            i8buf[idx] = switch (code) { 1 => 1, 2 => -1, else => 0 };
+            i8buf[idx] = switch (code) {
+                1 => 1,
+                2 => -1,
+                else => 0,
+            };
         }
         self.ternary_i8 = i8buf;
     }
@@ -189,8 +193,7 @@ const Param = struct {
             const byte = codes[idx / 4];
             const code: u8 = (byte >> @intCast((idx % 4) * 2)) & 3;
             // add/sub only (Rule 1): no per-weight multiply
-            if (code == 1) acc += x[j]
-            else if (code == 2) acc -= x[j];
+            if (code == 1) acc += x[j] else if (code == 2) acc -= x[j];
         }
         return acc * scale;
     }
@@ -664,180 +667,191 @@ pub const LanguageModel = struct {
         return self.saveFile(io, path, true);
     }
 
-fn ternaryCode(v: f64, scale: f64) u8 {
-    if (scale <= 0) return 0;
-    const t = v / scale;
-    if (t > 0.33) return 1; // +1
-    if (t < -0.33) return 2; // -1
-    return 0; // 0
-}
-
-fn ternaryDecode(code: u8, scale: f64) f64 {
-    return switch (code & 3) {
-        1 => scale,
-        2 => -scale,
-        else => 0.0,
-    };
-}
-
-fn writeTernaryParam(writer: *std.Io.Writer, data: []const f64) !void {
-    var max_abs: f64 = 0.0;
-    for (data) |v| {
-        const a = @abs(v);
-        if (a > max_abs) max_abs = a;
+    fn ternaryCode(v: f64, scale: f64) u8 {
+        if (scale <= 0) return 0;
+        const t = v / scale;
+        if (t > 0.33) return 1; // +1
+        if (t < -0.33) return 2; // -1
+        return 0; // 0
     }
-    const scale: f32 = @floatCast(max_abs);
-    try writeF32(writer, scale);
-    // pack 4 values per byte
-    var i: usize = 0;
-    while (i < data.len) {
-        var byte: u8 = 0;
-        var k: usize = 0;
-        while (k < 4 and i < data.len) : (k += 1) {
-            const code: u8 = ternaryCode(data[i], max_abs);
-            byte |= @as(u8, code & 3) << @intCast(k * 2);
-            i += 1;
-        }
-        try writer.writeByte(byte);
-    }
-}
 
-fn writeTernaryParamT2(writer: *std.Io.Writer, data: []const f64) !void {
-    const n_blocks = (data.len + ternary_block - 1) / ternary_block;
-    // per-block scales
-    for (0..n_blocks) |b| {
-        const start = b * ternary_block;
-        const end = @min(start + ternary_block, data.len);
+    fn ternaryDecode(code: u8, scale: f64) f64 {
+        return switch (code & 3) {
+            1 => scale,
+            2 => -scale,
+            else => 0.0,
+        };
+    }
+
+    fn writeTernaryParam(writer: *std.Io.Writer, data: []const f64) !void {
         var max_abs: f64 = 0.0;
-        for (data[start..end]) |v| {
+        for (data) |v| {
             const a = @abs(v);
             if (a > max_abs) max_abs = a;
         }
-        try writeF32(writer, @floatCast(max_abs));
+        const scale: f32 = @floatCast(max_abs);
+        try writeF32(writer, scale);
+        // pack 4 values per byte
+        var i: usize = 0;
+        while (i < data.len) {
+            var byte: u8 = 0;
+            var k: usize = 0;
+            while (k < 4 and i < data.len) : (k += 1) {
+                const code: u8 = ternaryCode(data[i], max_abs);
+                byte |= @as(u8, code & 3) << @intCast(k * 2);
+                i += 1;
+            }
+            try writer.writeByte(byte);
+        }
     }
-    // packed codes
-    var i: usize = 0;
-    while (i < data.len) {
-        var byte: u8 = 0;
-        var k: usize = 0;
-        while (k < 4 and i < data.len) : (k += 1) {
-            const b = i / ternary_block;
+
+    fn writeTernaryParamT2(writer: *std.Io.Writer, data: []const f64) !void {
+        const n_blocks = (data.len + ternary_block - 1) / ternary_block;
+        // per-block scales
+        for (0..n_blocks) |b| {
             const start = b * ternary_block;
             const end = @min(start + ternary_block, data.len);
             var max_abs: f64 = 0.0;
-            for (data[start..end]) |v| { const a=@abs(v); if (a>max_abs) max_abs=a; }
-            const t = if (max_abs <= 0) 0.0 else data[i] / max_abs;
-            const code: u8 = if (t > 0.33) 1 else if (t < -0.33) 2 else 0;
-            byte |= @as(u8, code & 3) << @intCast(k * 2);
-            i += 1;
+            for (data[start..end]) |v| {
+                const a = @abs(v);
+                if (a > max_abs) max_abs = a;
+            }
+            try writeF32(writer, @floatCast(max_abs));
         }
-        try writer.writeByte(byte);
-    }
-}
-
-fn writeTernaryParamOut(writer: *std.Io.Writer, data: []const f64, out_dim: usize) !void {
-    const in_dim = data.len / out_dim;
-    try writer.writeInt(u32, @intCast(out_dim), .little);
-    // per-output (column) scales
-    var scales: [4096]f32 = undefined;
-    if (out_dim > scales.len) return error.ModelTooLarge;
-    for (0..out_dim) |o| {
-        var max_abs: f64 = 0.0;
-        for (0..in_dim) |i| {
-            const a = @abs(data[i * out_dim + o]);
-            if (a > max_abs) max_abs = a;
-        }
-        scales[o] = @floatCast(max_abs);
-        try writeF32(writer, scales[o]);
-    }
-    // packed codes
-    var i: usize = 0;
-    while (i < data.len) {
-        var byte: u8 = 0;
-        var k: usize = 0;
-        while (k < 4 and i < data.len) : (k += 1) {
-            const o = i % out_dim;
-            const s: f64 = @floatCast(scales[o]);
-            const t = if (s <= 0) 0.0 else data[i] / s;
-            const code: u8 = if (t > 0.33) 1 else if (t < -0.33) 2 else 0;
-            byte |= @as(u8, code & 3) << @intCast(k * 2);
-            i += 1;
-        }
-        try writer.writeByte(byte);
-    }
-}
-
-fn readTernaryParamOut(data: []const u8, offset: *usize, out: []f64) !void {
-    if (offset.* + 4 > data.len) return error.InvalidFile;
-    const out_dim: usize = std.mem.readInt(u32, data[offset.*..][0..4], .little);
-    offset.* += 4;
-    if (out_dim == 0 or out.len % out_dim != 0) return error.InvalidFile;
-    if (offset.* + out_dim * @sizeOf(f32) > data.len) return error.InvalidFile;
-    const scales_start = offset.*;
-    offset.* += out_dim * @sizeOf(f32);
-    var i: usize = 0;
-    while (i < out.len) {
-        if (offset.* >= data.len) return error.InvalidFile;
-        const byte = data[offset.*];
-        offset.* += 1;
-        var k: usize = 0;
-        while (k < 4 and i < out.len) : (k += 1) {
-            const code: u8 = (byte >> @intCast(k * 2)) & 3;
-            const o = i % out_dim;
-            const scale_bits = std.mem.readInt(u32, data[scales_start + o * @sizeOf(f32)..][0..4], .little);
-            const scale: f64 = @floatCast(@as(f32, @bitCast(scale_bits)));
-            out[i] = switch (code) { 1 => scale, 2 => -scale, else => 0.0 };
-            i += 1;
+        // packed codes
+        var i: usize = 0;
+        while (i < data.len) {
+            var byte: u8 = 0;
+            var k: usize = 0;
+            while (k < 4 and i < data.len) : (k += 1) {
+                const b = i / ternary_block;
+                const start = b * ternary_block;
+                const end = @min(start + ternary_block, data.len);
+                var max_abs: f64 = 0.0;
+                for (data[start..end]) |v| {
+                    const a = @abs(v);
+                    if (a > max_abs) max_abs = a;
+                }
+                const t = if (max_abs <= 0) 0.0 else data[i] / max_abs;
+                const code: u8 = if (t > 0.33) 1 else if (t < -0.33) 2 else 0;
+                byte |= @as(u8, code & 3) << @intCast(k * 2);
+                i += 1;
+            }
+            try writer.writeByte(byte);
         }
     }
-}
 
-fn writeF32Param(writer: *std.Io.Writer, data: []const f64) !void {
-    for (data) |v| try writeF32(writer, @floatCast(v));
-}
-
-fn readF32Param(data: []const u8, offset: *usize, out: []f64) !void {
-    for (out) |*v| v.* = readF32(data, offset);
-}
-
-fn readTernaryParamT2(data: []const u8, offset: *usize, out: []f64) !void {
-    const n_blocks = (out.len + ternary_block - 1) / ternary_block;
-    if (offset.* + n_blocks * @sizeOf(f32) > data.len) return error.InvalidFile;
-    const scales_start = offset.*;
-    offset.* += n_blocks * @sizeOf(f32);
-    var i: usize = 0;
-    while (i < out.len) {
-        if (offset.* >= data.len) return error.InvalidFile;
-        const byte = data[offset.*];
-        offset.* += 1;
-        var k: usize = 0;
-        while (k < 4 and i < out.len) : (k += 1) {
-            const code: u8 = (byte >> @intCast(k * 2)) & 3;
-            const b = i / ternary_block;
-            const scale_bits = std.mem.readInt(u32, data[scales_start + b * @sizeOf(f32)..][0..4], .little);
-            const scale: f64 = @floatCast(@as(f32, @bitCast(scale_bits)));
-            out[i] = switch (code) { 1 => scale, 2 => -scale, else => 0.0 };
-            i += 1;
+    fn writeTernaryParamOut(writer: *std.Io.Writer, data: []const f64, out_dim: usize) !void {
+        const in_dim = data.len / out_dim;
+        try writer.writeInt(u32, @intCast(out_dim), .little);
+        // per-output (column) scales
+        var scales: [4096]f32 = undefined;
+        if (out_dim > scales.len) return error.ModelTooLarge;
+        for (0..out_dim) |o| {
+            var max_abs: f64 = 0.0;
+            for (0..in_dim) |i| {
+                const a = @abs(data[i * out_dim + o]);
+                if (a > max_abs) max_abs = a;
+            }
+            scales[o] = @floatCast(max_abs);
+            try writeF32(writer, scales[o]);
+        }
+        // packed codes
+        var i: usize = 0;
+        while (i < data.len) {
+            var byte: u8 = 0;
+            var k: usize = 0;
+            while (k < 4 and i < data.len) : (k += 1) {
+                const o = i % out_dim;
+                const s: f64 = @floatCast(scales[o]);
+                const t = if (s <= 0) 0.0 else data[i] / s;
+                const code: u8 = if (t > 0.33) 1 else if (t < -0.33) 2 else 0;
+                byte |= @as(u8, code & 3) << @intCast(k * 2);
+                i += 1;
+            }
+            try writer.writeByte(byte);
         }
     }
-}
 
-fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
-    if (offset.* + @sizeOf(f32) > data.len) return error.InvalidFile;
-    const scale: f64 = readF32(data, offset);
-    var i: usize = 0;
-    while (i < out.len) {
-        if (offset.* >= data.len) return error.InvalidFile;
-        const byte = data[offset.*];
-        offset.* += 1;
-        var k: usize = 0;
-        while (k < 4 and i < out.len) : (k += 1) {
-            const code: u8 = (byte >> @intCast(k * 2)) & 3;
-            out[i] = ternaryDecode(code, scale);
-            i += 1;
+    fn readTernaryParamOut(data: []const u8, offset: *usize, out: []f64) !void {
+        if (offset.* + 4 > data.len) return error.InvalidFile;
+        const out_dim: usize = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+        offset.* += 4;
+        if (out_dim == 0 or out.len % out_dim != 0) return error.InvalidFile;
+        if (offset.* + out_dim * @sizeOf(f32) > data.len) return error.InvalidFile;
+        const scales_start = offset.*;
+        offset.* += out_dim * @sizeOf(f32);
+        var i: usize = 0;
+        while (i < out.len) {
+            if (offset.* >= data.len) return error.InvalidFile;
+            const byte = data[offset.*];
+            offset.* += 1;
+            var k: usize = 0;
+            while (k < 4 and i < out.len) : (k += 1) {
+                const code: u8 = (byte >> @intCast(k * 2)) & 3;
+                const o = i % out_dim;
+                const scale_bits = std.mem.readInt(u32, data[scales_start + o * @sizeOf(f32) ..][0..4], .little);
+                const scale: f64 = @floatCast(@as(f32, @bitCast(scale_bits)));
+                out[i] = switch (code) {
+                    1 => scale,
+                    2 => -scale,
+                    else => 0.0,
+                };
+                i += 1;
+            }
         }
     }
-}
+
+    fn writeF32Param(writer: *std.Io.Writer, data: []const f64) !void {
+        for (data) |v| try writeF32(writer, @floatCast(v));
+    }
+
+    fn readF32Param(data: []const u8, offset: *usize, out: []f64) !void {
+        for (out) |*v| v.* = readF32(data, offset);
+    }
+
+    fn readTernaryParamT2(data: []const u8, offset: *usize, out: []f64) !void {
+        const n_blocks = (out.len + ternary_block - 1) / ternary_block;
+        if (offset.* + n_blocks * @sizeOf(f32) > data.len) return error.InvalidFile;
+        const scales_start = offset.*;
+        offset.* += n_blocks * @sizeOf(f32);
+        var i: usize = 0;
+        while (i < out.len) {
+            if (offset.* >= data.len) return error.InvalidFile;
+            const byte = data[offset.*];
+            offset.* += 1;
+            var k: usize = 0;
+            while (k < 4 and i < out.len) : (k += 1) {
+                const code: u8 = (byte >> @intCast(k * 2)) & 3;
+                const b = i / ternary_block;
+                const scale_bits = std.mem.readInt(u32, data[scales_start + b * @sizeOf(f32) ..][0..4], .little);
+                const scale: f64 = @floatCast(@as(f32, @bitCast(scale_bits)));
+                out[i] = switch (code) {
+                    1 => scale,
+                    2 => -scale,
+                    else => 0.0,
+                };
+                i += 1;
+            }
+        }
+    }
+
+    fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
+        if (offset.* + @sizeOf(f32) > data.len) return error.InvalidFile;
+        const scale: f64 = readF32(data, offset);
+        var i: usize = 0;
+        while (i < out.len) {
+            if (offset.* >= data.len) return error.InvalidFile;
+            const byte = data[offset.*];
+            offset.* += 1;
+            var k: usize = 0;
+            while (k < 4 and i < out.len) : (k += 1) {
+                const code: u8 = (byte >> @intCast(k * 2)) & 3;
+                out[i] = ternaryDecode(code, scale);
+                i += 1;
+            }
+        }
+    }
 
     /// Save as ternary-quantized weights (GXLMt1): 2 bits per weight + f32 scale per param.
     /// Much smaller than f32; loads back into the same engine (rule 1: memory efficiency).
@@ -1002,7 +1016,10 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
             }
         } else {
             var max_abs: f64 = 0.0;
-            for (data) |v| { const a = @abs(v); if (a > max_abs) max_abs = a; }
+            for (data) |v| {
+                const a = @abs(v);
+                if (a > max_abs) max_abs = a;
+            }
             for (data) |v| {
                 const t = if (max_abs <= 0) 0.0 else v / max_abs;
                 const q: f64 = if (t > 0.33) max_abs else if (t < -0.33) -max_abs else 0.0;
@@ -1042,12 +1059,12 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
         const params = try self.collectParamsConst(arena_state.allocator());
         for (params, 0..) |p, idx| {
             if (plan.keep_f32[idx]) {
-                try writer.writeByte(@intFromEnum(ParamStorage.f32_full));
+                try writer.writeByte(@backingInt(ParamStorage.f32_full));
                 try writeF32Param(writer, p.data);
             } else {
                 const spec = paramStorageForIndex(idx, self.config);
                 const out_dim: usize = if (spec.kind == .ternary_out) spec.out_dim else 1;
-                try writer.writeByte(@intFromEnum(ParamStorage.ternary_out));
+                try writer.writeByte(@backingInt(ParamStorage.ternary_out));
                 try writeTernaryParamOut(writer, p.data, out_dim);
             }
         }
@@ -1079,7 +1096,7 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
         const params = try self.collectParamsConst(arena_state.allocator());
         for (params, 0..) |p, idx| {
             const spec = paramStorageForIndex(idx, self.config);
-            try writer.writeByte(@intFromEnum(spec.kind));
+            try writer.writeByte(@backingInt(spec.kind));
             switch (spec.kind) {
                 .f32_full => try writeF32Param(writer, p.data),
                 .ternary_out => try writeTernaryParamOut(writer, p.data, spec.out_dim),
@@ -1178,7 +1195,7 @@ fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
         if (is_t3) {
             for (params) |p| {
                 if (offset >= data.len) return error.InvalidFile;
-                const kind: ParamStorage = @enumFromInt(data[offset]);
+                const kind: ParamStorage = @fromBackingInt(@intCast(data[offset]));
                 offset += 1;
                 switch (kind) {
                     .f32_full => try readF32Param(data, &offset, p.data),
@@ -1606,16 +1623,19 @@ fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
             // Rule 1: int8-quantized activations + ternary weights (-1/0/1) => int32 add/sub accum.
             const scale_w = ctx.w.ternary_scale;
             var max_abs: f64 = 0.0;
-            for (x_row) |v| { const a = @abs(v); if (a > max_abs) max_abs = a; }
+            for (x_row) |v| {
+                const a = @abs(v);
+                if (a > max_abs) max_abs = a;
+            }
             const inv_sx: f64 = if (max_abs == 0) 0.0 else 127.0 / max_abs;
             const scale_x: f64 = if (max_abs == 0) 1.0 else max_abs / 127.0;
             var xq_buf: [2048]i8 = undefined;
-            if (ctx.in_dim <= xq_buf.len) {
+            var acc_buf: [2048]i32 = undefined;
+            if (ctx.in_dim <= xq_buf.len and ctx.out_dim <= acc_buf.len) {
                 const xq = xq_buf[0..ctx.in_dim];
                 for (x_row, 0..) |v, i| {
                     xq[i] = @intFromFloat(@round(std.math.clamp(v * inv_sx, -127.0, 127.0)));
                 }
-                var acc_buf: [2048]i32 = undefined;
                 const acc = acc_buf[0..ctx.out_dim];
                 @memset(acc, 0);
                 // Integer accumulation over outputs (contiguous). Ternary weight => add/sub/skip.
@@ -1657,9 +1677,13 @@ fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
                 }
                 const combined = scale_x * scale_w;
                 if (ctx.b) |bb| {
-                    for (out_row, acc, bb) |*dst, a, bv| { dst.* = @as(f64, @floatFromInt(a)) * combined + bv; }
+                    for (out_row, acc, bb) |*dst, a, bv| {
+                        dst.* = @as(f64, @floatFromInt(a)) * combined + bv;
+                    }
                 } else {
-                    for (out_row, acc) |*dst, a| { dst.* = @as(f64, @floatFromInt(a)) * combined; }
+                    for (out_row, acc) |*dst, a| {
+                        dst.* = @as(f64, @floatFromInt(a)) * combined;
+                    }
                 }
             } else {
                 // fallback: float ternary path for very large dims
@@ -1672,8 +1696,14 @@ fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
                         if (wi == 1) dst.* += xi else if (wi == -1) dst.* -= xi;
                     }
                 }
-                if (scale_w != 1.0) { for (out_row) |*dst| { dst.* *= scale_w; } }
-                if (ctx.b) |bb| { for (out_row, bb) |*dst, bv| dst.* += bv; }
+                if (scale_w != 1.0) {
+                    for (out_row) |*dst| {
+                        dst.* *= scale_w;
+                    }
+                }
+                if (ctx.b) |bb| {
+                    for (out_row, bb) |*dst, bv| dst.* += bv;
+                }
             }
         } else if (ctx.w.ternary_codes) |codes| {
             // Fallback: packed ternary (add/sub, no per-weight multiply).
@@ -1732,16 +1762,19 @@ fn linearForward(
             // Rule 1: int8-quantized activations + ternary weights (-1/0/1) => int32 add/sub accum.
             const scale_w = w.ternary_scale;
             var max_abs: f64 = 0.0;
-            for (x_row) |v| { const a = @abs(v); if (a > max_abs) max_abs = a; }
+            for (x_row) |v| {
+                const a = @abs(v);
+                if (a > max_abs) max_abs = a;
+            }
             const inv_sx: f64 = if (max_abs == 0) 0.0 else 127.0 / max_abs;
             const scale_x: f64 = if (max_abs == 0) 1.0 else max_abs / 127.0;
             var xq_buf: [2048]i8 = undefined;
-            if (in_dim <= xq_buf.len) {
+            var acc_buf: [2048]i32 = undefined;
+            if (in_dim <= xq_buf.len and out_dim <= acc_buf.len) {
                 const xq = xq_buf[0..in_dim];
                 for (x_row, 0..) |v, i| {
                     xq[i] = @intFromFloat(@round(std.math.clamp(v * inv_sx, -127.0, 127.0)));
                 }
-                var acc_buf: [2048]i32 = undefined;
                 const acc = acc_buf[0..out_dim];
                 @memset(acc, 0);
                 // Integer accumulation (contiguous). Ternary weight => add/sub/skip.
@@ -1751,18 +1784,28 @@ fn linearForward(
                     const base = i * out_dim;
                     const row_w = w_i8[base .. base + out_dim];
                     if (xqi == 1) {
-                        for (acc, row_w) |*a, wi| { a.* += @as(i32, wi); }
+                        for (acc, row_w) |*a, wi| {
+                            a.* += @as(i32, wi);
+                        }
                     } else if (xqi == -1) {
-                        for (acc, row_w) |*a, wi| { a.* -= @as(i32, wi); }
+                        for (acc, row_w) |*a, wi| {
+                            a.* -= @as(i32, wi);
+                        }
                     } else {
-                        for (acc, row_w) |*a, wi| { a.* += @as(i32, wi) * xqi; }
+                        for (acc, row_w) |*a, wi| {
+                            a.* += @as(i32, wi) * xqi;
+                        }
                     }
                 }
                 const combined = scale_x * scale_w;
                 if (b) |bb| {
-                    for (out_row, acc, bb) |*dst, a, bv| { dst.* = @as(f64, @floatFromInt(a)) * combined + bv; }
+                    for (out_row, acc, bb) |*dst, a, bv| {
+                        dst.* = @as(f64, @floatFromInt(a)) * combined + bv;
+                    }
                 } else {
-                    for (out_row, acc) |*dst, a| { dst.* = @as(f64, @floatFromInt(a)) * combined; }
+                    for (out_row, acc) |*dst, a| {
+                        dst.* = @as(f64, @floatFromInt(a)) * combined;
+                    }
                 }
             } else {
                 @memset(out_row, 0.0);
@@ -1774,8 +1817,14 @@ fn linearForward(
                         if (wi == 1) dst.* += xi else if (wi == -1) dst.* -= xi;
                     }
                 }
-                if (scale_w != 1.0) { for (out_row) |*dst| { dst.* *= scale_w; } }
-                if (b) |bb| { for (out_row, bb) |*dst, bv| dst.* += bv; }
+                if (scale_w != 1.0) {
+                    for (out_row) |*dst| {
+                        dst.* *= scale_w;
+                    }
+                }
+                if (b) |bb| {
+                    for (out_row, bb) |*dst, bv| dst.* += bv;
+                }
             }
         } else if (w.ternary_codes) |codes| {
             // Fallback: packed ternary (add/sub).
@@ -2245,4 +2294,59 @@ test "quantization plan respects budget" {
 
     // Impossible budget (even all-ternary exceeds it).
     try std.testing.expectError(error.BudgetTooSmall, model.planQuantization(allocator, 0));
+}
+
+test "linear forward falls back to float path when out_dim exceeds the int8 buffer" {
+    const allocator = std.testing.allocator;
+    const in_dim: usize = 3;
+    const out_dim: usize = 2049;
+    const tokens: usize = 2;
+
+    const w_i8 = try allocator.alloc(i8, in_dim * out_dim);
+    defer allocator.free(w_i8);
+    for (w_i8, 0..) |*wi, idx| {
+        wi.* = switch (idx % 3) {
+            0 => 1,
+            1 => 0,
+            else => -1,
+        };
+    }
+    const w = Param{
+        .data = &[_]f64{},
+        .grad = &[_]f64{},
+        .m = &[_]f64{},
+        .v = &[_]f64{},
+        .ternary_scale = 0.75,
+        .ternary_i8 = w_i8,
+    };
+    const x = try allocator.alloc(f64, tokens * in_dim);
+    defer allocator.free(x);
+    @memcpy(x, &[_]f64{ 2.0, -1.0, 0.5, -0.25, 1.5, 0.75 });
+    const out = try allocator.alloc(f64, tokens * out_dim);
+    defer allocator.free(out);
+
+    const expectedAt = struct {
+        fn get(xv: []const f64, wv: []const i8, tok: usize, o: usize, cols: usize, scale: f64) f64 {
+            var sum: f64 = 0.0;
+            for (0..3) |i| sum += xv[tok * 3 + i] * @as(f64, @floatFromInt(wv[i * cols + o]));
+            return sum * scale;
+        }
+    }.get;
+
+    linearForward(x, &w, null, out, tokens, in_dim, out_dim);
+    for (0..tokens) |t| {
+        for (0..out_dim) |o| {
+            try std.testing.expectApproxEqAbs(expectedAt(x, w_i8, t, o, out_dim, 0.75), out[t * out_dim + o], 1e-12);
+        }
+    }
+
+    // The worker-range path has the same guard.
+    @memset(out, 0.0);
+    const ctx = LinearFwdCtx{ .x = x, .w = &w, .b = null, .out = out, .in_dim = in_dim, .out_dim = out_dim };
+    linearForwardRange(ctx, 0, tokens);
+    for (0..tokens) |t| {
+        for (0..out_dim) |o| {
+            try std.testing.expectApproxEqAbs(expectedAt(x, w_i8, t, o, out_dim, 0.75), out[t * out_dim + o], 1e-12);
+        }
+    }
 }
