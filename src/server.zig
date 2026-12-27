@@ -191,13 +191,19 @@ pub const Answerer = struct {
         return self.model.retrieve(allocator, self.facts, question, top_k);
     }
 
-    /// Return a confident local answer, or null when unsure.
-    pub fn tryAnswer(self: *const Answerer, allocator: std.mem.Allocator, question: []const u8) !?[]const u8 {
+    /// Return the best matching fact, or null when the classifier is unsure.
+    pub fn tryFact(self: *const Answerer, allocator: std.mem.Allocator, question: []const u8) !?qa.Fact {
         const result = try self.model.predict(allocator, question);
         if (result.confidence < qa.min_confidence or !qa.hasKnownWord(self.facts, question)) {
             return null;
         }
-        return self.facts[result.class].a;
+        return self.facts[result.class];
+    }
+
+    /// Return a confident local answer, or null when unsure.
+    pub fn tryAnswer(self: *const Answerer, allocator: std.mem.Allocator, question: []const u8) !?[]const u8 {
+        const fact = (try self.tryFact(allocator, question)) orelse return null;
+        return fact.a;
     }
 };
 
@@ -970,6 +976,24 @@ fn buildLmPrompt(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]cons
     return out.toOwnedSlice(allocator);
 }
 
+/// Ask the LM with grounded context. Returns null when the LM fails.
+fn generateGrounded(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    state: *const ServerState,
+    lm: *LmBackend,
+    from_ui: bool,
+    question: []const u8,
+    facts_context: []const u8,
+) ?LmReply {
+    const prompt = if (from_ui) blk: {
+        history_mutex.lock(io) catch break :blk question;
+        defer history_mutex.unlock(io);
+        break :blk buildLmPrompt(arena, io, state.history_path, question, facts_context, true) catch question;
+    } else buildLmPrompt(arena, io, state.history_path, question, facts_context, false) catch question;
+    return lm.generate(io, arena, prompt) catch null;
+}
+
 fn historyJson(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]const u8 {
     const dir = historyDir(path);
     const id = try currentSessionId(allocator, io, dir);
@@ -1257,10 +1281,29 @@ fn handleRequest(
             // Single retrieval pass (classifier + lexical) for LM grounding.
             const retrieved = state.answerer.retrieve(arena, chat.question, state.top_k) catch null;
             defer if (retrieved) |r| arena.free(r);
-            const qa_answer = try state.answerer.tryAnswer(arena, chat.question);
-            if (qa_answer) |a| {
-                answer = a;
-                cacheable = true;
+            const qa_fact = try state.answerer.tryFact(arena, chat.question);
+            if (qa_fact) |fact| {
+                answer = fact.a;
+                // The exact QA answer is the fast path. When an LM is loaded, let it
+                // rephrase the selected fact as grounded context. Keep the exact QA
+                // answer when the LM fails or returns empty text.
+                if (state.lm) |lm| {
+                    var facts_ctx: std.ArrayList(u8) = .empty;
+                    try facts_ctx.appendSlice(arena, "- Q: ");
+                    try facts_ctx.appendSlice(arena, fact.q);
+                    try facts_ctx.appendSlice(arena, "\n  A: ");
+                    try facts_ctx.appendSlice(arena, fact.a);
+                    try facts_ctx.appendSlice(arena, "\n");
+                    if (generateGrounded(io, arena, state, lm, from_ui, chat.question, facts_ctx.items)) |reply| {
+                        if (reply.text.len > 0) {
+                            answer = reply.text;
+                            lm_new_tokens = reply.new_tokens;
+                            used_lm = true;
+                        }
+                    }
+                }
+                // Cache only the exact QA answer. Rephrased LM replies are not cached.
+                if (!used_lm) cacheable = true;
             } else {
                 // External memory (rule 3): retrieve relevant doc chunks.
                 const doc_hits = if (state.docs_store) |ds| (docs.retrieve(arena, ds, chat.question, state.top_k) catch &.{}) else &.{};
@@ -1290,16 +1333,11 @@ fn handleRequest(
                         try facts_ctx.appendSlice(arena, hit.chunk.text);
                         try facts_ctx.appendSlice(arena, "\n");
                     }
-                    const prompt = if (from_ui) blk: {
-                        history_mutex.lock(io) catch break :blk chat.question;
-                        defer history_mutex.unlock(io);
-                        break :blk buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items, true) catch chat.question;
-                    } else buildLmPrompt(arena, io, state.history_path, chat.question, facts_ctx.items, false) catch chat.question;
-                    if (lm.generate(io, arena, prompt)) |reply| {
+                    if (generateGrounded(io, arena, state, lm, from_ui, chat.question, facts_ctx.items)) |reply| {
                         answer = reply.text;
                         lm_new_tokens = reply.new_tokens;
                         used_lm = true;
-                    } else |_| {
+                    } else {
                         // grounded fallback: best doc chunk, then best fact
                         if (doc_hits.len > 0) {
                             answer = doc_hits[0].chunk.text;
@@ -3297,6 +3335,71 @@ test "server request handling: bearer auth, cross-origin POST, and X-GX-UI histo
     var j2 = try std.json.parseFromSlice(std.json.Value, a, hist2, .{});
     defer j2.deinit();
     try std.testing.expectEqual(@as(usize, 4), j2.value.object.get("messages").?.array.items.len);
+}
+
+test "hybrid server rephrases QA answers with the LM and keeps the exact fallback" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const hist_path = try std.fmt.allocPrint(a, "{s}/chat.json", .{dir_buf[0..dir_len]});
+
+    const test_facts = [_]qa.Fact{
+        .{ .q = "What is the moon made of", .a = "The moon is mostly rock and dust." },
+    };
+    var answerer = try Answerer.init(a, &test_facts);
+
+    // Tiny byte-level LM. Its text is random, so the check is that the LM path
+    // runs for a QA match and that the exact QA answer stays usable.
+    var prng = std.Random.DefaultPrng.init(7);
+    const lm_cfg = @import("lm.zig").Config{
+        .vocab_size = ByteTokenizer.vocab_size,
+        .context_len = 16,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var lm_backend = LmBackend{ .model = try LanguageModel.init(a, lm_cfg, prng.random()) };
+    defer lm_backend.deinit();
+
+    const hybrid_state = ServerState{ .answerer = &answerer, .lm = &lm_backend, .history_path = hist_path, .model_name = model_name, .top_k = 3 };
+    const qa_only_state = ServerState{ .answerer = &answerer, .history_path = hist_path, .model_name = model_name, .top_k = 3 };
+
+    const old_token = api_token;
+    defer api_token = old_token;
+    api_token = null;
+
+    const localhost = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try localhost.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const host = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{port});
+
+    const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"What is the moon made of?\"}]}";
+    const req = try std.fmt.allocPrint(
+        a,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ host, body.len, body },
+    );
+
+    // With an LM loaded, the QA match goes to the LM as grounded context.
+    const r_lm = try testHttpRequest(io, &listener, &hybrid_state, &addr, a, req);
+    try std.testing.expect(std.mem.startsWith(u8, r_lm, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, r_lm, "\"model\":\"gx_ai-lm\"") != null);
+
+    // Without the LM, the exact QA answer is the fast path (and was not hidden
+    // by a cached rephrased reply).
+    const r_qa = try testHttpRequest(io, &listener, &qa_only_state, &addr, a, req);
+    try std.testing.expect(std.mem.startsWith(u8, r_qa, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, r_qa, "The moon is mostly rock and dust.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_qa, "\"model\":\"gx_ai-local\"") != null);
 }
 
 test "web chat settings sends the saved token and clears it when removed" {
