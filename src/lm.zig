@@ -371,8 +371,16 @@ const ParamSpec = struct {
     scale: f64,
 };
 
+const QKVCache = struct {
+    i8: []i8,
+    scales: []f64,
+    kind: Int8Kind,
+    dim: usize,
+};
+
 const Layer = struct {
     params: [layer_param_count]Param,
+    qkv_cache: ?QKVCache = null,
 
     fn init(allocator: std.mem.Allocator, cfg: Config, rng: std.Random) !Layer {
         const dim = cfg.embed_dim;
@@ -407,7 +415,44 @@ const Layer = struct {
     }
 
     fn deinit(self: *Layer, allocator: std.mem.Allocator) void {
+        self.clearQkvCache(allocator);
         for (&self.params) |*p| p.deinit(allocator);
+    }
+
+    fn clearQkvCache(self: *Layer, allocator: std.mem.Allocator) void {
+        if (self.qkv_cache) |c| {
+            allocator.free(c.i8);
+            allocator.free(c.scales);
+            self.qkv_cache = null;
+        }
+    }
+
+    fn buildQkvCache(self: *Layer, allocator: std.mem.Allocator, dim: usize) !bool {
+        const vq = int8View(&self.params[P.wq]) orelse return false;
+        const vk = int8View(&self.params[P.wk]) orelse return false;
+        const vv = int8View(&self.params[P.wv]) orelse return false;
+        if (vq.kind != vk.kind or vq.kind != vv.kind) return false;
+        if (vq.cols != dim or vk.cols != dim or vv.cols != dim) return false;
+        if (vq.rows != dim or vk.rows != dim or vv.rows != dim) return false;
+        self.clearQkvCache(allocator);
+        const combined_i8 = try allocator.alloc(i8, 3 * dim * dim);
+        errdefer allocator.free(combined_i8);
+        const scales = try allocator.alloc(f64, 3 * dim);
+        errdefer allocator.free(scales);
+        for (0..dim) |r| {
+            @memcpy(combined_i8[r * dim .. (r + 1) * dim], vq.rows_i8[r * dim .. (r + 1) * dim]);
+            scales[r] = vq.scales[r];
+        }
+        for (0..dim) |r| {
+            @memcpy(combined_i8[(dim + r) * dim .. (dim + r + 1) * dim], vk.rows_i8[r * dim .. (r + 1) * dim]);
+            scales[dim + r] = vk.scales[r];
+        }
+        for (0..dim) |r| {
+            @memcpy(combined_i8[(2 * dim + r) * dim .. (2 * dim + r + 1) * dim], vv.rows_i8[r * dim .. (r + 1) * dim]);
+            scales[2 * dim + r] = vv.scales[r];
+        }
+        self.qkv_cache = .{ .i8 = combined_i8, .scales = scales, .kind = vq.kind, .dim = dim };
+        return true;
     }
 
     fn data(self: *const Layer, index: usize) []const f64 {
@@ -603,6 +648,7 @@ pub const LanguageModel = struct {
         self.w_out.clearInferenceCaches(self.allocator);
         try self.w_out.buildTrit(self.allocator, dim, cfg.vocab_size);
         for (self.layers) |*layer| {
+            layer.clearQkvCache(self.allocator);
             for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
             try layer.params[P.wq].buildTrit(self.allocator, dim, dim);
             try layer.params[P.wk].buildTrit(self.allocator, dim, dim);
@@ -617,6 +663,7 @@ pub const LanguageModel = struct {
     pub fn disableTrinaryInference(self: *LanguageModel) void {
         self.w_out.clearInferenceCaches(self.allocator);
         for (self.layers) |*layer| {
+            layer.clearQkvCache(self.allocator);
             for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
         }
     }
@@ -629,6 +676,7 @@ pub const LanguageModel = struct {
         self.w_out.clearInferenceCaches(self.allocator);
         try self.w_out.buildOct(self.allocator, dim, cfg.vocab_size);
         for (self.layers) |*layer| {
+            layer.clearQkvCache(self.allocator);
             for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
             try layer.params[P.wq].buildOct(self.allocator, dim, dim);
             try layer.params[P.wk].buildOct(self.allocator, dim, dim);
@@ -643,6 +691,7 @@ pub const LanguageModel = struct {
     pub fn disableOctalInference(self: *LanguageModel) void {
         self.w_out.clearInferenceCaches(self.allocator);
         for (self.layers) |*layer| {
+            layer.clearQkvCache(self.allocator);
             for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
         }
     }
@@ -655,6 +704,7 @@ pub const LanguageModel = struct {
         self.w_out.clearInferenceCaches(self.allocator);
         try self.w_out.buildBin(self.allocator, dim, cfg.vocab_size);
         for (self.layers) |*layer| {
+            layer.clearQkvCache(self.allocator);
             for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
             try layer.params[P.wq].buildBin(self.allocator, dim, dim);
             try layer.params[P.wk].buildBin(self.allocator, dim, dim);
@@ -669,6 +719,7 @@ pub const LanguageModel = struct {
     pub fn disableBinaryInference(self: *LanguageModel) void {
         self.w_out.clearInferenceCaches(self.allocator);
         for (self.layers) |*layer| {
+            layer.clearQkvCache(self.allocator);
             for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
         }
     }
@@ -681,6 +732,7 @@ pub const LanguageModel = struct {
         self.w_out.clearInferenceCaches(self.allocator);
         try self.w_out.buildOct(self.allocator, dim, cfg.vocab_size);
         for (self.layers) |*layer| {
+            layer.clearQkvCache(self.allocator);
             for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
             try layer.params[P.wq].buildOct(self.allocator, dim, dim);
             try layer.params[P.wk].buildOct(self.allocator, dim, dim);
@@ -695,6 +747,7 @@ pub const LanguageModel = struct {
     pub fn disableMixedInference(self: *LanguageModel) void {
         self.w_out.clearInferenceCaches(self.allocator);
         for (self.layers) |*layer| {
+            layer.clearQkvCache(self.allocator);
             for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
         }
     }
@@ -908,7 +961,7 @@ pub const LanguageModel = struct {
         const arena = arena_state.allocator();
 
         if (self.qatActive()) try self.refreshTrinaryTrainingWeights();
-        const fwd = try self.forward(arena, inputs);
+        const fwd = try self.forward(arena, inputs, false);
         return self.backward(arena, inputs, targets, fwd);
     }
 
@@ -968,7 +1021,7 @@ pub const LanguageModel = struct {
         if (self.qatActive()) try self.refreshTrinaryTrainingWeights();
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
-        const fwd = try self.forward(arena_state.allocator(), inputs);
+        const fwd = try self.forward(arena_state.allocator(), inputs, false);
         return lossFromLogits(fwd.logits, targets, self.config.vocab_size, inputs.len);
     }
 
@@ -978,11 +1031,10 @@ pub const LanguageModel = struct {
         if (tokens.len == 0 or tokens.len > self.config.context_len) return error.InvalidSequence;
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
-        const fwd = try self.forward(arena_state.allocator(), tokens);
+        const fwd = try self.forward(arena_state.allocator(), tokens, true);
         const vocab = self.config.vocab_size;
         const result = try allocator.alloc(f64, vocab);
-        const offset = (tokens.len - 1) * vocab;
-        @memcpy(result, fwd.logits[offset .. offset + vocab]);
+        @memcpy(result, fwd.logits[0..vocab]);
         return result;
     }
 
@@ -1729,7 +1781,7 @@ pub const LanguageModel = struct {
         return model;
     }
 
-    fn forward(self: *const LanguageModel, arena: std.mem.Allocator, tokens: []const u16) !ForwardResult {
+    fn forward(self: *const LanguageModel, arena: std.mem.Allocator, tokens: []const u16, last_only: bool) !ForwardResult {
         const cfg = self.config;
         if (tokens.len == 0 or tokens.len > cfg.context_len) return error.InvalidSequence;
         for (tokens) |token| {
@@ -1750,7 +1802,7 @@ pub const LanguageModel = struct {
         }
 
         const acts = try arena.alloc(LayerAct, self.layers.len);
-        for (self.layers, 0..) |layer, li| {
+        for (self.layers, 0..) |*layer, li| {
             const ln1 = try arena.alloc(f64, t_count * dim);
             const ln1_xhat = try arena.alloc(f64, t_count * dim);
             const ln1_inv = try arena.alloc(f64, t_count);
@@ -1768,9 +1820,17 @@ pub const LanguageModel = struct {
             const q = try arena.alloc(f64, t_count * dim);
             const k = try arena.alloc(f64, t_count * dim);
             const v = try arena.alloc(f64, t_count * dim);
-            linearForward(ln1, layer.weight(P.wq), layer.data(P.bq), q, t_count, dim, dim, self.qatActive());
-            linearForward(ln1, layer.weight(P.wk), layer.data(P.bk), k, t_count, dim, dim, self.qatActive());
-            linearForward(ln1, layer.weight(P.wv), layer.data(P.bv), v, t_count, dim, dim, self.qatActive());
+            const wq = layer.weight(P.wq);
+            const wk = layer.weight(P.wk);
+            const wv = layer.weight(P.wv);
+            const bq = layer.data(P.bq);
+            const bk = layer.data(P.bk);
+            const bv = layer.data(P.bv);
+            if (!fusedQKVInt8(self.allocator, arena, layer, ln1, bq, bk, bv, q, k, v, t_count, dim)) {
+                linearForward(ln1, wq, bq, q, t_count, dim, dim, self.qatActive());
+                linearForward(ln1, wk, bk, k, t_count, dim, dim, self.qatActive());
+                linearForward(ln1, wv, bv, v, t_count, dim, dim, self.qatActive());
+            }
 
             const attn_probs = try arena.alloc(f64, heads * t_count * t_count);
             @memset(attn_probs, 0.0);
@@ -1861,18 +1921,36 @@ pub const LanguageModel = struct {
         const lnf_xhat = try arena.alloc(f64, t_count * dim);
         const lnf_inv = try arena.alloc(f64, t_count);
         const lnf_out = try arena.alloc(f64, t_count * dim);
-        for (0..t_count) |t| {
+        const last_t: usize = t_count - 1;
+        if (last_only) {
             layerNormForward(
-                x[t * dim .. (t + 1) * dim],
+                x[last_t * dim .. (last_t + 1) * dim],
                 self.lnf_gamma.data,
                 self.lnf_beta.data,
-                lnf_out[t * dim .. (t + 1) * dim],
-                lnf_xhat[t * dim .. (t + 1) * dim],
-                &lnf_inv[t],
+                lnf_out[last_t * dim .. (last_t + 1) * dim],
+                lnf_xhat[last_t * dim .. (last_t + 1) * dim],
+                &lnf_inv[last_t],
             );
+        } else {
+            for (0..t_count) |t| {
+                layerNormForward(
+                    x[t * dim .. (t + 1) * dim],
+                    self.lnf_gamma.data,
+                    self.lnf_beta.data,
+                    lnf_out[t * dim .. (t + 1) * dim],
+                    lnf_xhat[t * dim .. (t + 1) * dim],
+                    &lnf_inv[t],
+                );
+            }
         }
-        const logits = try arena.alloc(f64, t_count * cfg.vocab_size);
-        linearForward(lnf_out, &self.w_out, self.b_out.data, logits, t_count, dim, cfg.vocab_size, self.qatActive());
+        const logits_count: usize = if (last_only) 1 else t_count;
+        const logits = try arena.alloc(f64, logits_count * cfg.vocab_size);
+        if (last_only) {
+            const last_ln = lnf_out[(t_count - 1) * dim .. t_count * dim];
+            linearForward(last_ln, &self.w_out, self.b_out.data, logits, 1, dim, cfg.vocab_size, self.qatActive());
+        } else {
+            linearForward(lnf_out, &self.w_out, self.b_out.data, logits, t_count, dim, cfg.vocab_size, self.qatActive());
+        }
 
         return .{
             .acts = acts,
@@ -2156,6 +2234,63 @@ fn linearForwardOct(w: *const Param, x_row: []const f64, out_row: []f64, b: ?[]c
     om.matvecInt8(xq, x_scale, out_row);
     if (b) |bb| {
         for (out_row, bb) |*dst, bv| dst.* += bv;
+    }
+    return true;
+}
+
+/// Fused Q/K/V projection on the int8 cache path. Returns true if handled.
+const Int8Kind = enum { oct, trit, bin };
+
+const Int8View = struct {
+    kind: Int8Kind,
+    rows_i8: []i8,
+    scales: []f64,
+    rows: usize,
+    cols: usize,
+};
+
+fn int8View(w: *const Param) ?Int8View {
+    if (w.oct) |*o| return .{ .kind = .oct, .rows_i8 = o.rows_i8, .scales = o.scales, .rows = o.rows, .cols = o.cols };
+    if (w.trit) |*t| return .{ .kind = .trit, .rows_i8 = t.rows_i8, .scales = t.scales, .rows = t.rows, .cols = t.cols };
+    if (w.bin) |*b| return .{ .kind = .bin, .rows_i8 = b.rows_i8, .scales = b.scales, .rows = b.rows, .cols = b.cols };
+    return null;
+}
+
+fn fusedQKVInt8(
+    model_alloc: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    layer: *Layer,
+    ln1: []const f64,
+    bq: ?[]const f64,
+    bk: ?[]const f64,
+    bv: ?[]const f64,
+    q: []f64,
+    k: []f64,
+    v: []f64,
+    t_count: usize,
+    dim: usize,
+) bool {
+    const max_cols = trinary.TritMat.max_int8_cols;
+    if (dim > max_cols) return false;
+
+    // Build or reuse the cached combined QKV weights (long-lived).
+    if (!(layer.buildQkvCache(model_alloc, dim) catch return false)) return false;
+    const cache = layer.qkv_cache.?;
+
+    var xq_buf: [trinary.TritMat.max_int8_cols]i8 = undefined;
+    const out_qkv = arena.alloc(f64, 3 * dim) catch return false;
+    for (0..t_count) |t| {
+        const x_row = ln1[t * dim .. (t + 1) * dim];
+        const x_scale = quantizeActivationInt8(x_row, xq_buf[0..dim]);
+        trinary.matvecI8Rows(cache.i8, cache.scales, xq_buf[0..dim], x_scale, out_qkv, 3 * dim, dim);
+        for (0..dim) |d| {
+            q[t * dim + d] = out_qkv[d];
+            k[t * dim + d] = out_qkv[dim + d];
+            v[t * dim + d] = out_qkv[2 * dim + d];
+        }
+        if (bq) |bb| for (0..dim) |d| { q[t * dim + d] += bb[d]; };
+        if (bk) |bb| for (0..dim) |d| { k[t * dim + d] += bb[d]; };
+        if (bv) |bb| for (0..dim) |d| { v[t * dim + d] += bb[d]; };
     }
     return true;
 }
@@ -2684,7 +2819,7 @@ test "language model gradients match finite differences" {
     const arena = arena_state.allocator();
 
     model.zeroGrad();
-    const fwd = try model.forward(arena, &inputs);
+    const fwd = try model.forward(arena, &inputs, false);
     _ = try model.backward(arena, &inputs, &targets, fwd);
 
     const params = try model.collectParams(arena);
@@ -2711,7 +2846,7 @@ fn evalLoss(model: *LanguageModel, allocator: std.mem.Allocator, inputs: []const
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const fwd = try model.forward(arena, inputs);
+    const fwd = try model.forward(arena, inputs, false);
     model.zeroGrad();
     return model.backward(arena, inputs, targets, fwd);
 }
@@ -3300,5 +3435,69 @@ test "linear forward falls back to float path when out_dim exceeds the int8 buff
         for (0..out_dim) |o| {
             try std.testing.expectApproxEqAbs(expectedAt(x, w_i8, t, o, out_dim, 0.75), out[t * out_dim + o], 1e-12);
         }
+    }
+}
+
+test "fused QKV int8 matches separate linearForward" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(77);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    const layer = &model.layers[0];
+    const dim = cfg.embed_dim;
+    // input
+    var x: [4 * 8]f64 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f64, @floatFromInt(i % 5)) * 0.25 - 0.5;
+
+    const modes = [_]enum { oct, trit, bin }{ .oct, .trit, .bin };
+    for (modes) |m| {
+        switch (m) {
+            .oct => try model.enableOctalInference(),
+            .trit => try model.enableTrinaryInference(),
+            .bin => try model.enableBinaryInference(),
+        }
+        const wq = layer.weight(P.wq);
+        const wk = layer.weight(P.wk);
+        const wv = layer.weight(P.wv);
+        const bq = layer.data(P.bq);
+        const bk = layer.data(P.bk);
+        const bv = layer.data(P.bv);
+
+        // fused
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+        const qf = try allocator.alloc(f64, 4 * dim);
+        defer allocator.free(qf);
+        const kf = try allocator.alloc(f64, 4 * dim);
+        defer allocator.free(kf);
+        const vf = try allocator.alloc(f64, 4 * dim);
+        defer allocator.free(vf);
+        const fused_ok = fusedQKVInt8(allocator, arena, layer, &x, bq, bk, bv, qf, kf, vf, 4, dim);
+        try std.testing.expect(fused_ok);
+
+        // separate
+        const qs = try allocator.alloc(f64, 4 * dim);
+        defer allocator.free(qs);
+        const ks = try allocator.alloc(f64, 4 * dim);
+        defer allocator.free(ks);
+        const vs = try allocator.alloc(f64, 4 * dim);
+        defer allocator.free(vs);
+        linearForward(&x, wq, bq, qs, 4, dim, dim, false);
+        linearForward(&x, wk, bk, ks, 4, dim, dim, false);
+        linearForward(&x, wv, bv, vs, 4, dim, dim, false);
+
+        for (qf, qs) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-9);
+        for (kf, ks) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-9);
+        for (vf, vs) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-9);
     }
 }

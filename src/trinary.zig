@@ -211,7 +211,7 @@ pub const TritMat = struct {
     }
 };
 
-fn matvecI8Rows(
+pub fn matvecI8Rows(
     weights: []const i8,
     scales: []const f64,
     xq: []const i8,
