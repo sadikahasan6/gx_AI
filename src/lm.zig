@@ -2417,30 +2417,49 @@ pub const LanguageModel = struct {
                     try linearForward(ln1, wv, bv, v.?, t_count, dim, dim, self.qatActive());
                 }
             } else {
-                // Project Q in batch; project K/V per token straight into the cache
-                // to avoid allocating full f64 K/V arrays.
-                try linearForward(ln1, wq, bq, q, t_count, dim, dim, self.qatActive());
+                // Project Q, K, V in batch (fused when available), then store K/V
+                // into the quantized cache for future incremental steps. Keep the
+                // full-precision K/V arrays for this pass's attention to avoid
+                // per-token dequantization.
+                k = try arena.alloc(f64, t_count * dim);
+                v = try arena.alloc(f64, t_count * dim);
+                if (!fusedQKVInt8(self.allocator, arena, layer, ln1, bq, bk, bv, q, k.?, v.?, t_count, dim)) {
+                    try linearForward(ln1, wq, bq, q, t_count, dim, dim, self.qatActive());
+                    try linearForward(ln1, wk, bk, k.?, t_count, dim, dim, self.qatActive());
+                    try linearForward(ln1, wv, bv, v.?, t_count, dim, dim, self.qatActive());
+                }
+                const kc = &self.kv_cache.?;
                 const kbuf = try arena.alloc(f64, dim);
                 const vbuf = try arena.alloc(f64, dim);
-                const kc = &self.kv_cache.?;
                 for (0..t_count) |tt| {
-                    try linearForward(ln1[tt * dim .. (tt + 1) * dim], wk, bk, kbuf, 1, dim, dim, self.qatActive());
-                    try linearForward(ln1[tt * dim .. (tt + 1) * dim], wv, bv, vbuf, 1, dim, dim, self.qatActive());
+                    @memcpy(kbuf, k.?[tt * dim .. (tt + 1) * dim]);
+                    @memcpy(vbuf, v.?[tt * dim .. (tt + 1) * dim]);
                     kc.store(li, tt, kbuf, vbuf);
                 }
+                // Dequantize all cached tokens once for attention (exact match
+                // with the incremental path, no per-(head,query) dequant).
             }
 
+            // Full-precision K/V for attention: in the cache path these are the
+            // dequantized cache contents (exact match with incremental path).
+            var k_all: []f64 = undefined;
+            var v_all: []f64 = undefined;
+            if (self.kvCacheActive()) {
+                k_all = try arena.alloc(f64, t_count * dim);
+                v_all = try arena.alloc(f64, t_count * dim);
+                const kc = &self.kv_cache.?;
+                for (0..t_count) |tt| {
+                    kc.dequantK(li, tt, k_all[tt * dim .. (tt + 1) * dim]);
+                    kc.dequantV(li, tt, v_all[tt * dim .. (tt + 1) * dim]);
+                }
+            } else {
+                k_all = k.?;
+                v_all = v.?;
+            }
             const attn_probs = try arena.alloc(f64, heads * t_count * t_count);
             @memset(attn_probs, 0.0);
             const attn_ctx = try arena.alloc(f64, t_count * dim);
             const inv_sqrt = 1.0 / @sqrt(@as(f64, @floatFromInt(head_dim)));
-            // Scratch buffers for on-the-fly dequantization of cached K/V.
-            var k_scratch: ?[]f64 = null;
-            var v_scratch: ?[]f64 = null;
-            if (self.kvCacheActive()) {
-                k_scratch = try arena.alloc(f64, dim);
-                v_scratch = try arena.alloc(f64, dim);
-            }
             for (0..heads) |h| {
                 const h_off = h * head_dim;
                 const h_base = h * t_count * t_count;
@@ -2448,16 +2467,8 @@ pub const LanguageModel = struct {
                     var max_score: f64 = -1e308;
                     for (0..t + 1) |u| {
                         var score: f64 = 0.0;
-                        if (self.kvCacheActive()) {
-                            const kc = &self.kv_cache.?;
-                            kc.dequantK(li, u, k_scratch.?);
-                            for (0..head_dim) |d| {
-                                score += q[t * dim + h_off + d] * k_scratch.?[h_off + d];
-                            }
-                        } else {
-                            for (0..head_dim) |d| {
-                                score += q[t * dim + h_off + d] * k.?[u * dim + h_off + d];
-                            }
+                        for (0..head_dim) |d| {
+                            score += q[t * dim + h_off + d] * k_all[u * dim + h_off + d];
                         }
                         score *= inv_sqrt;
                         attn_probs[h_base + t * t_count + u] = score;
@@ -2477,15 +2488,8 @@ pub const LanguageModel = struct {
                     }
                     for (0..t + 1) |u| {
                         const prob = attn_probs[h_base + t * t_count + u];
-                        if (self.kv_cache) |kc| {
-                            kc.dequantV(li, u, v_scratch.?);
-                            for (0..head_dim) |d| {
-                                attn_ctx[t * dim + h_off + d] += prob * v_scratch.?[h_off + d];
-                            }
-                        } else {
-                            for (0..head_dim) |d| {
-                                attn_ctx[t * dim + h_off + d] += prob * v.?[u * dim + h_off + d];
-                            }
+                        for (0..head_dim) |d| {
+                            attn_ctx[t * dim + h_off + d] += prob * v_all[u * dim + h_off + d];
                         }
                     }
                 }
@@ -2617,8 +2621,6 @@ pub const LanguageModel = struct {
         const mlp_out = try arena.alloc(f64, dim);
         const x2 = try arena.alloc(f64, dim);
         const scores = try arena.alloc(f64, pos + 1);
-        const k_scratch = try arena.alloc(f64, dim);
-        const v_scratch = try arena.alloc(f64, dim);
         const lnf_out = try arena.alloc(f64, dim);
         const lnf_xhat = try arena.alloc(f64, dim);
 
@@ -2640,14 +2642,20 @@ pub const LanguageModel = struct {
 
             kc.store(li, pos, k, v);
 
+            // Dequantize all cached K/V for this layer once (not per head).
+            const Kall = try arena.alloc(f64, (pos + 1) * dim);
+            const Vall = try arena.alloc(f64, (pos + 1) * dim);
+            for (0..pos + 1) |u| {
+                kc.dequantK(li, u, Kall[u * dim .. (u + 1) * dim]);
+                kc.dequantV(li, u, Vall[u * dim .. (u + 1) * dim]);
+            }
             @memset(attn_ctx, 0.0);
             for (0..heads) |h| {
                 const h_off = h * head_dim;
                 var max_score: f64 = -1e308;
                 for (0..pos + 1) |u| {
-                    kc.dequantK(li, u, k_scratch);
                     var score: f64 = 0.0;
-                    for (0..head_dim) |d| score += q[h_off + d] * k_scratch[h_off + d];
+                    for (0..head_dim) |d| score += q[h_off + d] * Kall[u * dim + h_off + d];
                     score *= inv_sqrt;
                     scores[u] = score;
                     if (score > max_score) max_score = score;
@@ -2662,10 +2670,9 @@ pub const LanguageModel = struct {
 
                 for (0..head_dim) |d| attn_ctx[h_off + d] = 0.0;
                 for (0..pos + 1) |u| {
-                    kc.dequantV(li, u, v_scratch);
                     const prob = scores[u];
                     for (0..head_dim) |d| {
-                        attn_ctx[h_off + d] += prob * v_scratch[h_off + d];
+                        attn_ctx[h_off + d] += prob * Vall[u * dim + h_off + d];
                     }
                 }
             }

@@ -71,7 +71,7 @@ const Options = struct {
     mixed: bool = false,
     mixed_train: bool = false,
     float: bool = false,
-    kv_cache: bool = false,
+    kv_cache: bool = true,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -501,8 +501,8 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.mixed_compact = true;
         } else if (std.mem.eql(u8, arg, "--float")) {
             opts.float = true;
-        } else if (std.mem.eql(u8, arg, "--kv-cache")) {
-            opts.kv_cache = true;
+        } else if (std.mem.eql(u8, arg, "--no-kv-cache")) {
+            opts.kv_cache = false;
         } else {
             std.debug.print("Unknown argument: {s}\n", .{raw});
             return error.UnknownArgument;
@@ -602,7 +602,7 @@ const usage_text =
     \\  --mixed           Run LM with trinary MLP inside octal attention/output (inference)
     \\  --mixed-train     Train with trinary MLP inside octal attention/output (QAT)
     \\  --float           Use the float path instead of the default octal base
-    \\  --kv-cache        Enable persistent KV cache during generation (opt-in)\n    \\  --prompt <text>   Prompt to generate from (default: "Hello")
+    \\  --no-kv-cache     Disable the persistent KV cache during generation\n    \\  --prompt <text>   Prompt to generate from (default: "Hello")
     \\  --steps <n>       Training steps (default: 600)
     \\  --gen <n>         Bytes/tokens to generate (default: 120)
     \\  --temp <x>        Sampling temperature, 0=greedy (default: 0.8)
