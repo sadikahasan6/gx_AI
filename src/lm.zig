@@ -104,8 +104,15 @@ const Param = struct {
     oct: ?trinary.OctMat = null,
     // Opt-in inference cache: 2-level binary rows for int8 activation math.
     bin: ?trinary.BinMat = null,
+    // Opt-in inference cache: 2-bit I2_S-style packed ternary (block scales, bit-shift unpack).
+    packed_trit: ?trinary.PackedTritMat = null,
     // Straight-through QAT: effective quantized weights (same layout as data).
     quant: ?[]f64 = null,
+    // True zero-copy packed data: raw mmap'd packed bytes for this param (includes
+    // scales and bit-packed codes). When set, inference reads directly from these
+    // bytes instead of decoded caches. Null for non-packed or heap-cached models.
+    packed_bytes: ?[]const u8 = null,
+    packed_kind: enum { none, ternary_single, ternary_out, ternary_block, octal_out } = .none,
 
     fn init(allocator: std.mem.Allocator, len: usize, rng: std.Random, fill: Fill, scale: f64) !Param {
         const data = try allocator.alloc(f64, len);
@@ -151,6 +158,10 @@ const Param = struct {
         if (self.trit) |*t| {
             t.deinit(allocator);
             self.trit = null;
+        }
+        if (self.packed_trit) |*t| {
+            t.deinit(allocator);
+            self.packed_trit = null;
         }
         if (self.oct) |*o| {
             o.deinit(allocator);
@@ -261,6 +272,20 @@ const Param = struct {
             for (row, 0..) |v, o| vals[o * in_dim + i] = v;
         }
         self.trit = try trinary.TritMat.fromFloats(allocator, vals, out_dim, in_dim);
+    }
+
+    /// Build I2_S-style 2-bit packed ternary rows for inference. Weight data is
+    /// [in][out]; PackedTritMat stores rows by output [out][in], so transpose.
+    fn buildPackedTrit(self: *Param, allocator: std.mem.Allocator, in_dim: usize, out_dim: usize, block_size: usize) !void {
+        if (self.packed_trit != null) return;
+        if (self.data.len != in_dim * out_dim) return error.InvalidConfig;
+        const vals = try allocator.alloc(f64, self.data.len);
+        defer allocator.free(vals);
+        for (0..in_dim) |i| {
+            const row = self.data[i * out_dim .. (i + 1) * out_dim];
+            for (row, 0..) |v, o| vals[o * in_dim + i] = v;
+        }
+        self.packed_trit = try trinary.PackedTritMat.fromFloats(allocator, vals, out_dim, in_dim, block_size);
     }
 
     /// Build octal rows for inference. Weight data is [in][out]; OctMat stores
@@ -382,6 +407,152 @@ const QKVCache = struct {
     scales: []f64,
     kind: Int8Kind,
     dim: usize,
+};
+
+pub const KvQuant = enum { none, f16, int8 };
+
+pub const LayerKv = struct {
+    capacity: usize,
+    dim: usize,
+    len: usize = 0,
+    // f16 storage
+    k_f16: ?[]f16 = null,
+    v_f16: ?[]f16 = null,
+    // int8 storage
+    k_i8: ?[]i8 = null,
+    v_i8: ?[]i8 = null,
+    k_scale: ?[]f32 = null,
+    v_scale: ?[]f32 = null,
+};
+
+pub const KvCache = struct {
+    allocator: std.mem.Allocator,
+    mode: KvQuant,
+    capacity: usize,
+    dim: usize,
+    n_layers: usize,
+    layers: []LayerKv,
+
+    pub fn init(allocator: std.mem.Allocator, mode: KvQuant, n_layers: usize, capacity: usize, dim: usize) !KvCache {
+        const layers = try allocator.alloc(LayerKv, n_layers);
+        errdefer allocator.free(layers);
+        for (layers) |*l| {
+            l.* = .{ .capacity = capacity, .dim = dim };
+            try allocLayerKv(allocator, l, mode, capacity, dim);
+        }
+        return .{ .allocator = allocator, .mode = mode, .capacity = capacity, .dim = dim, .n_layers = n_layers, .layers = layers };
+    }
+
+    fn allocLayerKv(allocator: std.mem.Allocator, l: *LayerKv, mode: KvQuant, capacity: usize, dim: usize) !void {
+        switch (mode) {
+            .none => {},
+            .f16 => {
+                l.k_f16 = try allocator.alloc(f16, capacity * dim);
+                l.v_f16 = try allocator.alloc(f16, capacity * dim);
+            },
+            .int8 => {
+                l.k_i8 = try allocator.alloc(i8, capacity * dim);
+                l.v_i8 = try allocator.alloc(i8, capacity * dim);
+                l.k_scale = try allocator.alloc(f32, capacity);
+                l.v_scale = try allocator.alloc(f32, capacity);
+            },
+        }
+    }
+
+    pub fn deinit(self: *KvCache) void {
+        for (self.layers) |*l| {
+            if (l.k_f16) |b| self.allocator.free(b);
+            if (l.v_f16) |b| self.allocator.free(b);
+            if (l.k_i8) |b| self.allocator.free(b);
+            if (l.v_i8) |b| self.allocator.free(b);
+            if (l.k_scale) |b| self.allocator.free(b);
+            if (l.v_scale) |b| self.allocator.free(b);
+        }
+        self.allocator.free(self.layers);
+    }
+
+    pub fn reset(self: *KvCache) void {
+        for (self.layers) |*l| l.len = 0;
+    }
+
+    pub fn store(self: *KvCache, layer: usize, t: usize, k: []const f64, v: []const f64) void {
+        std.debug.assert(layer < self.n_layers);
+        var l = &self.layers[layer];
+        std.debug.assert(t < l.capacity);
+        std.debug.assert(k.len == self.dim and v.len == self.dim);
+        const base = t * self.dim;
+        switch (self.mode) {
+            .none => {},
+            .f16 => {
+                const kf = l.k_f16.?;
+                const vf = l.v_f16.?;
+                for (0..self.dim) |d| {
+                    kf[base + d] = @floatCast(k[d]);
+                    vf[base + d] = @floatCast(v[d]);
+                }
+            },
+            .int8 => {
+                // per-token scale
+                var maxk: f64 = 0;
+                var maxv: f64 = 0;
+                for (0..self.dim) |d| {
+                    const a = @abs(k[d]);
+                    if (a > maxk) maxk = a;
+                    const b = @abs(v[d]);
+                    if (b > maxv) maxv = b;
+                }
+                const sk: f32 = @floatCast(if (maxk <= 0) 1.0 else maxk / 127.0);
+                const sv: f32 = @floatCast(if (maxv <= 0) 1.0 else maxv / 127.0);
+                l.k_scale.?[t] = sk;
+                l.v_scale.?[t] = sv;
+                const ki = l.k_i8.?;
+                const vi = l.v_i8.?;
+                const invk: f64 = if (maxk <= 0) 0.0 else 127.0 / maxk;
+                const invv: f64 = if (maxv <= 0) 0.0 else 127.0 / maxv;
+                for (0..self.dim) |d| {
+                    ki[base + d] = @intFromFloat(@round(std.math.clamp(k[d] * invk, -127.0, 127.0)));
+                    vi[base + d] = @intFromFloat(@round(std.math.clamp(v[d] * invv, -127.0, 127.0)));
+                }
+            },
+        }
+        if (t + 1 > l.len) l.len = t + 1;
+    }
+
+    pub fn dequantK(self: *const KvCache, layer: usize, t: usize, out: []f64) void {
+        std.debug.assert(layer < self.n_layers);
+        const l = &self.layers[layer];
+        const base = t * self.dim;
+        switch (self.mode) {
+            .none => {},
+            .f16 => {
+                const kf = l.k_f16.?;
+                for (0..self.dim) |d| out[d] = @floatCast(kf[base + d]);
+            },
+            .int8 => {
+                const ki = l.k_i8.?;
+                const sk = l.k_scale.?[t];
+                for (0..self.dim) |d| out[d] = @as(f64, @floatFromInt(ki[base + d])) * @as(f64, sk);
+            },
+        }
+    }
+
+    pub fn dequantV(self: *const KvCache, layer: usize, t: usize, out: []f64) void {
+        std.debug.assert(layer < self.n_layers);
+        const l = &self.layers[layer];
+        const base = t * self.dim;
+        switch (self.mode) {
+            .none => {},
+            .f16 => {
+                const vf = l.v_f16.?;
+                for (0..self.dim) |d| out[d] = @floatCast(vf[base + d]);
+            },
+            .int8 => {
+                const vi = l.v_i8.?;
+                const sv = l.v_scale.?[t];
+                for (0..self.dim) |d| out[d] = @as(f64, @floatFromInt(vi[base + d])) * @as(f64, sv);
+            },
+        }
+    }
 };
 
 const Layer = struct {
@@ -580,6 +751,13 @@ pub const LanguageModel = struct {
     /// freed (packed/mmap models). enable*Inference becomes a no-op.
     inference_locked: bool = false,
 
+    /// Quantized KV cache mode for long-context inference.
+    kv_quant: KvQuant = .none,
+    /// Optional quantized KV cache (allocated by enableKvCache).
+    kv_cache: ?KvCache = null,
+    /// Tokens currently represented in kv_cache (for incremental reuse).
+    kv_cached_tokens: ?[]u16 = null,
+
     pub fn init(allocator: std.mem.Allocator, config: Config, rng: std.Random) !LanguageModel {
         try config.validate();
         const dim = config.embed_dim;
@@ -637,6 +815,10 @@ pub const LanguageModel = struct {
         self.b_out.deinit(self.allocator);
         for (self.layers) |*layer| layer.deinit(self.allocator);
         self.allocator.free(self.layers);
+        if (self.kv_cache) |*c| c.deinit();
+        self.kv_cache = null;
+        if (self.kv_cached_tokens) |t| self.allocator.free(t);
+        self.kv_cached_tokens = null;
         if (self.mmap_data) |m| std.posix.munmap(m);
         self.mmap_data = null;
     }
@@ -750,6 +932,64 @@ pub const LanguageModel = struct {
         }
     }
 
+    /// Opt-in inference path: 2-bit I2_S-style packed ternary rows with on-the-fly
+    /// bit-shift unpacking (block scales). Uses int8 activations internally.
+    pub fn enablePackedTritInference(self: *LanguageModel, block_size: usize) !void {
+        if (self.inference_locked) return;
+        const cfg = self.config;
+        const dim = cfg.embed_dim;
+        const bs = if (block_size == 0) 32 else block_size;
+        self.w_out.clearInferenceCaches(self.allocator);
+        try self.w_out.buildPackedTrit(self.allocator, dim, cfg.vocab_size, bs);
+        for (self.layers) |*layer| {
+            layer.clearQkvCache(self.allocator);
+            for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
+            try layer.params[P.wq].buildPackedTrit(self.allocator, dim, dim, bs);
+            try layer.params[P.wk].buildPackedTrit(self.allocator, dim, dim, bs);
+            try layer.params[P.wv].buildPackedTrit(self.allocator, dim, dim, bs);
+            try layer.params[P.wo].buildPackedTrit(self.allocator, dim, dim, bs);
+            try layer.params[P.w1].buildPackedTrit(self.allocator, dim, cfg.mlp_dim, bs);
+            try layer.params[P.w2].buildPackedTrit(self.allocator, cfg.mlp_dim, dim, bs);
+        }
+    }
+
+    /// Drop the packed-trit inference caches and return to the float path.
+    pub fn disablePackedTritInference(self: *LanguageModel) void {
+        if (self.inference_locked or self.w_out.data_freed) return;
+        self.w_out.clearInferenceCaches(self.allocator);
+        for (self.layers) |*layer| {
+            layer.clearQkvCache(self.allocator);
+            for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
+        }
+    }
+
+    /// Enable a quantized KV cache for long-context inference.
+    /// `mode` is .f16 or .int8; `capacity` is the max sequence length.
+    pub fn enableKvCache(self: *LanguageModel, mode: KvQuant, capacity: usize) !void {
+        if (mode == .none) return;
+        if (self.kv_cache) |*c| c.deinit();
+        self.kv_cache = null;
+        const cap = if (capacity == 0) self.config.context_len else capacity;
+        self.kv_quant = mode;
+        self.kv_cache = try KvCache.init(self.allocator, mode, self.layers.len, cap, self.config.embed_dim);
+    }
+
+    /// Disable and free the quantized KV cache.
+    pub fn disableKvCache(self: *LanguageModel) void {
+        if (self.kv_cache) |*c| c.deinit();
+        self.kv_cache = null;
+        if (self.kv_cached_tokens) |t| self.allocator.free(t);
+        self.kv_cached_tokens = null;
+        self.kv_quant = .none;
+    }
+
+    /// Reset the KV cache length counters (keep buffers).
+    pub fn clearKvCache(self: *LanguageModel) void {
+        if (self.kv_cache) |*c| c.reset();
+        if (self.kv_cached_tokens) |t| self.allocator.free(t);
+        self.kv_cached_tokens = null;
+    }
+
     /// Opt-in inference path: octal attention and output with trinary MLP
     /// weights inside each transformer block.
     pub fn enableMixedInference(self: *LanguageModel) !void {
@@ -852,6 +1092,18 @@ pub const LanguageModel = struct {
         return self.binary_training or self.trinary_training or self.octal_training or self.mixed_training;
     }
 
+    /// True when the quantized KV cache is safe to use for this pass.
+    /// Disabled during training (QAT) and on freed/packed (inference-locked) models,
+    /// because the cache path stores empty K/V slices in LayerAct that backward
+    /// would dereference.
+    fn kvCacheActive(self: *const LanguageModel) bool {
+        if (self.kv_cache == null) return false;
+        if (self.qatActive()) return false;
+        if (self.w_out.data_freed) return false;
+        if (self.inference_locked) return false;
+        return true;
+    }
+
     const QatFormat = enum { trinary, octal, binary };
 
     fn refreshQatParamAs(self: *LanguageModel, p: *Param, in_dim: usize, out_dim: usize, format: QatFormat) !void {
@@ -865,6 +1117,7 @@ pub const LanguageModel = struct {
     /// Rebuild the straight-through quantized weight copies used in QAT forward.
     /// The cache is rebuilt only after an optimizer update, not on every call.
     fn refreshTrinaryTrainingWeights(self: *LanguageModel) !void {
+        if (self.w_out.data_freed or self.w_out.data.len == 0) return;
         if (!self.qat_cache_dirty) return;
         const cfg = self.config;
         const dim = cfg.embed_dim;
@@ -992,6 +1245,8 @@ pub const LanguageModel = struct {
 
     /// Forward + backward for one sample, accumulating gradients (no update).
     pub fn accumulateStep(self: *LanguageModel, inputs: []const u16, targets: []const u16) !f64 {
+        // Freed (mmap-packed) models are inference-only; never read freed weights.
+        if (self.w_out.data_freed or self.w_out.data.len == 0) return error.InferenceOnlyModel;
         if (inputs.len == 0 or inputs.len != targets.len or inputs.len > self.config.context_len)
             return error.InvalidSequence;
 
@@ -1066,7 +1321,7 @@ pub const LanguageModel = struct {
 
     /// Logits for the next token after `tokens` (last position only).
     /// The caller owns the returned slice of length `vocab_size`.
-    pub fn nextLogits(self: *const LanguageModel, allocator: std.mem.Allocator, tokens: []const u16) ![]f64 {
+    pub fn nextLogits(self: *LanguageModel, allocator: std.mem.Allocator, tokens: []const u16) ![]f64 {
         if (tokens.len == 0 or tokens.len > self.config.context_len) return error.InvalidSequence;
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
@@ -1074,6 +1329,77 @@ pub const LanguageModel = struct {
         const vocab = self.config.vocab_size;
         const result = try allocator.alloc(f64, vocab);
         @memcpy(result, fwd.logits[0..vocab]);
+        return result;
+    }
+
+    /// Like nextLogits but reuses the quantized KV cache across calls when active.
+    /// Falls back to nextLogits when the cache is inactive.
+    pub fn nextLogitsCached(self: *LanguageModel, allocator: std.mem.Allocator, tokens: []const u16) ![]f64 {
+        if (tokens.len == 0 or tokens.len > self.config.context_len) return error.InvalidSequence;
+        if (!self.kvCacheActive()) return self.nextLogits(allocator, tokens);
+
+        const cached = self.kv_cached_tokens;
+        const cached_len: usize = if (cached) |c| c.len else 0;
+
+        // Determine whether we can reuse a cached prefix.
+        var prefix_ok = false;
+        if (cached) |c| {
+            if (tokens.len >= c.len and c.len > 0) {
+                var ok = true;
+                for (0..c.len) |i| {
+                    if (tokens[i] != c[i]) { ok = false; break; }
+                }
+                if (ok) prefix_ok = true;
+            }
+        }
+
+        if (!prefix_ok or cached_len == 0) {
+            // Prefill: reset cache and run a full forward over `tokens`.
+            self.clearKvCache();
+            var arena_state = std.heap.ArenaAllocator.init(allocator);
+            defer arena_state.deinit();
+            const fwd = try self.forward(arena_state.allocator(), tokens, true);
+            const vocab = self.config.vocab_size;
+            const result = try allocator.alloc(f64, vocab);
+            @memcpy(result, fwd.logits[0..vocab]);
+            // Record cached tokens.
+            const dup = try allocator.alloc(u16, tokens.len);
+            @memcpy(dup, tokens);
+            self.kv_cached_tokens = dup;
+            return result;
+        }
+
+        if (tokens.len == cached_len + 1) {
+            // Incremental: process only the new last token.
+            const new_token = tokens[cached_len];
+            const pos = cached_len;
+            var arena_state = std.heap.ArenaAllocator.init(allocator);
+            defer arena_state.deinit();
+            const logits = try self.forwardStep(arena_state.allocator(), new_token, pos);
+            const vocab = self.config.vocab_size;
+            const result = try allocator.alloc(f64, vocab);
+            @memcpy(result, logits[0..vocab]);
+            // Append to cached tokens.
+            const new_cached = try allocator.alloc(u16, tokens.len);
+            @memcpy(new_cached[0..cached_len], self.kv_cached_tokens.?);
+            new_cached[cached_len] = new_token;
+            if (self.kv_cached_tokens) |t| allocator.free(t);
+            self.kv_cached_tokens = new_cached;
+            return result;
+        }
+
+        // tokens.len > cached_len+1 but prefix matches: prefill the suffix gap
+        // is not supported incrementally; reset and prefill the whole window.
+        self.clearKvCache();
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const fwd = try self.forward(arena_state.allocator(), tokens, true);
+        const vocab = self.config.vocab_size;
+        const result = try allocator.alloc(f64, vocab);
+        @memcpy(result, fwd.logits[0..vocab]);
+        const dup = try allocator.alloc(u16, tokens.len);
+        @memcpy(dup, tokens);
+        self.kv_cached_tokens = dup;
         return result;
     }
 
@@ -1108,7 +1434,7 @@ pub const LanguageModel = struct {
                 tokens.items.len - self.config.context_len
             else
                 0;
-            const logits = try self.nextLogits(allocator, tokens.items[window_start..]);
+            const logits = try self.nextLogitsCached(allocator, tokens.items[window_start..]);
             defer allocator.free(logits);
             try tokens.append(allocator, sampleToken(logits, temperature, rng));
         }
@@ -1806,26 +2132,38 @@ pub const LanguageModel = struct {
                 if (offset >= data.len) return error.InvalidFile;
                 const kind: ParamStorage = @fromBackingInt(@intCast(data[offset]));
                 offset += 1;
+                const start = offset;
                 switch (kind) {
                     .f32_full => try readF32Param(data, &offset, p.data),
-                    .ternary_out => try readTernaryParamOut(data, &offset, p.data),
-                    .octal_out => try readOctalParamOut(data, &offset, p.data),
+                    .ternary_out => {
+                        try readTernaryParamOut(data, &offset, p.data);
+                        if (backing != null) { p.packed_kind = .ternary_out; p.packed_bytes = data[start..offset]; }
+                    },
+                    .octal_out => {
+                        try readOctalParamOut(data, &offset, p.data);
+                        if (backing != null) { p.packed_kind = .octal_out; p.packed_bytes = data[start..offset]; }
+                    },
                 }
                 if (kind == .octal_out) saw_octal = true;
             }
             if (offset != data.len) return error.InvalidFile;
+            if (backing == null) try model.buildTernaryCaches();
         } else if (is_t2) {
             for (params) |p| {
+                const start = offset;
                 try readTernaryParamT2(data, &offset, p.data);
+                if (backing != null) { p.packed_kind = .ternary_block; p.packed_bytes = data[start..offset]; }
             }
             if (offset != data.len) return error.InvalidFile;
-            try model.buildTernaryCaches();
+            if (backing == null) try model.buildTernaryCaches();
         } else if (is_t1) {
             for (params) |p| {
+                const start = offset;
                 try readTernaryParam(data, &offset, p.data);
+                if (backing != null) { p.packed_kind = .ternary_single; p.packed_bytes = data[start..offset]; }
             }
             if (offset != data.len) return error.InvalidFile;
-            try model.buildTernaryCaches();
+            if (backing == null) try model.buildTernaryCaches();
         } else {
             const value_count = paramCountForConfig(cfg) catch return error.InvalidFile;
             const scalar_size: usize = if (is_v2) @sizeOf(f32) else @sizeOf(f64);
@@ -1876,12 +2214,17 @@ pub const LanguageModel = struct {
         // (for mmap-backed models) the f64 weight data can be freed.
         if (auto_inference and (is_t1 or is_t2 or is_t3)) {
             const is_mixed = saw_octal and (is_t3);
-            if (is_mixed) {
-                try model.enableMixedInference();
-            } else if (saw_octal) {
-                try model.enableOctalInference();
-            } else {
-                try model.enableTrinaryInference();
+            // For mmap-backed (zero-copy) packed models, skip building decoded
+            // caches; inference reads directly from the packed bytes. For
+            // heap-loaded models, build caches as before.
+            if (backing == null) {
+                if (is_mixed) {
+                    try model.enableMixedInference();
+                } else if (saw_octal) {
+                    try model.enableOctalInference();
+                } else {
+                    try model.enableTrinaryInference();
+                }
             }
             if (backing != null) {
                 // Free the f64 master weights for packed params; the inference
@@ -1895,7 +2238,7 @@ pub const LanguageModel = struct {
                 model.w_out.data_freed = true;
                 for (model.layers) |*layer| {
                     for (&layer.params) |*p| {
-                        if (p.trit != null or p.oct != null or p.ternary_i8 != null) {
+                        if (p.trit != null or p.oct != null or p.ternary_i8 != null or p.packed_bytes != null) {
                             if (p.data_owned and !p.data_freed) {
                                 model.allocator.free(p.data);
                                 p.data = &[_]f64{};
@@ -1906,13 +2249,15 @@ pub const LanguageModel = struct {
                     }
                 }
                 model.inference_locked = true;
+                // Ensure zero-copy models never carry (possibly stale) qkv caches.
+                for (model.layers) |*layer| layer.qkv_cache = null;
             }
         }
 
         return model;
     }
 
-    fn forward(self: *const LanguageModel, arena: std.mem.Allocator, tokens: []const u16, last_only: bool) !ForwardResult {
+    fn forward(self: *LanguageModel, arena: std.mem.Allocator, tokens: []const u16, last_only: bool) !ForwardResult {
         const cfg = self.config;
         if (tokens.len == 0 or tokens.len > cfg.context_len) return error.InvalidSequence;
         for (tokens) |token| {
@@ -1932,6 +2277,18 @@ pub const LanguageModel = struct {
             }
         }
 
+        // Grow quantized KV cache if needed, then reset length counters for this pass.
+        if (self.kvCacheActive()) {
+            const kc = &self.kv_cache.?;
+            if (kc.capacity < t_count) {
+                const mode = kc.mode;
+                kc.deinit();
+                self.kv_cache = null;
+                self.kv_cache = try KvCache.init(self.allocator, mode, self.layers.len, t_count, dim);
+            }
+            self.kv_cache.?.reset();
+        }
+
         const acts = try arena.alloc(LayerAct, self.layers.len);
         for (self.layers, 0..) |*layer, li| {
             const ln1 = try arena.alloc(f64, t_count * dim);
@@ -1949,24 +2306,49 @@ pub const LanguageModel = struct {
             }
 
             const q = try arena.alloc(f64, t_count * dim);
-            const k = try arena.alloc(f64, t_count * dim);
-            const v = try arena.alloc(f64, t_count * dim);
             const wq = layer.weight(P.wq);
             const wk = layer.weight(P.wk);
             const wv = layer.weight(P.wv);
             const bq = layer.data(P.bq);
             const bk = layer.data(P.bk);
             const bv = layer.data(P.bv);
-            if (!fusedQKVInt8(self.allocator, arena, layer, ln1, bq, bk, bv, q, k, v, t_count, dim)) {
+
+            // Optional full f64 K/V arrays (only when no quantized KV cache).
+            var k: ?[]f64 = null;
+            var v: ?[]f64 = null;
+            if (!self.kvCacheActive()) {
+                k = try arena.alloc(f64, t_count * dim);
+                v = try arena.alloc(f64, t_count * dim);
+                if (!fusedQKVInt8(self.allocator, arena, layer, ln1, bq, bk, bv, q, k.?, v.?, t_count, dim)) {
+                    try linearForward(ln1, wq, bq, q, t_count, dim, dim, self.qatActive());
+                    try linearForward(ln1, wk, bk, k.?, t_count, dim, dim, self.qatActive());
+                    try linearForward(ln1, wv, bv, v.?, t_count, dim, dim, self.qatActive());
+                }
+            } else {
+                // Project Q in batch; project K/V per token straight into the cache
+                // to avoid allocating full f64 K/V arrays.
                 try linearForward(ln1, wq, bq, q, t_count, dim, dim, self.qatActive());
-                try linearForward(ln1, wk, bk, k, t_count, dim, dim, self.qatActive());
-                try linearForward(ln1, wv, bv, v, t_count, dim, dim, self.qatActive());
+                const kbuf = try arena.alloc(f64, dim);
+                const vbuf = try arena.alloc(f64, dim);
+                const kc = &self.kv_cache.?;
+                for (0..t_count) |tt| {
+                    try linearForward(ln1[tt * dim .. (tt + 1) * dim], wk, bk, kbuf, 1, dim, dim, self.qatActive());
+                    try linearForward(ln1[tt * dim .. (tt + 1) * dim], wv, bv, vbuf, 1, dim, dim, self.qatActive());
+                    kc.store(li, tt, kbuf, vbuf);
+                }
             }
 
             const attn_probs = try arena.alloc(f64, heads * t_count * t_count);
             @memset(attn_probs, 0.0);
             const attn_ctx = try arena.alloc(f64, t_count * dim);
             const inv_sqrt = 1.0 / @sqrt(@as(f64, @floatFromInt(head_dim)));
+            // Scratch buffers for on-the-fly dequantization of cached K/V.
+            var k_scratch: ?[]f64 = null;
+            var v_scratch: ?[]f64 = null;
+            if (self.kvCacheActive()) {
+                k_scratch = try arena.alloc(f64, dim);
+                v_scratch = try arena.alloc(f64, dim);
+            }
             for (0..heads) |h| {
                 const h_off = h * head_dim;
                 const h_base = h * t_count * t_count;
@@ -1974,8 +2356,16 @@ pub const LanguageModel = struct {
                     var max_score: f64 = -1e308;
                     for (0..t + 1) |u| {
                         var score: f64 = 0.0;
-                        for (0..head_dim) |d| {
-                            score += q[t * dim + h_off + d] * k[u * dim + h_off + d];
+                        if (self.kvCacheActive()) {
+                            const kc = &self.kv_cache.?;
+                            kc.dequantK(li, u, k_scratch.?);
+                            for (0..head_dim) |d| {
+                                score += q[t * dim + h_off + d] * k_scratch.?[h_off + d];
+                            }
+                        } else {
+                            for (0..head_dim) |d| {
+                                score += q[t * dim + h_off + d] * k.?[u * dim + h_off + d];
+                            }
                         }
                         score *= inv_sqrt;
                         attn_probs[h_base + t * t_count + u] = score;
@@ -1991,11 +2381,20 @@ pub const LanguageModel = struct {
                         attn_probs[h_base + t * t_count + u] /= sum_exp;
                     }
                     for (0..head_dim) |d| {
-                        var acc: f64 = 0.0;
-                        for (0..t + 1) |u| {
-                            acc += attn_probs[h_base + t * t_count + u] * v[u * dim + h_off + d];
+                        attn_ctx[t * dim + h_off + d] = 0.0;
+                    }
+                    for (0..t + 1) |u| {
+                        const prob = attn_probs[h_base + t * t_count + u];
+                        if (self.kv_cache) |kc| {
+                            kc.dequantV(li, u, v_scratch.?);
+                            for (0..head_dim) |d| {
+                                attn_ctx[t * dim + h_off + d] += prob * v_scratch.?[h_off + d];
+                            }
+                        } else {
+                            for (0..head_dim) |d| {
+                                attn_ctx[t * dim + h_off + d] += prob * v.?[u * dim + h_off + d];
+                            }
                         }
-                        attn_ctx[t * dim + h_off + d] = acc;
                     }
                 }
             }
@@ -2034,8 +2433,8 @@ pub const LanguageModel = struct {
                 .ln1_xhat = ln1_xhat,
                 .ln1_inv = ln1_inv,
                 .q = q,
-                .k = k,
-                .v = v,
+                .k = k orelse &.{},
+                .v = v orelse &.{},
                 .attn_probs = attn_probs,
                 .attn_ctx = attn_ctx,
                 .x1 = x1,
@@ -2090,6 +2489,116 @@ pub const LanguageModel = struct {
             .lnf_out = lnf_out,
             .logits = logits,
         };
+    }
+
+    /// Single-token forward that appends to the quantized KV cache at position `pos`.
+    /// Returns logits for the new token (arena-owned, length vocab_size).
+    fn forwardStep(self: *LanguageModel, arena: std.mem.Allocator, token: u16, pos: usize) ![]f64 {
+        const cfg = self.config;
+        if (token >= cfg.vocab_size) return error.InvalidToken;
+        if (pos >= cfg.context_len) return error.InvalidSequence;
+        const dim = cfg.embed_dim;
+        const heads = cfg.n_heads;
+        const head_dim = dim / heads;
+        const mlp = cfg.mlp_dim;
+        const vocab = cfg.vocab_size;
+        const inv_sqrt = 1.0 / @sqrt(@as(f64, @floatFromInt(head_dim)));
+
+        const kc = &self.kv_cache.?; // must be active
+
+        // Reusable per-token buffers (allocated once, reused across layers).
+        const cur_x = try arena.alloc(f64, dim);
+        for (0..dim) |d| cur_x[d] = self.tok_emb.data[token * dim + d] + self.pos_emb.data[pos * dim + d];
+
+        const ln1 = try arena.alloc(f64, dim);
+        const ln1_xhat = try arena.alloc(f64, dim);
+        const q = try arena.alloc(f64, dim);
+        const k = try arena.alloc(f64, dim);
+        const v = try arena.alloc(f64, dim);
+        const attn_ctx = try arena.alloc(f64, dim);
+        const attn_out = try arena.alloc(f64, dim);
+        const x1 = try arena.alloc(f64, dim);
+        const ln2 = try arena.alloc(f64, dim);
+        const ln2_xhat = try arena.alloc(f64, dim);
+        const mlp_pre = try arena.alloc(f64, mlp);
+        const mlp_act = try arena.alloc(f64, mlp);
+        const mlp_out = try arena.alloc(f64, dim);
+        const x2 = try arena.alloc(f64, dim);
+        const scores = try arena.alloc(f64, pos + 1);
+        const k_scratch = try arena.alloc(f64, dim);
+        const v_scratch = try arena.alloc(f64, dim);
+        const lnf_out = try arena.alloc(f64, dim);
+        const lnf_xhat = try arena.alloc(f64, dim);
+
+        for (self.layers, 0..) |*layer, li| {
+            var ln1_inv: f64 = 0;
+            layerNormForward(cur_x, layer.data(P.ln1_gamma), layer.data(P.ln1_beta), ln1, ln1_xhat, &ln1_inv);
+
+            const wq = layer.weight(P.wq);
+            const wk = layer.weight(P.wk);
+            const wv = layer.weight(P.wv);
+            const bq = layer.data(P.bq);
+            const bk = layer.data(P.bk);
+            const bv = layer.data(P.bv);
+            if (!fusedQKVInt8(self.allocator, arena, layer, ln1, bq, bk, bv, q, k, v, 1, dim)) {
+                try linearForward(ln1, wq, bq, q, 1, dim, dim, self.qatActive());
+                try linearForward(ln1, wk, bk, k, 1, dim, dim, self.qatActive());
+                try linearForward(ln1, wv, bv, v, 1, dim, dim, self.qatActive());
+            }
+
+            kc.store(li, pos, k, v);
+
+            @memset(attn_ctx, 0.0);
+            for (0..heads) |h| {
+                const h_off = h * head_dim;
+                var max_score: f64 = -1e308;
+                for (0..pos + 1) |u| {
+                    kc.dequantK(li, u, k_scratch);
+                    var score: f64 = 0.0;
+                    for (0..head_dim) |d| score += q[h_off + d] * k_scratch[h_off + d];
+                    score *= inv_sqrt;
+                    scores[u] = score;
+                    if (score > max_score) max_score = score;
+                }
+                var sum_exp: f64 = 0.0;
+                for (0..pos + 1) |u| {
+                    const e = @exp(scores[u] - max_score);
+                    scores[u] = e;
+                    sum_exp += e;
+                }
+                for (0..pos + 1) |u| scores[u] /= sum_exp;
+
+                for (0..head_dim) |d| attn_ctx[h_off + d] = 0.0;
+                for (0..pos + 1) |u| {
+                    kc.dequantV(li, u, v_scratch);
+                    const prob = scores[u];
+                    for (0..head_dim) |d| {
+                        attn_ctx[h_off + d] += prob * v_scratch[h_off + d];
+                    }
+                }
+            }
+
+            try linearForward(attn_ctx, layer.weight(P.wo), layer.data(P.bo), attn_out, 1, dim, dim, self.qatActive());
+            for (0..dim) |d| x1[d] = cur_x[d] + attn_out[d];
+
+            var ln2_inv: f64 = 0;
+            layerNormForward(x1, layer.data(P.ln2_gamma), layer.data(P.ln2_beta), ln2, ln2_xhat, &ln2_inv);
+
+            try linearForward(ln2, layer.weight(P.w1), layer.data(P.b1), mlp_pre, 1, dim, mlp, self.qatActive());
+            for (0..mlp) |i| mlp_act[i] = if (mlp_pre[i] > 0.0) mlp_pre[i] else 0.0;
+            try linearForward(mlp_act, layer.weight(P.w2), layer.data(P.b2), mlp_out, 1, mlp, dim, self.qatActive());
+
+            for (0..dim) |d| x2[d] = x1[d] + mlp_out[d];
+            // swap cur_x <-> x2 by copy
+            for (0..dim) |d| cur_x[d] = x2[d];
+        }
+
+        var lnf_inv: f64 = 0;
+        layerNormForward(cur_x, self.lnf_gamma.data, self.lnf_beta.data, lnf_out, lnf_xhat, &lnf_inv);
+
+        const logits = try arena.alloc(f64, vocab);
+        try linearForward(lnf_out, &self.w_out, self.b_out.data, logits, 1, dim, vocab, self.qatActive());
+        return logits;
     }
 
     // Backprop through the output layer, every transformer layer, and embeddings.
@@ -2337,6 +2846,135 @@ fn linearForwardTrit(w: *const Param, x_row: []const f64, out_row: []f64, b: ?[]
 
 /// Binary weights with int8 activations on the vectorized row-major path.
 /// Returns false when no binary cache is built or the matrix is too large.
+fn linearForwardPacked(w: *const Param, x_row: []const f64, out_row: []f64, b: ?[]const f64, in_dim: usize, out_dim: usize) bool {
+    const pb = w.packed_bytes orelse return false;
+    // zero output
+    for (out_row) |*v| v.* = 0.0;
+    const n = in_dim * out_dim;
+    switch (w.packed_kind) {
+        .ternary_single => {
+            if (pb.len < 4) return false;
+            const scale: f64 = @floatCast(@as(f32, @bitCast(std.mem.readInt(u32, pb[0..4], .little))));
+            const code_bytes = (n + 3) / 4;
+            if (pb.len < 4 + code_bytes) return false;
+            for (0..in_dim) |i| {
+                const xi = x_row[i];
+                if (xi == 0.0) continue;
+                for (0..out_dim) |o| {
+                    const idx = i * out_dim + o;
+                    const byte = pb[4 + idx / 4];
+                    const code: u8 = (byte >> @intCast((idx % 4) * 2)) & 3;
+                    const weight: f64 = switch (code) {
+                        1 => scale,
+                        2 => -scale,
+                        else => 0.0,
+                    };
+                    out_row[o] += xi * weight;
+                }
+            }
+        },
+        .ternary_out => {
+            if (pb.len < 4) return false;
+            const od = std.mem.readInt(u32, pb[0..4], .little);
+            if (od != out_dim) return false;
+            const scales_start: usize = 4;
+            const scales_bytes = out_dim * 4;
+            if (pb.len < scales_start + scales_bytes) return false;
+            const codes_start = scales_start + scales_bytes;
+            const code_bytes = (n + 3) / 4;
+            if (pb.len < codes_start + code_bytes) return false;
+            for (0..in_dim) |i| {
+                const xi = x_row[i];
+                if (xi == 0.0) continue;
+                for (0..out_dim) |o| {
+                    const idx = i * out_dim + o;
+                    const byte = pb[codes_start + idx / 4];
+                    const code: u8 = (byte >> @intCast((idx % 4) * 2)) & 3;
+                    const scale_bits = std.mem.readInt(u32, pb[scales_start + o * 4 ..][0..4], .little);
+                    const scale: f64 = @floatCast(@as(f32, @bitCast(scale_bits)));
+                    const weight: f64 = switch (code) {
+                        1 => scale,
+                        2 => -scale,
+                        else => 0.0,
+                    };
+                    out_row[o] += xi * weight;
+                }
+            }
+        },
+        .ternary_block => {
+            if (n == 0) return false;
+            const n_blocks = (n + ternary_block - 1) / ternary_block;
+            const scales_bytes = n_blocks * 4;
+            if (pb.len < scales_bytes) return false;
+            const codes_start = scales_bytes;
+            const code_bytes = (n + 3) / 4;
+            if (pb.len < codes_start + code_bytes) return false;
+            for (0..in_dim) |i| {
+                const xi = x_row[i];
+                if (xi == 0.0) continue;
+                for (0..out_dim) |o| {
+                    const idx = i * out_dim + o;
+                    const byte = pb[codes_start + idx / 4];
+                    const code: u8 = (byte >> @intCast((idx % 4) * 2)) & 3;
+                    const blk = idx / ternary_block;
+                    const scale_bits = std.mem.readInt(u32, pb[blk * 4 ..][0..4], .little);
+                    const scale: f64 = @floatCast(@as(f32, @bitCast(scale_bits)));
+                    const weight: f64 = switch (code) {
+                        1 => scale,
+                        2 => -scale,
+                        else => 0.0,
+                    };
+                    out_row[o] += xi * weight;
+                }
+            }
+        },
+        .octal_out => {
+            if (pb.len < 4) return false;
+            const od = std.mem.readInt(u32, pb[0..4], .little);
+            if (od != out_dim) return false;
+            const scales_start: usize = 4;
+            const scales_bytes = out_dim * 4;
+            if (pb.len < scales_start + scales_bytes) return false;
+            const codes_start = scales_start + scales_bytes;
+            const packed_bytes_count = (n * 3 + 7) / 8;
+            if (pb.len < codes_start + packed_bytes_count) return false;
+            // precompute codes into a temp? do on the fly per (i,o)
+            for (0..in_dim) |i| {
+                const xi = x_row[i];
+                if (xi == 0.0) continue;
+                for (0..out_dim) |o| {
+                    const idx = i * out_dim + o;
+                    const bitpos0 = idx * 3;
+                    var code: u8 = 0;
+                    var rem: u8 = 3;
+                    var cur_bit = bitpos0;
+                    while (rem > 0) {
+                        const byte_idx = codes_start + cur_bit / 8;
+                        const bit_in_byte = cur_bit % 8;
+                        const avail: u8 = @intCast(8 - bit_in_byte);
+                        const take = @min(avail, rem);
+                        const mask = (@as(u8, 1) << @intCast(take)) - 1;
+                        const bits = (pb[byte_idx] >> @intCast(bit_in_byte)) & mask;
+                        code |= bits << @intCast(3 - rem);
+                        cur_bit += take;
+                        rem -= @intCast(take);
+                    }
+                    const scale_bits = std.mem.readInt(u32, pb[scales_start + o * 4 ..][0..4], .little);
+                    const scale: f64 = @floatCast(@as(f32, @bitCast(scale_bits)));
+                    const q: i8 = @as(i8, @intCast(code)) - 4;
+                    const weight = @as(f64, @floatFromInt(q)) * scale;
+                    out_row[o] += xi * weight;
+                }
+            }
+        },
+        .none => return false,
+    }
+    if (b) |bb| {
+        for (out_row, bb) |*dst, bv| dst.* += bv;
+    }
+    return true;
+}
+
 fn linearForwardBin(w: *const Param, x_row: []const f64, out_row: []f64, b: ?[]const f64) bool {
     const bm = if (w.bin) |*v| v else return false;
     const in_dim = x_row.len;
@@ -2403,6 +3041,8 @@ fn fusedQKVInt8(
 ) bool {
     const max_cols = trinary.TritMat.max_int8_cols;
     if (dim > max_cols) return false;
+    // Packed (zero-copy) or freed models have no int8 QKV cache; fall back to per-matrix path.
+    if (layer.params[P.wq].packed_bytes != null or layer.params[P.wq].data_freed) return false;
 
     // Build or reuse the cached combined QKV weights (long-lived).
     if (!(layer.buildQkvCache(model_alloc, dim) catch return false)) return false;
@@ -2431,6 +3071,7 @@ fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
     for (start..end) |t| {
         const x_row = ctx.x[t * ctx.in_dim .. (t + 1) * ctx.in_dim];
         const out_row = ctx.out[t * ctx.out_dim .. (t + 1) * ctx.out_dim];
+        if (linearForwardPacked(ctx.w, x_row, out_row, ctx.b, ctx.in_dim, ctx.out_dim)) continue;
         if (linearForwardBin(ctx.w, x_row, out_row, ctx.b)) continue;
         if (linearForwardOct(ctx.w, x_row, out_row, ctx.b)) continue;
         if (linearForwardTrit(ctx.w, x_row, out_row, ctx.b)) continue;
@@ -2568,7 +3209,7 @@ fn linearForward(
 ) !void {
     // Guard: freed packed models must use their caches; reading empty data
     // would crash or yield zeros.
-    if ((w.data_freed or w.data.len == 0) and w.trit == null and w.oct == null and w.bin == null and w.ternary_i8 == null) {
+    if ((w.data_freed or w.data.len == 0) and w.trit == null and w.oct == null and w.bin == null and w.ternary_i8 == null and w.packed_bytes == null) {
         return error.MissingWeights;
     }
     const total = tokens * out_dim;
@@ -2580,6 +3221,7 @@ fn linearForward(
     for (0..tokens) |t| {
         const x_row = x[t * in_dim .. (t + 1) * in_dim];
         const out_row = out[t * out_dim .. (t + 1) * out_dim];
+        if (linearForwardPacked(w, x_row, out_row, b, in_dim, out_dim)) continue;
         if (linearForwardBin(w, x_row, out_row, b)) continue;
         if (linearForwardOct(w, x_row, out_row, b)) continue;
         if (linearForwardTrit(w, x_row, out_row, b)) continue;
@@ -2650,6 +3292,30 @@ fn linearForward(
                 if (b) |bb| {
                     for (out_row, bb) |*dst, bv| dst.* += bv;
                 }
+            }
+        } else if (w.packed_trit) |pt| {
+            // I2_S-style 2-bit packed ternary with on-the-fly bit-shift unpacking.
+            var max_abs: f64 = 0.0;
+            for (x_row) |v| {
+                const a = @abs(v);
+                if (a > max_abs) max_abs = a;
+            }
+            const inv_sx: f64 = if (max_abs == 0) 0.0 else 127.0 / max_abs;
+            const scale_x: f64 = if (max_abs == 0) 1.0 else max_abs / 127.0;
+            var xq_buf: [2048]i8 = undefined;
+            if (in_dim <= xq_buf.len and out_dim <= 2048) {
+                const xq = xq_buf[0..in_dim];
+                for (x_row, 0..) |v, i| {
+                    xq[i] = @intFromFloat(@round(std.math.clamp(v * inv_sx, -127.0, 127.0)));
+                }
+                @memset(out_row, 0.0);
+                pt.matvecInt8(xq, scale_x, out_row);
+            } else {
+                @memset(out_row, 0.0);
+                pt.matvec(x_row, out_row);
+            }
+            if (b) |bb| {
+                for (out_row, bb) |*dst, bv| dst.* += bv;
             }
         } else if (w.ternary_codes) |codes| {
             // Fallback: packed ternary (add/sub).
@@ -3148,6 +3814,185 @@ test "trinary inference is opt-in and returns to float when disabled" {
     model.disableTrinaryInference();
     const float_after = try model.evaluate(allocator, &seq, &tgt);
     try std.testing.expectApproxEqAbs(float_before, float_after, 1e-12);
+}
+
+test "packed-trit inference is opt-in and returns to float when disabled" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(7);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    const seq = [_]u16{ 1, 2, 3 };
+    const tgt = [_]u16{ 2, 3, 4 };
+    const float_before = try model.evaluate(allocator, &seq, &tgt);
+
+    try model.enablePackedTritInference(32);
+    const packed_loss = try model.evaluate(allocator, &seq, &tgt);
+    try std.testing.expect(std.math.isFinite(packed_loss) and packed_loss > 0);
+
+    model.disablePackedTritInference();
+    const float_after = try model.evaluate(allocator, &seq, &tgt);
+    try std.testing.expectApproxEqAbs(float_before, float_after, 1e-12);
+}
+
+test "kv cache f16/int8 round-trip dequantizes" {
+    const allocator = std.testing.allocator;
+    const dim: usize = 8;
+    const n_layers: usize = 2;
+    const cap: usize = 4;
+    // f16
+    {
+        var c = try KvCache.init(allocator, .f16, n_layers, cap, dim);
+        defer c.deinit();
+        const k = try allocator.alloc(f64, dim);
+        defer allocator.free(k);
+        const v = try allocator.alloc(f64, dim);
+        defer allocator.free(v);
+        for (0..dim) |d| { k[d] = @as(f64, @floatFromInt(d)) * 0.25 - 1.0; v[d] = @as(f64, @floatFromInt(d)) * -0.1 + 0.5; }
+        c.store(1, 2, k, v);
+        const ko = try allocator.alloc(f64, dim);
+        defer allocator.free(ko);
+        const vo = try allocator.alloc(f64, dim);
+        defer allocator.free(vo);
+        c.dequantK(1, 2, ko);
+        c.dequantV(1, 2, vo);
+        for (0..dim) |d| {
+            try std.testing.expectApproxEqAbs(k[d], ko[d], 1e-3);
+            try std.testing.expectApproxEqAbs(v[d], vo[d], 1e-3);
+        }
+    }
+    // int8
+    {
+        var c = try KvCache.init(allocator, .int8, n_layers, cap, dim);
+        defer c.deinit();
+        const k = try allocator.alloc(f64, dim);
+        defer allocator.free(k);
+        const v = try allocator.alloc(f64, dim);
+        defer allocator.free(v);
+        for (0..dim) |d| { k[d] = @as(f64, @floatFromInt(d)) * 0.25 - 1.0; v[d] = @as(f64, @floatFromInt(d)) * -0.1 + 0.5; }
+        c.store(0, 1, k, v);
+        const ko = try allocator.alloc(f64, dim);
+        defer allocator.free(ko);
+        const vo = try allocator.alloc(f64, dim);
+        defer allocator.free(vo);
+        c.dequantK(0, 1, ko);
+        c.dequantV(0, 1, vo);
+        for (0..dim) |d| {
+            try std.testing.expectApproxEqAbs(k[d], ko[d], 0.15);
+            try std.testing.expectApproxEqAbs(v[d], vo[d], 0.15);
+        }
+    }
+}
+
+test "kv cache incremental matches full path" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(21);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 6,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    try model.enableKvCache(.f16, cfg.context_len);
+
+    const toks1 = [_]u16{ 1, 2, 3 };
+    const l1 = try model.nextLogitsCached(allocator, &toks1);
+    defer allocator.free(l1);
+
+    // Append a token: incremental path.
+    const toks2 = [_]u16{ 1, 2, 3, 4 };
+    const l2_cached = try model.nextLogitsCached(allocator, &toks2);
+    defer allocator.free(l2_cached);
+
+    // Full (cache) reference on the same model: reset and prefill whole window.
+    model.clearKvCache();
+    const full = try model.nextLogitsCached(allocator, &toks2);
+    defer allocator.free(full);
+    for (0..cfg.vocab_size) |i| {
+        try std.testing.expectApproxEqAbs(full[i], l2_cached[i], 1e-9);
+    }
+
+    // Re-calling with same sequence should reuse and match.
+    const l2_again = try model.nextLogitsCached(allocator, &toks2);
+    defer allocator.free(l2_again);
+    for (0..cfg.vocab_size) |i| {
+        try std.testing.expectApproxEqAbs(l2_cached[i], l2_again[i], 1e-9);
+    }
+}
+
+test "generate with kv cache matches generate without cache" {
+    const allocator = std.testing.allocator;
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 6,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    // Model with cache enabled.
+    var prng1 = std.Random.DefaultPrng.init(31);
+    var m1 = try LanguageModel.init(allocator, cfg, prng1.random());
+    defer m1.deinit();
+    try m1.enableKvCache(.f16, cfg.context_len);
+    const prompt = [_]u16{ 1, 2, 3 };
+    var rng1 = std.Random.DefaultPrng.init(99);
+    const out1 = try m1.generate(allocator, &prompt, 4, 0.0, rng1.random());
+    defer allocator.free(out1);
+
+    // Model without cache, identical weights.
+    var prng2 = std.Random.DefaultPrng.init(31);
+    var m2 = try LanguageModel.init(allocator, cfg, prng2.random());
+    defer m2.deinit();
+    var rng2 = std.Random.DefaultPrng.init(99);
+    const out2 = try m2.generate(allocator, &prompt, 4, 0.0, rng2.random());
+    defer allocator.free(out2);
+
+    try std.testing.expectEqual(out1.len, out2.len);
+    for (out1, out2) |a, b| try std.testing.expectEqual(a, b);
+}
+
+test "kv cache inference yields finite logits" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(11);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    const toks = [_]u16{ 1, 2, 3 };
+    const base = try model.nextLogits(allocator, &toks);
+    defer allocator.free(base);
+    try model.enableKvCache(.f16, cfg.context_len);
+    const f16l = try model.nextLogits(allocator, &toks);
+    defer allocator.free(f16l);
+    for (f16l) |x| try std.testing.expect(std.math.isFinite(x));
+    model.disableKvCache();
+
+    try model.enableKvCache(.int8, cfg.context_len);
+    const i8l = try model.nextLogits(allocator, &toks);
+    defer allocator.free(i8l);
+    for (i8l) |x| try std.testing.expect(std.math.isFinite(x));
+    model.disableKvCache();
 }
 
 test "octal training quantization matches inference thresholds" {

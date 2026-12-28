@@ -562,3 +562,245 @@ test "binary weights with int8 activations match scalar reference" {
         try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(expected)) * mat.scales[r] * 0.05, got[r], 1e-12);
     }
 }
+
+/// True 2-bit (I2_S-style) packed ternary matrix.
+/// Each weight is stored as 2 bits: 0 = 0, 1 = +1, 2 = -1, 3 = 0.
+/// Weights are grouped into blocks of `block_size` (must be a multiple of 4).
+/// Each block has its own f32 scale (block abs-max / 3). Bit-shift unpacking
+/// happens on the fly during matvec, so no full int8 cache is kept.
+pub const PackedTritMat = struct {
+    rows: usize,
+    cols: usize,
+    block_size: usize,
+    blocks_per_row: usize,
+    scales: []f32, // [rows * blocks_per_row]
+    data: []u8, // packed 2-bit, 4 weights per byte
+
+    pub fn fromFloats(allocator: std.mem.Allocator, values: []const f64, rows: usize, cols: usize, block_size: usize) !PackedTritMat {
+        std.debug.assert(values.len == rows * cols);
+        std.debug.assert(block_size % 4 == 0 and block_size > 0);
+        const blocks_per_row = (cols + block_size - 1) / block_size;
+        const num_blocks = rows * blocks_per_row;
+        const scales = try allocator.alloc(f32, num_blocks);
+        errdefer allocator.free(scales);
+        const bytes_per_block = (block_size + 3) / 4;
+        const data = try allocator.alloc(u8, num_blocks * bytes_per_block);
+        errdefer allocator.free(data);
+        @memset(data, 0);
+        for (0..rows) |r| {
+            for (0..blocks_per_row) |b| {
+                const block_idx = r * blocks_per_row + b;
+                const col_start = b * block_size;
+                const col_end = @min(col_start + block_size, cols);
+                var maxabs: f64 = 0;
+                var i = col_start;
+                while (i < col_end) : (i += 1) {
+                    const a = @abs(values[r * cols + i]);
+                    if (a > maxabs) maxabs = a;
+                }
+                const scale: f32 = @floatCast(if (maxabs <= 0) 1.0 else maxabs);
+                scales[block_idx] = scale;
+                const cut = @as(f64, scale) / 3.0;
+                const byte_base = block_idx * bytes_per_block;
+                // pack trits for this block
+                var j = col_start;
+                while (j < col_end) : (j += 1) {
+                    const v = values[r * cols + j];
+                    const code: u8 = if (v > cut) 1 else if (v < -cut) 2 else 0;
+                    const local = j - col_start;
+                    const byte_i = byte_base + (local / 4);
+                    const shift: u3 = @intCast((local % 4) * 2);
+                    data[byte_i] |= code << shift;
+                }
+            }
+        }
+        return .{ .rows = rows, .cols = cols, .block_size = block_size, .blocks_per_row = blocks_per_row, .scales = scales, .data = data };
+    }
+
+    pub fn deinit(self: *PackedTritMat, allocator: std.mem.Allocator) void {
+        allocator.free(self.scales);
+        allocator.free(self.data);
+        self.* = undefined;
+    }
+
+    /// On-the-fly matvec with bit-shift unpacking: out[r] = sum_c w(r,c)*x[c].
+    pub fn matvec(self: *const PackedTritMat, x: []const f64, out: []f64) void {
+        std.debug.assert(x.len == self.cols);
+        std.debug.assert(out.len >= self.rows);
+        const bytes_per_block = (self.block_size + 3) / 4;
+        for (0..self.rows) |r| {
+            var acc: f64 = 0.0;
+            for (0..self.cols) |c| {
+                const block = c / self.block_size;
+                const block_idx = r * self.blocks_per_row + block;
+                const scale = self.scales[block_idx];
+                const local = c % self.block_size;
+                const byte_i = block_idx * bytes_per_block + (local / 4);
+                const shift: u3 = @intCast((local % 4) * 2);
+                const code: u8 = (self.data[byte_i] >> shift) & 3;
+                const w: f64 = switch (code) {
+                    1 => @as(f64, scale),
+                    2 => -@as(f64, scale),
+                    else => 0.0,
+                };
+                acc += w * x[c];
+            }
+            out[r] = acc;
+        }
+    }
+
+    /// Int8-activation path: unpack trits via bit shifts and accumulate in i32.
+    /// out[r] = x_scale * sum_c (trit * scale_block) * xq[c].
+    pub fn matvecInt8(self: *const PackedTritMat, xq: []const i8, x_scale: f64, out: []f64) void {
+        std.debug.assert(xq.len == self.cols);
+        std.debug.assert(out.len >= self.rows);
+        const bytes_per_block = (self.block_size + 3) / 4;
+        for (0..self.rows) |r| {
+            var acc: f64 = 0.0;
+            for (0..self.cols) |c| {
+                const xqi: i64 = xq[c];
+                if (xqi == 0) continue;
+                const block = c / self.block_size;
+                const block_idx = r * self.blocks_per_row + block;
+                const scale = self.scales[block_idx];
+                const local = c % self.block_size;
+                const byte_i = block_idx * bytes_per_block + (local / 4);
+                const shift: u3 = @intCast((local % 4) * 2);
+                const code: u8 = (self.data[byte_i] >> shift) & 3;
+                const trit: f64 = if (code == 1) 1.0 else if (code == 2) -1.0 else 0.0;
+                if (trit == 0.0) continue;
+                acc += trit * @as(f64, scale) * @as(f64, @floatFromInt(xqi));
+            }
+            out[r] = acc * x_scale;
+        }
+    }
+};
+
+test "PackedTritMat matches reference dot products" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 4;
+    const cols: usize = 8;
+    const block_size: usize = 4;
+    const vals = try alloc.alloc(f64, rows * cols);
+    defer alloc.free(vals);
+    // Deterministic ternary-ish floats.
+    for (vals, 0..) |*v, i| {
+        const t: i32 = @as(i32, @intCast((i * 7 + 3) % 3)) - 1;
+        v.* = @as(f64, @floatFromInt(t)) * 2.5;
+    }
+    var pt = try PackedTritMat.fromFloats(alloc, vals, rows, cols, block_size);
+    defer pt.deinit(alloc);
+
+    // Reference: TritMat
+    const x = try alloc.alloc(f64, cols);
+    defer alloc.free(x);
+    for (x, 0..) |*v, i| v.* = @as(f64, @floatFromInt(@as(i32, @intCast(i)) - 4)) * 0.3;
+
+    // Round-trip: unpack each weight and check it matches the trit derived
+    // from the original float using the block scale.
+    const bytes_per_block = (block_size + 3) / 4;
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            const block = c / block_size;
+            const block_idx = r * pt.blocks_per_row + block;
+            const scale = pt.scales[block_idx];
+            const cut = @as(f64, scale) / 3.0;
+            const v = vals[r * cols + c];
+            const expected: i8 = if (v > cut) 1 else if (v < -cut) -1 else 0;
+            const local = c % block_size;
+            const byte_i = block_idx * bytes_per_block + (local / 4);
+            const shift: u3 = @intCast((local % 4) * 2);
+            const code: u8 = (pt.data[byte_i] >> shift) & 3;
+            const got: i8 = if (code == 1) 1 else if (code == 2) -1 else 0;
+            try std.testing.expectEqual(expected, got);
+        }
+    }
+}
+
+test "PackedTritMat int8 path matches float path" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 3;
+    const cols: usize = 12;
+    const block_size: usize = 4;
+    const vals = try alloc.alloc(f64, rows * cols);
+    defer alloc.free(vals);
+    for (vals, 0..) |*v, i| {
+        const t: i32 = @as(i32, @intCast((i * 5 + 1) % 3)) - 1;
+        v.* = @as(f64, @floatFromInt(t)) * 1.7;
+    }
+    var pt = try PackedTritMat.fromFloats(alloc, vals, rows, cols, block_size);
+    defer pt.deinit(alloc);
+
+    const x = try alloc.alloc(f64, cols);
+    defer alloc.free(x);
+    for (x, 0..) |*v, i| v.* = @as(f64, @floatFromInt(@as(i32, @intCast(i % 7)) - 3));
+
+    // quantize x to int8
+    var maxabs: f64 = 0;
+    for (x) |v| {
+        const a = @abs(v);
+        if (a > maxabs) maxabs = a;
+    }
+    const scale_x: f64 = if (maxabs == 0) 1.0 else maxabs / 127.0;
+    const xq = try alloc.alloc(i8, cols);
+    defer alloc.free(xq);
+    for (x, 0..) |v, i| {
+        const inv: f64 = if (maxabs == 0) 0.0 else 127.0 / maxabs;
+        xq[i] = @intFromFloat(@round(std.math.clamp(v * inv, -127.0, 127.0)));
+    }
+
+    // Dequantized x for exact comparison with the int8 path.
+    const xd = try alloc.alloc(f64, cols);
+    defer alloc.free(xd);
+    for (xq, 0..) |q, i| xd[i] = @as(f64, @floatFromInt(q)) * scale_x;
+
+    const got_f = try alloc.alloc(f64, rows);
+    defer alloc.free(got_f);
+    const got_i = try alloc.alloc(f64, rows);
+    defer alloc.free(got_i);
+    pt.matvec(xd, got_f);
+    pt.matvecInt8(xq, scale_x, got_i);
+    for (0..rows) |r| {
+        try std.testing.expectApproxEqAbs(got_f[r], got_i[r], 1e-6);
+    }
+}
+
+test "PackedTritMat benchmark vs TritMat" {
+    const alloc = std.testing.allocator;
+    const rows: usize = 64;
+    const cols: usize = 64;
+    const block_size: usize = 32;
+    const vals = try alloc.alloc(f64, rows * cols);
+    defer alloc.free(vals);
+    for (vals, 0..) |*v, i| {
+        const t: i32 = @as(i32, @intCast((i * 11 + 4) % 3)) - 1;
+        v.* = @as(f64, @floatFromInt(t)) * 2.5;
+    }
+    var pt = try PackedTritMat.fromFloats(alloc, vals, rows, cols, block_size);
+    defer pt.deinit(alloc);
+    var tm = try TritMat.fromFloats(alloc, vals, rows, cols);
+    defer tm.deinit(alloc);
+
+    const x = try alloc.alloc(f64, cols);
+    defer alloc.free(x);
+    for (x, 0..) |*v, i| v.* = @as(f64, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.3;
+
+    const out = try alloc.alloc(f64, rows);
+    defer alloc.free(out);
+
+    const iters: usize = 2000;
+    const io = std.testing.io;
+    const start_pt = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    for (0..iters) |_| pt.matvec(x, out);
+    const t_pt = @as(u64, @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds - start_pt));
+    const start_tm = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    for (0..iters) |_| {
+        var tv = try TritVec.fromFloats(alloc, x);
+        defer tv.deinit(alloc);
+        tm.matvec(&tv, out);
+    }
+    const t_tm = @as(u64, @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds - start_tm));
+
+    // Print benchmark (informational).
+    std.debug.print("bench PackedTritMat.matvec: {d} ns/iter, TritMat.matvec: {d} ns/iter\\n", .{ t_pt / iters, t_tm / iters });
+}

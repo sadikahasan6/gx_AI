@@ -408,8 +408,13 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
                 if (lm_loaded.tok) |*old_tok| old_tok.deinit();
                 lm_loaded.tok = try BpeTokenizer.loadFromBytes(allocator, b.tok);
             }
+            var ll = lm_loaded;
+            ll.moved = true;
+            const ll_tok = ll.tok;
+            ll.tok = null;
+            ll.deinit();
             std.debug.print("Loaded LM from combined model ({d} params). Hybrid mode enabled.\n", .{lm_loaded.model.parameterCount()});
-            lm_backend = .{ .model = lm_loaded.model, .bpe = lm_loaded.tok };
+            lm_backend = .{ .model = lm_loaded.model, .bpe = ll_tok };
         }
     } else |_| {}
 
@@ -449,12 +454,20 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
                 if (b.tok) |*t| t.deinit();
                 b.tok = BpeTokenizer.load(allocator, io, tp) catch |err| {
                     std.debug.print("Could not load LM tokenizer '{s}': {s}\n", .{ tp, @errorName(err) });
-                    b.model.deinit();
+                    b.deinit();
                     return err;
                 };
             }
-            std.debug.print("Loaded LM bundle from {s} ({d} params). Hybrid mode enabled.\n", .{ lmp, b.model.parameterCount() });
-            lm_backend = .{ .model = b.model, .bpe = b.tok };
+            // Transfer ownership of model/tok/mmap out of the bundle.
+            var m = b.model;
+            m.mmap_data = b.mmap_data;
+            b.mmap_data = null;
+            b.moved = true;
+            const tok = b.tok;
+            b.tok = null;
+            b.deinit();
+            std.debug.print("Loaded LM bundle from {s} ({d} params). Hybrid mode enabled.\n", .{ lmp, m.parameterCount() });
+            lm_backend = .{ .model = m, .bpe = tok };
         } else |_| {
             var lm_model = LanguageModel.load(allocator, io, lmp) catch |err| {
                 std.debug.print("Could not load LM model '{s}': {s}\n", .{ lmp, @errorName(err) });

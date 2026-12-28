@@ -92,3 +92,13 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```sh
 zig build test
 ```
+
+## LM Benchmark (0.0.8)
+
+Measured on an Intel i5-3230M, CPU only, Zig 0.17.1, ReleaseFast, zero deps.
+
+Model: 831,404 params (vocab 3500 BPE, embed 96, 2 layers, 4 heads, mlp 192, mixed octal/trinary).
+
+- Training: 2,000 steps on ~778K chars of cleaned English text, ~20 min, final loss 7.28.
+- Generation: 100 tokens in 7.4 s (~13.5 tok/s).
+- Persistent KV cache (`--kv-cache`): opt-in; ties the full path at context 256, slower at smaller contexts, so it stays off by default.

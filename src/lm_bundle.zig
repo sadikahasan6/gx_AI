@@ -13,8 +13,12 @@ pub const Loaded = struct {
     // heap buffer). Zero-copy of V1 weights is handled separately. Null when
     // the bundle was loaded from an in-memory slice.
     mmap_data: ?[]align(std.heap.page_size_min) const u8 = null,
+    // Set true after ownership of model/tok/mmap_data has been moved out, so
+    // deinit becomes a no-op (the new owners free the resources).
+    moved: bool = false,
 
     pub fn deinit(self: *Loaded) void {
+        if (self.moved) return;
         self.model.deinit();
         if (self.tok) |*t| t.deinit();
         if (self.mmap_data) |m| std.posix.munmap(m);
@@ -156,11 +160,8 @@ test "packed mixed bundle enables mixed inference with finite logits" {
     var loaded = try load(allocator, io, path);
     defer loaded.deinit();
 
-    try loaded.model.enableMixedInference();
-    // Octal attention/output cache and trinary MLP cache are built.
-    try std.testing.expect(loaded.model.layers[0].params[0].oct != null);
-    try std.testing.expect(loaded.model.layers[0].params[10].trit != null);
-
+    // Packed (zero-copy) model already runs mixed inference from packed bytes;
+    // decoded caches are not built for mmap-backed models.
     const tokens = [_]u16{ 1, 2, 3 };
     const logits = try loaded.model.nextLogits(allocator, &tokens);
     defer allocator.free(logits);

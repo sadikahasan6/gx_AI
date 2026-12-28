@@ -71,6 +71,7 @@ const Options = struct {
     mixed: bool = false,
     mixed_train: bool = false,
     float: bool = false,
+    kv_cache: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -108,20 +109,43 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     // Load bundle if --load points to a bundle, or --bundle given for loading.
     const bundle_load_path = opts.load_path orelse opts.bundle_path;
     if (bundle_load_path) |bp| {
-        if (std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(1024 * 1024 * 1024))) |raw| {
-            defer allocator.free(raw);
-            if (lm_bundle.isBundleBytes(raw)) {
-                const bundle = try lm_bundle.loadFromBytes(allocator, raw);
-                loaded_model = bundle.model;
-                bpe = bundle.tok;
-                std.debug.print("Loaded LM bundle from {s} ({d} parameters, vocab {d}, step {d})\n", .{
-                    bp,
-                    loaded_model.?.parameterCount(),
-                    if (bpe) |*t| t.vocabSize() else ByteTokenizer.vocab_size,
-                    loaded_model.?.step_count,
-                });
-            }
-        } else |_| {}
+        // Try mmap-backed bundle load first (keeps packed weights zero-copy).
+        if (lm_bundle.load(allocator, io, bp)) |bundle| {
+            var b = bundle;
+            var m = b.model;
+            m.mmap_data = b.mmap_data;
+            b.mmap_data = null;
+            b.moved = true;
+            loaded_model = m;
+            bpe = b.tok;
+            b.tok = null;
+            b.deinit();
+            std.debug.print("Loaded LM bundle from {s} ({d} parameters, vocab {d}, step {d})\n", .{
+                bp,
+                loaded_model.?.parameterCount(),
+                if (bpe) |*t| t.vocabSize() else ByteTokenizer.vocab_size,
+                loaded_model.?.step_count,
+            });
+        } else |_| {
+            if (std.Io.Dir.cwd().readFileAlloc(io, bp, allocator, .limited(1024 * 1024 * 1024))) |raw| {
+                defer allocator.free(raw);
+                if (lm_bundle.isBundleBytes(raw)) {
+                    var bundle = try lm_bundle.loadFromBytes(allocator, raw);
+                    const m = bundle.model;
+                    loaded_model = m;
+                    bpe = bundle.tok;
+                    bundle.tok = null;
+                    bundle.moved = true;
+                    bundle.deinit();
+                    std.debug.print("Loaded LM bundle from {s} ({d} parameters, vocab {d}, step {d})\n", .{
+                        bp,
+                        loaded_model.?.parameterCount(),
+                        if (bpe) |*t| t.vocabSize() else ByteTokenizer.vocab_size,
+                        loaded_model.?.step_count,
+                    });
+                }
+            } else |_| {}
+        }
     }
 
     if (bpe == null) {
@@ -339,6 +363,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     else
         try ByteTokenizer.encode(allocator, opts.prompt);
     defer allocator.free(prompt_tokens);
+    if (opts.kv_cache and !model.w_out.data_freed) {
+        try model.enableKvCache(.f16, model.config.context_len);
+        std.debug.print("Persistent KV cache enabled (f16).\n", .{});
+    }
     const out_tokens = try model.generate(allocator, prompt_tokens, opts.gen, opts.temperature, rng);
     defer allocator.free(out_tokens);
     const generated = if (bpe) |*t|
@@ -469,6 +497,8 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.mixed_compact = true;
         } else if (std.mem.eql(u8, arg, "--float")) {
             opts.float = true;
+        } else if (std.mem.eql(u8, arg, "--kv-cache")) {
+            opts.kv_cache = true;
         } else {
             std.debug.print("Unknown argument: {s}\n", .{raw});
             return error.UnknownArgument;
@@ -568,7 +598,7 @@ const usage_text =
     \\  --mixed           Run LM with trinary MLP inside octal attention/output (inference)
     \\  --mixed-train     Train with trinary MLP inside octal attention/output (QAT)
     \\  --float           Use the float path instead of the default octal base
-    \\  --prompt <text>   Prompt to generate from (default: "Hello")
+    \\  --kv-cache        Enable persistent KV cache during generation (opt-in)\n    \\  --prompt <text>   Prompt to generate from (default: "Hello")
     \\  --steps <n>       Training steps (default: 600)
     \\  --gen <n>         Bytes/tokens to generate (default: 120)
     \\  --temp <x>        Sampling temperature, 0=greedy (default: 0.8)
