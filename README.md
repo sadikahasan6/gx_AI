@@ -1,6 +1,6 @@
-# gx_ai
+# G(x) AI
 
-Small local AI server in Zig (CLI + web) with zero external dependencies.
+G(x) AI is a small local AI server in Zig (CLI + web) with zero external dependencies.
 
 It uses compact binary `.model` files (sparse `gx_ai-qa-v4` for QA retrieval, `GXLMv2` `f32` for the optional transformer LM).
 

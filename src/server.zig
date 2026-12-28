@@ -1962,7 +1962,7 @@ const chat_page =
     \\<meta charset="utf-8">
     \\<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     \\<meta name="color-scheme" content="light dark">
-    \\<title>gx_ai</title>
+    \\<title>G(x) AI</title>
     \\<script>
     \\  (function(){try{var p=localStorage.getItem('gx_theme')||'system';var d=p==='dark'||(p==='system'&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.classList.toggle('dark',d);}catch(e){}})();
     \\</script>
@@ -2060,8 +2060,8 @@ const chat_page =
     \\  .app.sidebar-collapsed .sidebar { margin-left: calc(var(--sidebar-w) * -1); }
     \\  .side-top { height: 52px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
     \\  .side-brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; letter-spacing: -0.01em; color: var(--text); }
-    \\  .logo-img { height: 22px; width: auto; display: block; }
-    \\  html.dark .logo-img { filter: brightness(1.35) saturate(0.85); }
+    \\  .logo-img { height: 24px; width: auto; display: block; }
+    \\  html.dark .logo-img { filter: invert(1); }
     \\  .side-actions { padding: 4px 10px 10px; }
     \\  .new-chat-btn {
     \\    width: 100%;
@@ -2209,8 +2209,8 @@ const chat_page =
     \\
     \\  .empty { margin-top: auto; margin-bottom: auto; text-align: center; padding: 36px 8px 56px; }
     \\  .empty-mark { display: inline-flex; align-items: center; justify-content: center; width: 52px; height: 52px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow-sm); margin-bottom: 18px; }
-    \\  .empty-mark img { height: 28px; width: auto; }
-    \\  html.dark .empty-mark img { filter: brightness(1.35) saturate(0.85); }
+    \\  .empty-mark img { height: 40px; width: auto; }
+    \\  html.dark .empty-mark img { filter: invert(1); }
     \\  .empty h1 { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -0.025em; line-height: 1.2; }
     \\  .empty p { margin: 8px 0 0; color: var(--muted); font-size: 14px; }
     \\  .suggestions { margin-top: 26px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-width: 34rem; margin-left: auto; margin-right: auto; }
@@ -2459,6 +2459,145 @@ const chat_page =
     \\  @media (prefers-reduced-motion: reduce) {
     \\    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
     \\  }
+    \\  /* --- Visual upgrade: dawn theme --- */
+    \\  :root {
+    \\    --accent: #4f46e5;
+    \\    --accent-fg: #ffffff;
+    \\    --accent-hover: #4338ca;
+    \\    --accent-grad: linear-gradient(135deg, #0369a1 0%, #4f46e5 55%, #7e22ce 100%);
+    \\    --user-grad: linear-gradient(135deg, #2563eb 0%, #4f46e5 55%, #7c3aed 100%);
+    \\    --accent-soft: rgba(99, 102, 241, 0.12);
+    \\    --accent-ring: rgba(99, 102, 241, 0.30);
+    \\    --bg: #f7f7fb;
+    \\    --side: rgba(252, 252, 255, 0.72);
+    \\    --surface: rgba(255, 255, 255, 0.86);
+    \\    --focus: rgba(99, 102, 241, 0.45);
+    \\    --user-bubble: #ffffff;
+    \\  }
+    \\  html.dark {
+    \\    --accent: #6366f1;
+    \\    --accent-fg: #ffffff;
+    \\    --accent-hover: #818cf8;
+    \\    --accent-grad: linear-gradient(135deg, #38bdf8 0%, #818cf8 55%, #c084fc 100%);
+    \\    --user-grad: linear-gradient(135deg, #2563eb 0%, #4f46e5 55%, #7c3aed 100%);
+    \\    --accent-soft: rgba(129, 140, 248, 0.16);
+    \\    --accent-ring: rgba(129, 140, 248, 0.32);
+    \\    --bg: #08080d;
+    \\    --side: rgba(14, 14, 20, 0.72);
+    \\    --surface: rgba(24, 24, 32, 0.86);
+    \\    --focus: rgba(129, 140, 248, 0.5);
+    \\    --user-bubble: #232327;
+    \\  }
+    \\  body {
+    \\    background:
+    \\      radial-gradient(1100px 560px at 100% -12%, rgba(99, 102, 241, 0.14), transparent 62%),
+    \\      radial-gradient(900px 520px at -12% 112%, rgba(14, 165, 233, 0.14), transparent 62%),
+    \\      var(--bg);
+    \\    background-attachment: fixed;
+    \\  }
+    \\  html.dark body {
+    \\    background:
+    \\      radial-gradient(1100px 560px at 100% -12%, rgba(99, 102, 241, 0.20), transparent 62%),
+    \\      radial-gradient(900px 520px at -12% 112%, rgba(56, 189, 248, 0.14), transparent 62%),
+    \\      var(--bg);
+    \\  }
+    \\  ::selection { background: var(--accent-ring); color: var(--text); }
+    \\  .sidebar {
+    \\    background: var(--side);
+    \\    -webkit-backdrop-filter: saturate(160%) blur(16px);
+    \\    backdrop-filter: saturate(160%) blur(16px);
+    \\  }
+    \\  .topbar { background: transparent; }
+    \\  .topbar.scrolled {
+    \\    background: var(--side);
+    \\    -webkit-backdrop-filter: saturate(160%) blur(16px);
+    \\    backdrop-filter: saturate(160%) blur(16px);
+    \\    border-bottom-color: var(--line);
+    \\  }
+    \\  .side-brand { font-weight: 700; letter-spacing: -0.02em; }
+    \\  .side-brand span {
+    \\    background: var(--accent-grad);
+    \\    -webkit-background-clip: text;
+    \\    background-clip: text;
+    \\    color: transparent;
+    \\  }
+    \\  .new-chat-btn {
+    \\    background: var(--user-grad);
+    \\    color: #fff;
+    \\    border-color: transparent;
+    \\    box-shadow: 0 6px 18px -8px rgba(99, 102, 241, 0.7);
+    \\  }
+    \\  .new-chat-btn:hover { background: var(--user-grad); filter: brightness(1.06); border-color: transparent; }
+    \\  .new-chat-btn .kbd { background: rgba(255,255,255,0.18); border-color: rgba(255,255,255,0.28); color: #fff; }
+    \\  .session-item.active {
+    \\    background: var(--accent-soft);
+    \\    box-shadow: inset 2px 0 0 var(--accent);
+    \\    color: var(--text);
+    \\  }
+    \\  .session-item:hover { background: var(--hover); }
+    \\  .model-badge { background: var(--surface); border-color: var(--line); box-shadow: var(--shadow-sm); }
+    \\  .empty h1 {
+    \\    font-size: 28px;
+    \\    letter-spacing: -0.03em;
+    \\    background: var(--accent-grad);
+    \\    -webkit-background-clip: text;
+    \\    background-clip: text;
+    \\    color: transparent;
+    \\  }
+    \\  .empty-mark {
+    \\    border: 0;
+    \\    background: transparent;
+    \\    box-shadow: none;
+    \\  }
+    \\  .suggestion {
+    \\    background: var(--surface);
+    \\    transition: transform 140ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease), box-shadow 140ms var(--ease), color 140ms var(--ease);
+    \\  }
+    \\  .suggestion:hover {
+    \\    background: var(--surface);
+    \\    border-color: var(--accent);
+    \\    box-shadow: 0 8px 24px -14px rgba(99, 102, 241, 0.55);
+    \\    transform: translateY(-1px);
+    \\  }
+    \\  .msg { animation: gx-msg-in 220ms var(--ease) both; }
+    \\  @keyframes gx-msg-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+    \\  .msg.user .bubble {
+    \\    background: var(--user-grad);
+    \\    color: #fff;
+    \\    border-bottom-right-radius: 6px;
+    \\    box-shadow: 0 8px 22px -14px rgba(99, 102, 241, 0.8);
+    \\  }
+    \\  .composer-wrap { background: transparent; }
+    \\  .composer {
+    \\    background: var(--surface);
+    \\    -webkit-backdrop-filter: saturate(160%) blur(14px);
+    \\    backdrop-filter: saturate(160%) blur(14px);
+    \\    border-radius: 22px;
+    \\    box-shadow: 0 10px 34px -20px rgba(0, 0, 0, 0.45), var(--shadow-sm);
+    \\  }
+    \\  .composer:focus-within {
+    \\    border-color: var(--accent);
+    \\    box-shadow: 0 0 0 4px var(--accent-soft), 0 14px 40px -20px rgba(99, 102, 241, 0.6);
+    \\  }
+    \\  .send {
+    \\    width: 34px;
+    \\    height: 34px;
+    \\    flex: 0 0 34px;
+    \\    background: var(--user-grad);
+    \\    box-shadow: 0 8px 20px -10px rgba(99, 102, 241, 0.9);
+    \\  }
+    \\  .send:hover:not(:disabled) { background: var(--user-grad); filter: brightness(1.08); }
+    \\  .status-dot.online { box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18); }
+    \\  .code-block { border-radius: var(--r-lg); }
+    \\  .modal {
+    \\    background: var(--surface);
+    \\    -webkit-backdrop-filter: saturate(160%) blur(18px);
+    \\    backdrop-filter: saturate(160%) blur(18px);
+    \\  }
+    \\  .toast { background: var(--user-grad); color: #fff; }
+    \\  .seg-btn.active { color: var(--accent); }
+    \\  .icon-btn:hover { background: var(--accent-soft); color: var(--accent); }
+    \\  .action-btn:hover { background: var(--accent-soft); color: var(--accent); }
     \\</style>
     \\</head>
     \\<body>
@@ -2466,8 +2605,8 @@ const chat_page =
     \\  <aside class="sidebar" id="sidebar" aria-label="Chat history">
     \\    <div class="side-top">
     \\      <div class="side-brand">
-    \\        <img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgNTEyIDUxMiI+CiAgPGRlZnM+CiAgICA8c3R5bGU+CiAgICAgIC5jbHMtMXtmb250LWZhbWlseTpDYXJsaXRvLCBzYW5zLXNlcmlmO2ZvbnQtc2l6ZToyMDBweDtmaWxsOiMwMDU3NTF9CiAgICAgIC5jbHMtMntmaWxsOiMwMDhhYzJ9CiAgICAgIC5jbHMtM3tmaWxsOiNhMzA4NDJ9CiAgICAgIC5jbHMtNHtmaWxsOiMwMDdkYTN9CiAgICA8L3N0eWxlPgogIDwvZGVmcz4KICA8dGl0bGU+QXJ0Ym9hcmQgMTwvdGl0bGU+CiAgPGcgaWQ9IkxheWVyXzEiIGRhdGEtbmFtZT0iTGF5ZXIgMSI+CiAgICA8dGV4dCB0cmFuc2Zvcm09Im1hdHJpeCgxLjUwMSAwIDAgMS43MDIgMjkuMzcxIDM1NS40NDMpIiB4PSIwIiB5PSIwIiB4bWw6c3BhY2U9InByZXNlcnZlIiBjbGFzcz0iY2xzLTEiPjx0c3BhbiB4PSIwIiB5PSIwIj5nPC90c3Bhbj48dHNwYW4geD0iOTQuMTQxIiB5PSIwIiBjbGFzcz0iY2xzLTIiPig8L3RzcGFuPjx0c3BhbiB4PSIxNTQuNzg1IiB5PSIwIiBjbGFzcz0iY2xzLTMiPng8L3RzcGFuPjx0c3BhbiB4PSIyNDEuNDA2IiB5PSIwIiBjbGFzcz0iY2xzLTQiPik8L3RzcGFuPjwvdGV4dD4KICA8L2c+Cjwvc3ZnPgo=" alt="gx_ai" class="logo-img">
-    \\        <span>gx_ai</span>
+    \\        <img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiByb2xlPSJpbWciIGFyaWEtbGFiZWw9IkcoeCkgQUkiPgogIDx0aXRsZT5HKHgpIEFJPC90aXRsZT4KICA8cGF0aCBkPSJNMTg3LjQgNjguNiBBODQgODQgMCAxIDAgMjEyIDEyOCBMMTUwIDEyOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDkwOTBiIiBzdHJva2Utd2lkdGg9IjI2IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KPC9zdmc+Cg==" alt="G(x) AI" class="logo-img">
+    \\        <span>G(x) AI</span>
     \\      </div>
     \\    </div>
     \\    <div class="side-actions">
@@ -2508,7 +2647,7 @@ const chat_page =
     \\    <div class="composer-wrap">
     \\      <div class="composer">
     \\        <form id="form">
-    \\          <textarea id="q" rows="1" placeholder="Message gx_ai..." autofocus></textarea>
+    \\          <textarea id="q" rows="1" placeholder="Message G(x) AI..." autofocus></textarea>
     \\          <div class="composer-bar">
     \\            <span class="composer-hint"><span class="kbd kbd-hide-mobile">Enter</span><span class="kbd-hide-mobile">to send ·</span><span class="kbd kbd-hide-mobile">Shift+Enter</span><span class="kbd-hide-mobile">for newline</span></span>
     \\            <button id="send" class="send" type="submit" aria-label="Send message"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg></button>
@@ -2941,9 +3080,9 @@ const chat_page =
     \\  log.textContent = '';
     \\  const w = document.createElement('div'); w.className = 'empty'; w.id = 'welcome';
     \\  const mark = document.createElement('div'); mark.className = 'empty-mark';
-    \\  const img = document.createElement('img'); img.src = LOGO_SRC; img.alt = 'gx_ai';
+    \\  const img = document.createElement('img'); img.src = LOGO_SRC; img.alt = 'G(x) AI';
     \\  mark.appendChild(img);
-    \\  const h = document.createElement('h1'); h.textContent = 'Ask gx_ai';
+    \\  const h = document.createElement('h1'); h.textContent = 'Ask G(x) AI';
     \\  const p = document.createElement('p'); p.textContent = 'Fast, local, offline-ready answers.';
     \\  const grid = document.createElement('div'); grid.className = 'suggestions';
     \\  ['What is gravity?', 'Why is the sky blue?', 'What is energy?', 'What does AI mean?'].forEach(q=>{
