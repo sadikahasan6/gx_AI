@@ -555,6 +555,9 @@ pub const LanguageModel = struct {
     b_out: Param,
     layers: []Layer,
     step_count: usize = 0,
+    /// Logical parameter count, independent of whether weight data has been
+    /// freed for packed/inference-only models.
+    param_count: usize = 0,
     // Read-only mmap of the source file, when loaded via mmap. Kept alive for
     // the model's lifetime so zero-copied weights stay valid. Null otherwise.
     mmap_data: ?[]align(std.heap.page_size_min) const u8 = null,
@@ -570,6 +573,9 @@ pub const LanguageModel = struct {
     mixed_training: bool = false,
     /// True when the QAT quantized weight cache is stale after an update.
     qat_cache_dirty: bool = true,
+    /// True when inference caches are already built and weight data has been
+    /// freed (packed/mmap models). enable*Inference becomes a no-op.
+    inference_locked: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, config: Config, rng: std.Random) !LanguageModel {
         try config.validate();
@@ -615,6 +621,7 @@ pub const LanguageModel = struct {
             .w_out = w_out,
             .b_out = b_out,
             .layers = layers,
+            .param_count = paramCountForConfig(config) catch 0,
         };
     }
 
@@ -651,6 +658,7 @@ pub const LanguageModel = struct {
     /// float path stays unchanged until this is called. Use for inference
     /// (generate/evaluate/nextLogits) only.
     pub fn enableTrinaryInference(self: *LanguageModel) !void {
+        if (self.inference_locked) return;
         const cfg = self.config;
         const dim = cfg.embed_dim;
         self.w_out.clearInferenceCaches(self.allocator);
@@ -679,6 +687,7 @@ pub const LanguageModel = struct {
     /// Opt-in inference path: run dense layers with 8-level octal weights and
     /// int8 activations on the vectorized row-major i8 path.
     pub fn enableOctalInference(self: *LanguageModel) !void {
+        if (self.inference_locked) return;
         const cfg = self.config;
         const dim = cfg.embed_dim;
         self.w_out.clearInferenceCaches(self.allocator);
@@ -707,6 +716,7 @@ pub const LanguageModel = struct {
     /// Opt-in inference path: run dense layers with 2-level binary weights
     /// (sign with mean-abs row scale) and int8 activations.
     pub fn enableBinaryInference(self: *LanguageModel) !void {
+        if (self.inference_locked) return;
         const cfg = self.config;
         const dim = cfg.embed_dim;
         self.w_out.clearInferenceCaches(self.allocator);
@@ -735,6 +745,7 @@ pub const LanguageModel = struct {
     /// Opt-in inference path: octal attention and output with trinary MLP
     /// weights inside each transformer block.
     pub fn enableMixedInference(self: *LanguageModel) !void {
+        if (self.inference_locked) return;
         const cfg = self.config;
         const dim = cfg.embed_dim;
         self.w_out.clearInferenceCaches(self.allocator);
@@ -874,6 +885,7 @@ pub const LanguageModel = struct {
     }
 
     pub fn parameterCount(self: *const LanguageModel) usize {
+        if (self.param_count != 0) return self.param_count;
         var total: usize = self.tok_emb.data.len + self.pos_emb.data.len +
             self.lnf_gamma.data.len + self.lnf_beta.data.len +
             self.w_out.data.len + self.b_out.data.len;
@@ -1708,7 +1720,7 @@ pub const LanguageModel = struct {
             0,
         );
         errdefer std.posix.munmap(mapped);
-        var model = try loadFromBytesBacked(allocator, mapped, mapped);
+        var model = try loadFromBytesBacked(allocator, mapped, mapped, true);
         model.mmap_data = mapped;
         return model;
     }
@@ -1717,7 +1729,7 @@ pub const LanguageModel = struct {
     /// Weights are copied into heap-owned buffers; steady-state RAM equals the
     /// full model size. mmap-backed loading only reduces peak load RAM.
     pub fn loadFromBytes(allocator: std.mem.Allocator, data: []const u8) !LanguageModel {
-        return loadFromBytesImpl(allocator, data, null);
+        return loadFromBytesImpl(allocator, data, null, false);
     }
 
     /// Load a model directly from memory, optionally zero-copying V1 (f64) weights
@@ -1726,11 +1738,14 @@ pub const LanguageModel = struct {
     /// deinit; `backing` must outlive the model. grad/m/v stay heap-allocated.
     /// Inference-only: writing to weight data (training/optimizer step) on a
     /// zero-copied model faults. Other formats fall back to copying.
-    pub fn loadFromBytesBacked(allocator: std.mem.Allocator, data: []const u8, backing: ?[]const u8) !LanguageModel {
-        return loadFromBytesImpl(allocator, data, backing);
+    /// When `auto_inference` is true and the format is packed, the matching
+    /// inference mode is enabled at load (building caches) and, if `backing`
+    /// is provided, the f64 weight data is freed to cut steady-state RAM.
+    pub fn loadFromBytesBacked(allocator: std.mem.Allocator, data: []const u8, backing: ?[]const u8, auto_inference: bool) !LanguageModel {
+        return loadFromBytesImpl(allocator, data, backing, auto_inference);
     }
 
-    fn loadFromBytesImpl(allocator: std.mem.Allocator, data: []const u8, backing: ?[]const u8) !LanguageModel {
+    fn loadFromBytesImpl(allocator: std.mem.Allocator, data: []const u8, backing: ?[]const u8, auto_inference: bool) !LanguageModel {
         if (data.len < save_header_len_v1) return error.InvalidFile;
         const is_t3 = data.len >= save_header_len_t3 and std.mem.eql(u8, data[0..save_tag_t3.len], save_tag_t3);
         const is_t2 = !is_t3 and data.len >= save_header_len_t2 and std.mem.eql(u8, data[0..save_tag_t2.len], save_tag_t2);
@@ -1738,6 +1753,7 @@ pub const LanguageModel = struct {
         const is_v2 = !is_t3 and !is_t2 and !is_t1 and data.len >= save_header_len_v2 and std.mem.eql(u8, data[0..save_tag_v2.len], save_tag_v2);
         const is_v1 = !is_t3 and !is_t2 and !is_t1 and std.mem.eql(u8, data[0..save_tag_v1.len], save_tag_v1);
         if (!is_t3 and !is_t2 and !is_t1 and !is_v2 and !is_v1) return error.InvalidFile;
+        var saw_octal: bool = false;
 
         const cfg = Config{
             .vocab_size = std.mem.readInt(u32, data[8..12], .little),
@@ -1773,6 +1789,7 @@ pub const LanguageModel = struct {
                     .ternary_out => try readTernaryParamOut(data, &offset, p.data),
                     .octal_out => try readOctalParamOut(data, &offset, p.data),
                 }
+                if (kind == .octal_out) saw_octal = true;
             }
             if (offset != data.len) return error.InvalidFile;
         } else if (is_t2) {
@@ -1832,6 +1849,42 @@ pub const LanguageModel = struct {
                 }
             }
         }
+
+        // Auto-enable inference for packed formats so caches are built and
+        // (for mmap-backed models) the f64 weight data can be freed.
+        if (auto_inference and (is_t1 or is_t2 or is_t3)) {
+            const is_mixed = saw_octal and (is_t3);
+            if (is_mixed) {
+                try model.enableMixedInference();
+            } else if (saw_octal) {
+                try model.enableOctalInference();
+            } else {
+                try model.enableTrinaryInference();
+            }
+            if (backing != null) {
+                // Free the f64 master weights for packed params; the inference
+                // caches (trit/oct/ternary_i8) now hold the weights. tok_emb,
+                // pos_emb, lnf_gamma/beta and b_out stay (needed by forward).
+                if (model.w_out.data_owned) {
+                    model.allocator.free(model.w_out.data);
+                    model.w_out.data = &[_]f64{};
+                }
+                model.w_out.data_owned = false;
+                for (model.layers) |*layer| {
+                    for (&layer.params) |*p| {
+                        if (p.trit != null or p.oct != null or p.ternary_i8 != null) {
+                            if (p.data_owned) {
+                                model.allocator.free(p.data);
+                                p.data = &[_]f64{};
+                            }
+                            p.data_owned = false;
+                        }
+                    }
+                }
+                model.inference_locked = true;
+            }
+        }
+
         return model;
     }
 
