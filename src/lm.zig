@@ -141,36 +141,15 @@ const Param = struct {
         @memset(self.grad, 0.0);
     }
 
-    fn clearTernaryCache(self: *Param, allocator: std.mem.Allocator) void {
-        if (self.ternary_codes) |c| {
-            allocator.free(c);
-            self.ternary_codes = null;
-            self.ternary_scale = 0;
-        }
-        if (self.ternary_i8) |c| {
-            allocator.free(c);
-            self.ternary_i8 = null;
-        }
-        self.clearTrit(allocator);
-        self.clearOct(allocator);
-        self.clearBin(allocator);
-    }
-
-    fn clearTrit(self: *Param, allocator: std.mem.Allocator) void {
+    fn clearInferenceCaches(self: *Param, allocator: std.mem.Allocator) void {
         if (self.trit) |*t| {
             t.deinit(allocator);
             self.trit = null;
         }
-    }
-
-    fn clearOct(self: *Param, allocator: std.mem.Allocator) void {
         if (self.oct) |*o| {
             o.deinit(allocator);
             self.oct = null;
         }
-    }
-
-    fn clearBin(self: *Param, allocator: std.mem.Allocator) void {
         if (self.bin) |*b| {
             b.deinit(allocator);
             self.bin = null;
@@ -621,12 +600,10 @@ pub const LanguageModel = struct {
     pub fn enableTrinaryInference(self: *LanguageModel) !void {
         const cfg = self.config;
         const dim = cfg.embed_dim;
-        // Clear any stale inference caches first so mode switches cannot reuse
-        // a cache from another quantization mode.
-        self.w_out.clearTernaryCache(self.allocator);
+        self.w_out.clearInferenceCaches(self.allocator);
         try self.w_out.buildTrit(self.allocator, dim, cfg.vocab_size);
         for (self.layers) |*layer| {
-            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
+            for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
             try layer.params[P.wq].buildTrit(self.allocator, dim, dim);
             try layer.params[P.wk].buildTrit(self.allocator, dim, dim);
             try layer.params[P.wv].buildTrit(self.allocator, dim, dim);
@@ -638,9 +615,9 @@ pub const LanguageModel = struct {
 
     /// Drop the trinary inference caches and return to the float path.
     pub fn disableTrinaryInference(self: *LanguageModel) void {
-        self.w_out.clearTernaryCache(self.allocator);
+        self.w_out.clearInferenceCaches(self.allocator);
         for (self.layers) |*layer| {
-            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
+            for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
         }
     }
 
@@ -649,12 +626,10 @@ pub const LanguageModel = struct {
     pub fn enableOctalInference(self: *LanguageModel) !void {
         const cfg = self.config;
         const dim = cfg.embed_dim;
-        // Clear any stale inference caches first so mode switches cannot reuse
-        // a cache from another quantization mode.
-        self.w_out.clearTernaryCache(self.allocator);
+        self.w_out.clearInferenceCaches(self.allocator);
         try self.w_out.buildOct(self.allocator, dim, cfg.vocab_size);
         for (self.layers) |*layer| {
-            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
+            for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
             try layer.params[P.wq].buildOct(self.allocator, dim, dim);
             try layer.params[P.wk].buildOct(self.allocator, dim, dim);
             try layer.params[P.wv].buildOct(self.allocator, dim, dim);
@@ -666,9 +641,9 @@ pub const LanguageModel = struct {
 
     /// Drop the octal inference caches and return to the float path.
     pub fn disableOctalInference(self: *LanguageModel) void {
-        self.w_out.clearTernaryCache(self.allocator);
+        self.w_out.clearInferenceCaches(self.allocator);
         for (self.layers) |*layer| {
-            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
+            for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
         }
     }
 
@@ -677,12 +652,10 @@ pub const LanguageModel = struct {
     pub fn enableBinaryInference(self: *LanguageModel) !void {
         const cfg = self.config;
         const dim = cfg.embed_dim;
-        // Clear any stale inference caches first so mode switches cannot reuse
-        // a cache from another quantization mode.
-        self.w_out.clearTernaryCache(self.allocator);
+        self.w_out.clearInferenceCaches(self.allocator);
         try self.w_out.buildBin(self.allocator, dim, cfg.vocab_size);
         for (self.layers) |*layer| {
-            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
+            for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
             try layer.params[P.wq].buildBin(self.allocator, dim, dim);
             try layer.params[P.wk].buildBin(self.allocator, dim, dim);
             try layer.params[P.wv].buildBin(self.allocator, dim, dim);
@@ -694,9 +667,9 @@ pub const LanguageModel = struct {
 
     /// Drop the binary inference caches and return to the float path.
     pub fn disableBinaryInference(self: *LanguageModel) void {
-        self.w_out.clearTernaryCache(self.allocator);
+        self.w_out.clearInferenceCaches(self.allocator);
         for (self.layers) |*layer| {
-            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
+            for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
         }
     }
 
@@ -705,12 +678,10 @@ pub const LanguageModel = struct {
     pub fn enableMixedInference(self: *LanguageModel) !void {
         const cfg = self.config;
         const dim = cfg.embed_dim;
-        // Clear any stale inference caches first so mode switches cannot reuse
-        // a cache from another quantization mode.
-        self.w_out.clearTernaryCache(self.allocator);
+        self.w_out.clearInferenceCaches(self.allocator);
         try self.w_out.buildOct(self.allocator, dim, cfg.vocab_size);
         for (self.layers) |*layer| {
-            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
+            for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
             try layer.params[P.wq].buildOct(self.allocator, dim, dim);
             try layer.params[P.wk].buildOct(self.allocator, dim, dim);
             try layer.params[P.wv].buildOct(self.allocator, dim, dim);
@@ -722,9 +693,9 @@ pub const LanguageModel = struct {
 
     /// Drop the mixed inference caches and return to the float path.
     pub fn disableMixedInference(self: *LanguageModel) void {
-        self.w_out.clearTernaryCache(self.allocator);
+        self.w_out.clearInferenceCaches(self.allocator);
         for (self.layers) |*layer| {
-            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
+            for (&layer.params) |*p| p.clearInferenceCaches(self.allocator);
         }
     }
 

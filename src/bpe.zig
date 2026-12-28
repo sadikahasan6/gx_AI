@@ -37,12 +37,16 @@ pub const BpeTokenizer = struct {
 
     pub fn train(self: *BpeTokenizer, text: []const u8, max_vocab: usize) !void {
         if (max_vocab <= 256) return;
+        // Intermediate data must use a freeing allocator: callers may pass an
+        // arena, which never releases memory and would OOM on large vocabularies.
+        const alloc = std.heap.smp_allocator;
+
         var ids = std.ArrayList(u32).empty;
-        defer ids.deinit(self.allocator);
-        for (text) |b| try ids.append(self.allocator, b);
+        defer ids.deinit(alloc);
+        for (text) |b| try ids.append(alloc, b);
 
         while (self.vocab.items.len < max_vocab) {
-            const pair = try mostFrequentPair(self.allocator, ids.items) orelse break;
+            const pair = try mostFrequentPair(alloc, ids.items) orelse break;
             const new_id: u32 = @intCast(self.vocab.items.len);
             try self.merges.append(self.allocator, .{ .a = pair.a, .b = pair.b });
 
@@ -51,14 +55,14 @@ pub const BpeTokenizer = struct {
 
             // apply merge
             var out = std.ArrayList(u32).empty;
-            defer out.deinit(self.allocator);
+            defer out.deinit(alloc);
             var i: usize = 0;
             while (i < ids.items.len) {
                 if (i + 1 < ids.items.len and ids.items[i] == pair.a and ids.items[i + 1] == pair.b) {
-                    try out.append(self.allocator, new_id);
+                    try out.append(alloc, new_id);
                     i += 2;
                 } else {
-                    try out.append(self.allocator, ids.items[i]);
+                    try out.append(alloc, ids.items[i]);
                     i += 1;
                 }
             }
