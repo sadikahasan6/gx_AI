@@ -19,11 +19,15 @@ pub fn isBundleBytes(data: []const u8) bool {
 }
 
 pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, model: *const LanguageModel, tok: ?*const BpeTokenizer) !void {
-    return saveWithOptions(allocator, io, path, model, tok, false);
+    return saveWithOptions(allocator, io, path, model, tok, false, false);
 }
 
 pub fn saveCheckpoint(allocator: std.mem.Allocator, io: std.Io, path: []const u8, model: *const LanguageModel, tok: ?*const BpeTokenizer) !void {
-    return saveWithOptions(allocator, io, path, model, tok, true);
+    return saveWithOptions(allocator, io, path, model, tok, true, false);
+}
+
+pub fn saveMixed(allocator: std.mem.Allocator, io: std.Io, path: []const u8, model: *const LanguageModel, tok: ?*const BpeTokenizer) !void {
+    return saveWithOptions(allocator, io, path, model, tok, false, true);
 }
 
 fn saveWithOptions(
@@ -33,6 +37,7 @@ fn saveWithOptions(
     model: *const LanguageModel,
     tok: ?*const BpeTokenizer,
     include_adam: bool,
+    use_mixed: bool,
 ) !void {
     var tok_out: std.Io.Writer.Allocating = .init(allocator);
     defer tok_out.deinit();
@@ -41,7 +46,11 @@ fn saveWithOptions(
 
     var model_out: std.Io.Writer.Allocating = .init(allocator);
     defer model_out.deinit();
-    try model.saveToWriter(&model_out.writer, include_adam);
+    if (use_mixed) {
+        try model.saveMixedToWriter(&model_out.writer);
+    } else {
+        try model.saveToWriter(&model_out.writer, include_adam);
+    }
     const model_bytes = model_out.written();
 
     if (tok_bytes.len > std.math.maxInt(u32) or model_bytes.len > std.math.maxInt(u32)) {
@@ -94,6 +103,44 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, data: []const u8) !Loaded {
 
     const model = try LanguageModel.loadFromBytes(allocator, data[tok_end..model_end]);
     return .{ .model = model, .tok = tok };
+}
+
+test "packed mixed bundle enables mixed inference with finite logits" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var prng = std.Random.DefaultPrng.init(123);
+    const cfg = @import("lm.zig").Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try @import("lm.zig").LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const path = try std.fmt.allocPrint(allocator, "{s}/mixed-bundle.model", .{dir_buf[0..dir_len]});
+    defer allocator.free(path);
+
+    try saveMixed(allocator, io, path, &model, null);
+    var loaded = try load(allocator, io, path);
+    defer loaded.deinit();
+
+    try loaded.model.enableMixedInference();
+    // Octal attention/output cache and trinary MLP cache are built.
+    try std.testing.expect(loaded.model.layers[0].params[0].oct != null);
+    try std.testing.expect(loaded.model.layers[0].params[10].trit != null);
+
+    const tokens = [_]u16{ 1, 2, 3 };
+    const logits = try loaded.model.nextLogits(allocator, &tokens);
+    defer allocator.free(logits);
+    try std.testing.expectEqual(cfg.vocab_size, logits.len);
+    for (logits) |v| try std.testing.expect(std.math.isFinite(v));
 }
 
 test "lm_bundle in-memory save/load round trip without temp files" {

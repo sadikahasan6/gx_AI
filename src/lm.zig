@@ -486,9 +486,11 @@ const ternary_block: usize = 64;
 const save_tag_t3 = "GXLMt3\x00\x00";
 const save_header_len_t3 = save_tag_t3.len + 8 * @sizeOf(u32);
 
-const ParamStorage = enum(u8) { f32_full = 0, ternary_out = 1 };
+const ParamStorage = enum(u8) { f32_full = 0, ternary_out = 1, octal_out = 2 };
 
-fn paramStorageForIndex(index: usize, cfg: Config) struct { kind: ParamStorage, out_dim: usize } {
+const StorageSpec = struct { kind: ParamStorage, out_dim: usize };
+
+fn paramStorageForIndex(index: usize, cfg: Config) StorageSpec {
     // 0 tok_emb,1 pos_emb,2 lnf_gamma,3 lnf_beta,4 w_out,5 b_out, then per-layer 16
     if (index == 4) return .{ .kind = .ternary_out, .out_dim = cfg.vocab_size };
     if (index < 6) return .{ .kind = .f32_full, .out_dim = 0 };
@@ -496,6 +498,20 @@ fn paramStorageForIndex(index: usize, cfg: Config) struct { kind: ParamStorage, 
     const p = li % layer_param_count;
     return switch (p) {
         P.wq, P.wk, P.wv, P.wo => .{ .kind = .ternary_out, .out_dim = cfg.embed_dim },
+        P.w1 => .{ .kind = .ternary_out, .out_dim = cfg.mlp_dim },
+        P.w2 => .{ .kind = .ternary_out, .out_dim = cfg.embed_dim },
+        else => .{ .kind = .f32_full, .out_dim = 0 },
+    };
+}
+
+fn paramStorageForMixedIndex(index: usize, cfg: Config) StorageSpec {
+    // Mixed: octal attention/output weights, trinary MLP weights, f32 rest.
+    if (index == 4) return .{ .kind = .octal_out, .out_dim = cfg.vocab_size };
+    if (index < 6) return .{ .kind = .f32_full, .out_dim = 0 };
+    const li = index - 6;
+    const p = li % layer_param_count;
+    return switch (p) {
+        P.wq, P.wk, P.wv, P.wo => .{ .kind = .octal_out, .out_dim = cfg.embed_dim },
         P.w1 => .{ .kind = .ternary_out, .out_dim = cfg.mlp_dim },
         P.w2 => .{ .kind = .ternary_out, .out_dim = cfg.embed_dim },
         else => .{ .kind = .f32_full, .out_dim = 0 },
@@ -1128,12 +1144,12 @@ pub const LanguageModel = struct {
         }
     }
 
-    fn writeTernaryParamOut(writer: *std.Io.Writer, data: []const f64, out_dim: usize) !void {
+    fn writeTernaryParamOut(allocator: std.mem.Allocator, writer: *std.Io.Writer, data: []const f64, out_dim: usize) !void {
         const in_dim = data.len / out_dim;
+        if (in_dim == 0 or out_dim == 0 or data.len != in_dim * out_dim) return error.InvalidConfig;
         try writer.writeInt(u32, @intCast(out_dim), .little);
-        // per-output (column) scales
-        var scales: [4096]f32 = undefined;
-        if (out_dim > scales.len) return error.ModelTooLarge;
+        const scales = try allocator.alloc(f32, out_dim);
+        defer allocator.free(scales);
         for (0..out_dim) |o| {
             var max_abs: f64 = 0.0;
             for (0..in_dim) |i| {
@@ -1187,6 +1203,85 @@ pub const LanguageModel = struct {
                 i += 1;
             }
         }
+    }
+
+    fn writeOctalParamOut(allocator: std.mem.Allocator, writer: *std.Io.Writer, data: []const f64, out_dim: usize) !void {
+        const in_dim = data.len / out_dim;
+        if (in_dim == 0 or out_dim == 0 or data.len != in_dim * out_dim) return error.InvalidConfig;
+        try writer.writeInt(u32, @intCast(out_dim), .little);
+        const scales = try allocator.alloc(f32, out_dim);
+        defer allocator.free(scales);
+        for (0..out_dim) |o| {
+            var max_abs: f64 = 0.0;
+            for (0..in_dim) |i| {
+                const a = @abs(data[i * out_dim + o]);
+                if (a > max_abs) max_abs = a;
+            }
+            scales[o] = @floatCast(max_abs / 4.0);
+            try writeF32(writer, scales[o]);
+        }
+        // pack 3-bit codes, 8 weights per 3 bytes
+        var bitbuf: u64 = 0;
+        var nbits: u6 = 0;
+        for (0..data.len) |idx| {
+            const o = idx % out_dim;
+            const scale: f64 = @floatCast(scales[o]);
+            const v = data[idx];
+            var q: i8 = 0;
+            if (scale > 0) {
+                const t = v / scale;
+                q = @intFromFloat(@round(t));
+                if (q < -4) q = -4;
+                if (q > 3) q = 3;
+            }
+            const code: u8 = @intCast(@as(i16, q) + 4); // 0..7
+            bitbuf |= @as(u64, code) << nbits;
+            nbits += 3;
+            while (nbits >= 8) {
+                try writer.writeByte(@intCast(bitbuf & 0xFF));
+                bitbuf >>= 8;
+                nbits -= 8;
+            }
+        }
+        if (nbits > 0) try writer.writeByte(@intCast(bitbuf & 0xFF));
+    }
+
+    fn readOctalParamOut(data: []const u8, offset: *usize, out: []f64) !void {
+        if (offset.* + 4 > data.len) return error.InvalidFile;
+        const out_dim: usize = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+        offset.* += 4;
+        if (out_dim == 0 or out.len % out_dim != 0) return error.InvalidFile;
+        if (offset.* + out_dim * @sizeOf(f32) > data.len) return error.InvalidFile;
+        const scales_start = offset.*;
+        offset.* += out_dim * @sizeOf(f32);
+        const bits_start = offset.*;
+        // advance offset to end of packed bits (ceil(out.len*3/8))
+        const packed_bytes = (out.len * 3 + 7) / 8;
+        if (offset.* + packed_bytes > data.len) return error.InvalidFile;
+        // bit reader
+        var bitpos: usize = 0;
+        for (0..out.len) |i| {
+            // read 3 bits
+            var code: u8 = 0;
+            var shift: u3 = 0;
+            while (shift < 3) {
+                const byte_idx = bits_start + (bitpos / 8);
+                const bit_idx = bitpos % 8;
+                const avail = 8 - bit_idx;
+                const take = @min(avail, 3 - shift);
+                const mask = (@as(u8, 1) << @intCast(take)) - 1;
+                const bits = (data[byte_idx] >> @intCast(bit_idx)) & mask;
+                code |= bits << @intCast(shift);
+                bitpos += take;
+                shift += @intCast(take);
+            }
+            const o = i % out_dim;
+            const scale_bits = std.mem.readInt(u32, data[scales_start + o * @sizeOf(f32) ..][0..4], .little);
+            const scale: f64 = @floatCast(@as(f32, @bitCast(scale_bits)));
+            const q: i8 = @as(i8, @intCast(code)) - 4;
+            out[i] = @as(f64, @floatFromInt(q)) * scale;
+        }
+        offset.* = bits_start + packed_bytes;
     }
 
     fn writeF32Param(writer: *std.Io.Writer, data: []const f64) !void {
@@ -1452,12 +1547,30 @@ pub const LanguageModel = struct {
                 const spec = paramStorageForIndex(idx, self.config);
                 const out_dim: usize = if (spec.kind == .ternary_out) spec.out_dim else 1;
                 try writer.writeByte(@backingInt(ParamStorage.ternary_out));
-                try writeTernaryParamOut(writer, p.data, out_dim);
+                try writeTernaryParamOut(self.allocator, writer, p.data, out_dim);
             }
         }
     }
 
     pub fn saveTernaryToWriter(self: *const LanguageModel, writer: *std.Io.Writer) !void {
+        return self.savePackedToWriter(writer, false);
+    }
+
+    /// Save as packed mixed weights (GXLMm1): octal attention/output + trinary MLP.
+    pub fn saveMixed(self: *const LanguageModel, io: std.Io, path: []const u8) !void {
+        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+        defer file.close(io);
+        var buffer: [8192]u8 = undefined;
+        var file_writer = file.writer(io, &buffer);
+        try self.saveMixedToWriter(&file_writer.interface);
+        try file_writer.interface.flush();
+    }
+
+    pub fn saveMixedToWriter(self: *const LanguageModel, writer: *std.Io.Writer) !void {
+        return self.savePackedToWriter(writer, true);
+    }
+
+    fn savePackedToWriter(self: *const LanguageModel, writer: *std.Io.Writer, mixed: bool) !void {
         if (self.config.vocab_size > std.math.maxInt(u32) or
             self.config.context_len > std.math.maxInt(u32) or
             self.config.embed_dim > std.math.maxInt(u32) or
@@ -1482,11 +1595,12 @@ pub const LanguageModel = struct {
         defer arena_state.deinit();
         const params = try self.collectParamsConst(arena_state.allocator());
         for (params, 0..) |p, idx| {
-            const spec = paramStorageForIndex(idx, self.config);
+            const spec = if (mixed) paramStorageForMixedIndex(idx, self.config) else paramStorageForIndex(idx, self.config);
             try writer.writeByte(@backingInt(spec.kind));
             switch (spec.kind) {
                 .f32_full => try writeF32Param(writer, p.data),
-                .ternary_out => try writeTernaryParamOut(writer, p.data, spec.out_dim),
+                .ternary_out => try writeTernaryParamOut(self.allocator, writer, p.data, spec.out_dim),
+                .octal_out => try writeOctalParamOut(self.allocator, writer, p.data, spec.out_dim),
             }
         }
     }
@@ -1587,9 +1701,8 @@ pub const LanguageModel = struct {
                 switch (kind) {
                     .f32_full => try readF32Param(data, &offset, p.data),
                     .ternary_out => try readTernaryParamOut(data, &offset, p.data),
+                    .octal_out => try readOctalParamOut(data, &offset, p.data),
                 }
-                // Build ternary cache for any param stored as ternary_out.
-                if (kind == .ternary_out) try p.buildTernaryCache(model.allocator);
             }
             if (offset != data.len) return error.InvalidFile;
         } else if (is_t2) {
@@ -2957,6 +3070,67 @@ test "mixed octal/trinary training and inference stay finite" {
     model.disableMixedInference();
     const float_after = try model.evaluate(allocator, &seq3, &tgt3);
     try std.testing.expectApproxEqAbs(float_before, float_after, 1e-12);
+}
+
+test "mixed packed format round-trips and shrinks storage" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var prng = std.Random.DefaultPrng.init(7);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buffer);
+    const path = try std.fmt.allocPrint(allocator, "{s}/mixed.bin", .{dir_buffer[0..dir_len]});
+    defer allocator.free(path);
+
+    try model.saveMixed(io, path);
+    var loaded = try LanguageModel.load(allocator, io, path);
+    defer loaded.deinit();
+
+    try std.testing.expectEqual(model.parameterCount(), loaded.parameterCount());
+
+    const tokens = [_]u16{ 1, 2, 3 };
+    const before = try model.nextLogits(allocator, &tokens);
+    defer allocator.free(before);
+    const after = try loaded.nextLogits(allocator, &tokens);
+    defer allocator.free(after);
+    // Mixed packing is quantized; allow larger tolerance.
+    for (before, after) |b, a| try std.testing.expectApproxEqAbs(b, a, 1.0);
+
+    // File must be smaller than compact f32 save.
+    const f32_path = try std.fmt.allocPrint(allocator, "{s}/f32.bin", .{dir_buffer[0..dir_len]});
+    defer allocator.free(f32_path);
+    try model.save(io, f32_path);
+    const mixed_stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    const f32_stat = try std.Io.Dir.cwd().statFile(io, f32_path, .{});
+    try std.testing.expect(mixed_stat.size < f32_stat.size);
+
+    // Exact packed size: 3 bits for octal params, 2 bits for trinary params.
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const params = try model.collectParamsConst(arena_state.allocator());
+    var expected: usize = save_header_len_t3;
+    expected += params.len; // one kind byte per param
+    for (params, 0..) |p, idx| {
+        const spec = paramStorageForMixedIndex(idx, cfg);
+        switch (spec.kind) {
+            .f32_full => expected += p.data.len * @sizeOf(f32),
+            .ternary_out => expected += 4 + spec.out_dim * @sizeOf(f32) + (p.data.len * 2 + 7) / 8,
+            .octal_out => expected += 4 + spec.out_dim * @sizeOf(f32) + (p.data.len * 3 + 7) / 8,
+        }
+    }
+    try std.testing.expectEqual(expected, mixed_stat.size);
 }
 
 test "language model rejects bad sequences" {

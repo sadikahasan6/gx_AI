@@ -290,6 +290,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var lm_trinary: bool = envBool(env, "GX_LM_TRINARY", false);
     var lm_octal: bool = envBool(env, "GX_LM_OCTAL", true);
     var lm_float: bool = envBool(env, "GX_LM_FLOAT", false);
+    var lm_mixed: bool = envBool(env, "GX_LM_MIXED", false);
     var trinary_text: bool = envBool(env, "GX_TRINARY_TEXT", false);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -322,6 +323,8 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             lm_octal = true;
         } else if (std.mem.eql(u8, arg, "--lm-float")) {
             lm_float = true;
+        } else if (std.mem.eql(u8, arg, "--lm-mixed")) {
+            lm_mixed = true;
         } else if (std.mem.eql(u8, arg, "--trinary-text")) {
             trinary_text = true;
         } else if (std.mem.eql(u8, arg, "--history")) {
@@ -471,7 +474,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         }
     }
     defer if (lm_backend) |*lm| lm.deinit();
-    if (lm_octal and !lm_float and !lm_trinary) {
+    if (lm_octal and !lm_float and !lm_trinary and !lm_mixed) {
         if (lm_backend) |*lm| {
             try lm.model.enableOctalInference();
             std.debug.print("LM octal inference enabled for dense layers (8-level row-major int8 math).\n", .{});
@@ -479,12 +482,20 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             std.debug.print("GX_LM_OCTAL/--lm-octal is set, but no LM is loaded.\n", .{});
         }
     }
-    if (lm_trinary) {
+    if (lm_trinary and !lm_mixed) {
         if (lm_backend) |*lm| {
             try lm.model.enableTrinaryInference();
             std.debug.print("LM trinary inference enabled for dense layers (bit-plane popcount math).\n", .{});
         } else {
             std.debug.print("GX_LM_TRINARY/--lm-trinary is set, but no LM is loaded.\n", .{});
+        }
+    }
+    if (lm_mixed) {
+        if (lm_backend) |*lm| {
+            try lm.model.enableMixedInference();
+            std.debug.print("LM mixed inference enabled for dense layers (octal attention/output, trinary MLP).\n", .{});
+        } else {
+            std.debug.print("GX_LM_MIXED/--lm-mixed is set, but no LM is loaded.\n", .{});
         }
     }
 
@@ -1903,6 +1914,7 @@ const serve_usage =
     \\  --lm-trinary        Run LM dense layers on the trinary bit-plane machine (or GX_LM_TRINARY)
     \\  --lm-octal          Run LM dense layers with 8-level octal weights (default base; or GX_LM_OCTAL)
     \\  --lm-float          Use the float LM path instead of the default octal base (or GX_LM_FLOAT)
+    \\  --lm-mixed          Run LM dense layers with mixed inference: octal attention/output, trinary MLP (or GX_LM_MIXED)
     \\  --trinary-text      Return Trit Text output plus decoded content (or GX_TRINARY_TEXT; --lm-trinary turns this on)
     \\  --history <path>    Chat history path (default: history/chat.json or GX_HISTORY_PATH)
     \\  --host <ip>         Bind address (default: 127.0.0.1 or GX_HOST)

@@ -61,6 +61,7 @@ const Options = struct {
     schedule: Schedule = .cosine,
     warmup: usize = 0, // 0 = 5% of steps
     compact: bool = false,
+    mixed_compact: bool = false,
     trinary: bool = false,
     trinary_train: bool = false,
     octal: bool = false,
@@ -296,13 +297,17 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     // Save as a single .model bundle by default (compact inference format when --compact is set).
     const out_path = opts.bundle_path orelse opts.save_path;
     if (out_path) |path| {
-        if (opts.compact or !should_train) {
+        if (opts.mixed_compact) {
+            try lm_bundle.saveMixed(allocator, io, path, &model, if (bpe) |*t| t else null);
+            std.debug.print("Saved mixed packed model to {s} (step {d}, packed mixed)\n", .{ path, final_step });
+        } else if (opts.compact or !should_train) {
             try lm_bundle.save(allocator, io, path, &model, if (bpe) |*t| t else null);
+            std.debug.print("Saved model to {s} (step {d}, compact f32)\n", .{ path, final_step });
         } else {
             try lm_bundle.saveCheckpoint(allocator, io, path, &model, if (bpe) |*t| t else null);
+            std.debug.print("Saved model to {s} (step {d}, checkpoint w/ Adam)\n", .{ path, final_step });
         }
-        if (should_train) writeProgressStep(allocator, io, path, final_step);
-        std.debug.print("Saved model to {s} (step {d}{s})\n", .{ path, final_step, if (opts.compact or !should_train) ", compact f32" else ", checkpoint w/ Adam" });
+        if (should_train and !opts.mixed_compact) writeProgressStep(allocator, io, path, final_step);
     }
     // Optional: also save separate tokenizer if explicitly requested.
     if (opts.tok_path) |tp| {
@@ -460,6 +465,8 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.mixed = true;
         } else if (std.mem.eql(u8, arg, "--mixed-train")) {
             opts.mixed_train = true;
+        } else if (std.mem.eql(u8, arg, "--mixed-compact")) {
+            opts.mixed_compact = true;
         } else if (std.mem.eql(u8, arg, "--float")) {
             opts.float = true;
         } else {
@@ -551,6 +558,7 @@ const usage_text =
     \\  --bpe             Train a BPE tokenizer on the corpus
     \\  --vocab <n>       BPE vocabulary size (default: 512)
     \\  --compact         Save inference-only f32 weights (omit Adam state)
+    \\  --mixed-compact   Save inference-only packed mixed weights (octal attention/output, trinary MLP)
     \\  --trinary         Run LM dense layers on the trinary bit-plane machine (inference)
     \\  --trinary-train   Train with ternary weights via straight-through gradients (QAT)
     \\  --octal           Run LM dense layers with 8-level octal weights (default base; inference)

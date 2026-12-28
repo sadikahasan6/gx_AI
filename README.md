@@ -30,7 +30,7 @@ If `--model` is not given, `serve` tries `asset/gx_ai-local.model` by default. I
 - `gx_ai init [name]` — create `.env`, sample `data/<name>.json`, and `models/`
 - `gx_ai train [--data <file-or-dir>] [--out <model.model>]` — train QA model from `.json`, `.jsonl`, `.txt`, or `.csv`
 - `gx_ai serve [--host IP] [--port PORT] [--model PATH] [--data DIR] [--lm-model PATH] [--lm-tok PATH] [--lm-octal] [--lm-float] [--lm-trinary] [--history PATH]` — start HTTP server & web chat UI
-- `gx_ai lm [options]` — train/run the scratch transformer LM (supports `--corpus`, `--bpe`, `--vocab`, `--steps`, `--accum`, `--threads`, `--schedule`, `--warmup`, `--save`, `--load`, `--compact`, `--octal`, `--octal-train`, `--float`, `--trinary`, `--trinary-train`, `--binary`, `--binary-train`, `--mixed`, `--mixed-train`, `--save-every`)
+- `gx_ai lm [options]` — train/run the scratch transformer LM (supports `--corpus`, `--bpe`, `--vocab`, `--steps`, `--accum`, `--threads`, `--schedule`, `--warmup`, `--save`, `--load`, `--compact`, `--mixed-compact`, `--octal`, `--octal-train`, `--float`, `--trinary`, `--trinary-train`, `--binary`, `--binary-train`, `--mixed`, `--mixed-train`, `--save-every`)
 - `gx_ai rlm [options]` — train/run the constant-state recurrent LM prototype (supports `--corpus`, `--save`, `--load`, `--prompt`, `--steps`, `--gen`, `--temp`, `--embed`, `--hidden`, `--layers`, `--lr`)
 - `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model>` — merge QA, LM, and optional BPE tokenizer into one bundle
 - `gx_ai version` / `gx_ai upgrade` — print version (from `build.zig.zon`) or upgrade
@@ -46,6 +46,7 @@ If `--model` is not given, `serve` tries `asset/gx_ai-local.model` by default. I
 - `GX_LM_OCTAL` — run LM dense layers with 8-level octal weights (default on). Set to `0`, `false`, `no`, or `off` to disable. The server flag is `--lm-octal`.
 - `GX_LM_FLOAT` — set to `1`, `true`, `yes`, or `on` to use the float LM path instead of the octal base (default off). The server flag is `--lm-float`.
 - `GX_LM_TRINARY` — set to `1`, `true`, `yes`, or `on` to run LM dense layers with ternary weights and int8 activations on the vectorized row-major int8 path (default off). The server flag is `--lm-trinary`; it takes precedence over octal.
+- `GX_LM_MIXED` — set to `1`, `true`, `yes`, or `on` to run LM dense layers with mixed inference (octal attention/output, trinary MLP). The server flag is `--lm-mixed`.
 - `GX_DOCS_DIR` — doc memory dir with `.txt`/`.md` files for grounded retrieval (default `docs`)
 - `GX_HISTORY_PATH` — chat history file/directory (default `history/chat.json`)
 - `GX_TOP_K` — retrieved facts context count (default `3`)
