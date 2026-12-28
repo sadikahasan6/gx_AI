@@ -682,6 +682,7 @@ pub const LanguageModel = struct {
 
     /// Drop the trinary inference caches and return to the float path.
     pub fn disableTrinaryInference(self: *LanguageModel) void {
+        if (self.inference_locked or self.w_out.data_freed) return;
         self.w_out.clearInferenceCaches(self.allocator);
         for (self.layers) |*layer| {
             layer.clearQkvCache(self.allocator);
@@ -711,6 +712,7 @@ pub const LanguageModel = struct {
 
     /// Drop the octal inference caches and return to the float path.
     pub fn disableOctalInference(self: *LanguageModel) void {
+        if (self.inference_locked or self.w_out.data_freed) return;
         self.w_out.clearInferenceCaches(self.allocator);
         for (self.layers) |*layer| {
             layer.clearQkvCache(self.allocator);
@@ -740,6 +742,7 @@ pub const LanguageModel = struct {
 
     /// Drop the binary inference caches and return to the float path.
     pub fn disableBinaryInference(self: *LanguageModel) void {
+        if (self.inference_locked or self.w_out.data_freed) return;
         self.w_out.clearInferenceCaches(self.allocator);
         for (self.layers) |*layer| {
             layer.clearQkvCache(self.allocator);
@@ -769,6 +772,7 @@ pub const LanguageModel = struct {
 
     /// Drop the mixed inference caches and return to the float path.
     pub fn disableMixedInference(self: *LanguageModel) void {
+        if (self.inference_locked or self.w_out.data_freed) return;
         self.w_out.clearInferenceCaches(self.allocator);
         for (self.layers) |*layer| {
             layer.clearQkvCache(self.allocator);
