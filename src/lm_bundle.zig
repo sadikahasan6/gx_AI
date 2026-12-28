@@ -8,8 +8,10 @@ pub const Loaded = struct {
     model: LanguageModel,
     tok: ?BpeTokenizer = null,
     // Read-only memory mapping of the source bundle file. Kept alive for the
-    // lifetime of Loaded so weights can page from disk on demand. Null when the
-    // bundle was loaded from an in-memory slice.
+    // lifetime of Loaded. Note: loadFromBytes copies weights into heap buffers,
+    // so steady-state RAM is unchanged; only peak load RAM drops (no whole-file
+    // heap buffer). Zero-copy of V1 weights is handled separately. Null when
+    // the bundle was loaded from an in-memory slice.
     mmap_data: ?[]align(std.heap.page_size_min) const u8 = null,
 
     pub fn deinit(self: *Loaded) void {

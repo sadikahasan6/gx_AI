@@ -1696,7 +1696,8 @@ pub const LanguageModel = struct {
     }
 
     /// Load a model directly from memory (supports GXLMv1 f64, GXLMv2 f32, GXLMt1 ternary).
-    /// Weights are copied into heap-owned buffers.
+    /// Weights are copied into heap-owned buffers; steady-state RAM equals the
+    /// full model size. mmap-backed loading only reduces peak load RAM.
     pub fn loadFromBytes(allocator: std.mem.Allocator, data: []const u8) !LanguageModel {
         return loadFromBytesImpl(allocator, data, null);
     }
