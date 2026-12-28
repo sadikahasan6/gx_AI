@@ -87,6 +87,9 @@ const Param = struct {
     // False when `data` points into memory we do not own (e.g. a read-only
     // mmap). In that case deinit must not free it. grad/m/v are always owned.
     data_owned: bool = true,
+    // True when the f64 weight data was freed (packed inference-only model).
+    // deinit and parameterCount check this instead of relying on an empty slice.
+    data_freed: bool = false,
     grad: []f64,
     m: []f64,
     v: []f64,
@@ -128,7 +131,7 @@ const Param = struct {
     }
 
     fn deinit(self: *Param, allocator: std.mem.Allocator) void {
-        if (self.data_owned) allocator.free(self.data);
+        if (self.data_owned and !self.data_freed) allocator.free(self.data);
         allocator.free(self.grad);
         allocator.free(self.m);
         allocator.free(self.v);
@@ -641,7 +644,7 @@ pub const LanguageModel = struct {
     /// Build ternary caches for weight matrices (Rule 1 speed: add/sub matmul).
     pub fn buildTernaryCaches(self: *LanguageModel) !void {
         // Freed (mmap-packed) models are inference-only; do not read freed data.
-        if (self.w_out.data.len == 0) return;
+        if (self.w_out.data_freed or self.w_out.data.len == 0) return;
         // Output projection
         try self.w_out.buildTernaryCache(self.allocator);
         // Transformer weight matrices
@@ -775,7 +778,7 @@ pub const LanguageModel = struct {
 
     /// Enable or disable straight-through trinary weight training (QAT).
     pub fn setTrinaryTraining(self: *LanguageModel, enabled: bool) void {
-        if (self.w_out.data.len == 0) return; // freed models are inference-only
+        if (self.w_out.data_freed or self.w_out.data.len == 0) return; // freed models are inference-only
         self.trinary_training = enabled;
         if (enabled) {
             self.octal_training = false;
@@ -792,7 +795,7 @@ pub const LanguageModel = struct {
 
     /// Enable or disable straight-through octal weight training (QAT).
     pub fn setOctalTraining(self: *LanguageModel, enabled: bool) void {
-        if (self.w_out.data.len == 0) return; // freed models are inference-only
+        if (self.w_out.data_freed or self.w_out.data.len == 0) return; // freed models are inference-only
         self.octal_training = enabled;
         if (enabled) {
             self.trinary_training = false;
@@ -809,7 +812,7 @@ pub const LanguageModel = struct {
 
     /// Enable or disable straight-through binary (2-level) weight training (QAT).
     pub fn setBinaryTraining(self: *LanguageModel, enabled: bool) void {
-        if (self.w_out.data.len == 0) return; // freed models are inference-only
+        if (self.w_out.data_freed or self.w_out.data.len == 0) return; // freed models are inference-only
         self.binary_training = enabled;
         if (enabled) {
             self.trinary_training = false;
@@ -826,7 +829,7 @@ pub const LanguageModel = struct {
 
     /// Enable or disable mixed QAT (trinary MLP inside octal attention/output).
     pub fn setMixedTraining(self: *LanguageModel, enabled: bool) void {
-        if (self.w_out.data.len == 0) return; // freed models are inference-only
+        if (self.w_out.data_freed or self.w_out.data.len == 0) return; // freed models are inference-only
         self.mixed_training = enabled;
         if (enabled) {
             self.trinary_training = false;
@@ -892,11 +895,17 @@ pub const LanguageModel = struct {
 
     pub fn parameterCount(self: *const LanguageModel) usize {
         if (self.param_count != 0) return self.param_count;
-        var total: usize = self.tok_emb.data.len + self.pos_emb.data.len +
-            self.lnf_gamma.data.len + self.lnf_beta.data.len +
-            self.w_out.data.len + self.b_out.data.len;
+        var total: usize = 0;
+        if (!self.tok_emb.data_freed) total += self.tok_emb.data.len;
+        if (!self.pos_emb.data_freed) total += self.pos_emb.data.len;
+        if (!self.lnf_gamma.data_freed) total += self.lnf_gamma.data.len;
+        if (!self.lnf_beta.data_freed) total += self.lnf_beta.data.len;
+        if (!self.w_out.data_freed) total += self.w_out.data.len;
+        if (!self.b_out.data_freed) total += self.b_out.data.len;
         for (self.layers) |layer| {
-            for (layer.params) |p| total += p.data.len;
+            for (layer.params) |p| if (!p.data_freed) {
+                total += p.data.len;
+            };
         }
         return total;
     }
@@ -1612,7 +1621,7 @@ pub const LanguageModel = struct {
     }
 
     pub fn saveTernaryToWriter(self: *const LanguageModel, writer: *std.Io.Writer) !void {
-        if (self.w_out.data.len == 0) return error.CannotSaveFreedModel;
+        if (self.w_out.data_freed or self.w_out.data.len == 0) return error.CannotSaveFreedModel;
         return self.savePackedToWriter(writer, false);
     }
 
@@ -1627,7 +1636,7 @@ pub const LanguageModel = struct {
     }
 
     pub fn saveMixedToWriter(self: *const LanguageModel, writer: *std.Io.Writer) !void {
-        if (self.w_out.data.len == 0) return error.CannotSaveFreedModel;
+        if (self.w_out.data_freed or self.w_out.data.len == 0) return error.CannotSaveFreedModel;
         return self.savePackedToWriter(writer, true);
     }
 
@@ -1677,7 +1686,7 @@ pub const LanguageModel = struct {
 
     /// Serialize model as compact GXLMv2 (f32 weights, optional f32 Adam state + step_count).
     pub fn saveToWriter(self: *const LanguageModel, writer: *std.Io.Writer, include_adam: bool) !void {
-        if (self.w_out.data.len == 0) return error.CannotSaveFreedModel;
+        if (self.w_out.data_freed or self.w_out.data.len == 0) return error.CannotSaveFreedModel;
         if (self.config.vocab_size > std.math.maxInt(u32) or
             self.config.context_len > std.math.maxInt(u32) or
             self.config.embed_dim > std.math.maxInt(u32) or
@@ -1874,19 +1883,21 @@ pub const LanguageModel = struct {
                 // Free the f64 master weights for packed params; the inference
                 // caches (trit/oct/ternary_i8) now hold the weights. tok_emb,
                 // pos_emb, lnf_gamma/beta and b_out stay (needed by forward).
-                if (model.w_out.data_owned) {
+                if (model.w_out.data_owned and !model.w_out.data_freed) {
                     model.allocator.free(model.w_out.data);
                     model.w_out.data = &[_]f64{};
                 }
                 model.w_out.data_owned = false;
+                model.w_out.data_freed = true;
                 for (model.layers) |*layer| {
                     for (&layer.params) |*p| {
                         if (p.trit != null or p.oct != null or p.ternary_i8 != null) {
-                            if (p.data_owned) {
+                            if (p.data_owned and !p.data_freed) {
                                 model.allocator.free(p.data);
                                 p.data = &[_]f64{};
                             }
                             p.data_owned = false;
+                            p.data_freed = true;
                         }
                     }
                 }
@@ -2553,7 +2564,7 @@ fn linearForward(
 ) !void {
     // Guard: freed packed models must use their caches; reading empty data
     // would crash or yield zeros.
-    if (w.data.len == 0 and w.trit == null and w.oct == null and w.bin == null and w.ternary_i8 == null) {
+    if ((w.data_freed or w.data.len == 0) and w.trit == null and w.oct == null and w.bin == null and w.ternary_i8 == null) {
         return error.MissingWeights;
     }
     const total = tokens * out_dim;
