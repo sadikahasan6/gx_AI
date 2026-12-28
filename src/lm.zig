@@ -84,6 +84,9 @@ fn runRange(comptime Ctx: type, ctx: Ctx, comptime work: fn (Ctx, usize, usize) 
 /// One trainable tensor plus its gradient and Adam optimizer state.
 const Param = struct {
     data: []f64,
+    // False when `data` points into memory we do not own (e.g. a read-only
+    // mmap). In that case deinit must not free it. grad/m/v are always owned.
+    data_owned: bool = true,
     grad: []f64,
     m: []f64,
     v: []f64,
@@ -125,7 +128,7 @@ const Param = struct {
     }
 
     fn deinit(self: *Param, allocator: std.mem.Allocator) void {
-        allocator.free(self.data);
+        if (self.data_owned) allocator.free(self.data);
         allocator.free(self.grad);
         allocator.free(self.m);
         allocator.free(self.v);
@@ -1693,7 +1696,22 @@ pub const LanguageModel = struct {
     }
 
     /// Load a model directly from memory (supports GXLMv1 f64, GXLMv2 f32, GXLMt1 ternary).
+    /// Weights are copied into heap-owned buffers.
     pub fn loadFromBytes(allocator: std.mem.Allocator, data: []const u8) !LanguageModel {
+        return loadFromBytesImpl(allocator, data, null);
+    }
+
+    /// Load a model directly from memory, optionally zero-copying V1 (f64) weights
+    /// into `backing` (e.g. a read-only mmap). When zero-copy is used, the
+    /// returned model's weight data points into `backing` and is NOT freed by
+    /// deinit; `backing` must outlive the model. grad/m/v stay heap-allocated.
+    /// Inference-only: writing to weight data (training/optimizer step) on a
+    /// zero-copied model faults. Other formats fall back to copying.
+    pub fn loadFromBytesBacked(allocator: std.mem.Allocator, data: []const u8, backing: ?[]const u8) !LanguageModel {
+        return loadFromBytesImpl(allocator, data, backing);
+    }
+
+    fn loadFromBytesImpl(allocator: std.mem.Allocator, data: []const u8, backing: ?[]const u8) !LanguageModel {
         if (data.len < save_header_len_v1) return error.InvalidFile;
         const is_t3 = data.len >= save_header_len_t3 and std.mem.eql(u8, data[0..save_tag_t3.len], save_tag_t3);
         const is_t2 = !is_t3 and data.len >= save_header_len_t2 and std.mem.eql(u8, data[0..save_tag_t2.len], save_tag_t2);
@@ -1769,11 +1787,28 @@ pub const LanguageModel = struct {
                     }
                 }
             } else {
-                for (params) |p| {
-                    for (p.data) |*value| {
-                        const bits = std.mem.readInt(u64, data[offset..][0..@sizeOf(f64)], .little);
-                        value.* = @bitCast(bits);
-                        offset += @sizeOf(f64);
+                // V1 stores raw f64 weights. When a backing buffer is provided
+                // and aligned, point params directly into it (zero-copy, read-only).
+                const src = if (backing) |b| b else data;
+                const aligned = (@intFromPtr(src.ptr) % @alignOf(f64) == 0) and src.len == data.len;
+                if (backing != null and aligned) {
+                    var off: usize = header_len;
+                    for (params) |p| {
+                        const n = p.data.len;
+                        const slice_ptr: [*]f64 = @ptrCast(@alignCast(@constCast(src[off..].ptr)));
+                        allocator.free(p.data);
+                        p.data = slice_ptr[0..n];
+                        p.data_owned = false;
+                        off += n * @sizeOf(f64);
+                    }
+                    if (off != data.len) return error.InvalidFile;
+                } else {
+                    for (params) |p| {
+                        for (p.data) |*value| {
+                            const bits = std.mem.readInt(u64, data[offset..][0..@sizeOf(f64)], .little);
+                            value.* = @bitCast(bits);
+                            offset += @sizeOf(f64);
+                        }
                     }
                 }
             }

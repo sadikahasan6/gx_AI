@@ -120,7 +120,10 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, data: []const u8) !Loaded {
     }
     errdefer if (tok) |*t| t.deinit();
 
-    const model = try LanguageModel.loadFromBytes(allocator, data[tok_end..model_end]);
+    const model_bytes = data[tok_end..model_end];
+    // Pass the (possibly mmap'd) slice as backing so V1 weights can be
+    // zero-copied. Falls back to copying for other formats / unaligned data.
+    const model = try LanguageModel.loadFromBytesBacked(allocator, model_bytes, model_bytes);
     return .{ .model = model, .tok = tok };
 }
 
