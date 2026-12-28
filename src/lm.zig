@@ -640,6 +640,8 @@ pub const LanguageModel = struct {
 
     /// Build ternary caches for weight matrices (Rule 1 speed: add/sub matmul).
     pub fn buildTernaryCaches(self: *LanguageModel) !void {
+        // Freed (mmap-packed) models are inference-only; do not read freed data.
+        if (self.w_out.data.len == 0) return;
         // Output projection
         try self.w_out.buildTernaryCache(self.allocator);
         // Transformer weight matrices
@@ -773,6 +775,7 @@ pub const LanguageModel = struct {
 
     /// Enable or disable straight-through trinary weight training (QAT).
     pub fn setTrinaryTraining(self: *LanguageModel, enabled: bool) void {
+        if (self.w_out.data.len == 0) return; // freed models are inference-only
         self.trinary_training = enabled;
         if (enabled) {
             self.octal_training = false;
@@ -789,6 +792,7 @@ pub const LanguageModel = struct {
 
     /// Enable or disable straight-through octal weight training (QAT).
     pub fn setOctalTraining(self: *LanguageModel, enabled: bool) void {
+        if (self.w_out.data.len == 0) return; // freed models are inference-only
         self.octal_training = enabled;
         if (enabled) {
             self.trinary_training = false;
@@ -805,6 +809,7 @@ pub const LanguageModel = struct {
 
     /// Enable or disable straight-through binary (2-level) weight training (QAT).
     pub fn setBinaryTraining(self: *LanguageModel, enabled: bool) void {
+        if (self.w_out.data.len == 0) return; // freed models are inference-only
         self.binary_training = enabled;
         if (enabled) {
             self.trinary_training = false;
@@ -821,6 +826,7 @@ pub const LanguageModel = struct {
 
     /// Enable or disable mixed QAT (trinary MLP inside octal attention/output).
     pub fn setMixedTraining(self: *LanguageModel, enabled: bool) void {
+        if (self.w_out.data.len == 0) return; // freed models are inference-only
         self.mixed_training = enabled;
         if (enabled) {
             self.trinary_training = false;
