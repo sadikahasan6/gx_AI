@@ -555,6 +555,9 @@ pub const LanguageModel = struct {
     b_out: Param,
     layers: []Layer,
     step_count: usize = 0,
+    // Read-only mmap of the source file, when loaded via mmap. Kept alive for
+    // the model's lifetime so zero-copied weights stay valid. Null otherwise.
+    mmap_data: ?[]align(std.heap.page_size_min) const u8 = null,
     /// Straight-through trinary weight training (QAT). When on, dense layers
     /// use ternary quantized weights in forward and for input gradients in
     /// backward; Adam still updates the full precision master weights.
@@ -624,6 +627,8 @@ pub const LanguageModel = struct {
         self.b_out.deinit(self.allocator);
         for (self.layers) |*layer| layer.deinit(self.allocator);
         self.allocator.free(self.layers);
+        if (self.mmap_data) |m| std.posix.munmap(m);
+        self.mmap_data = null;
     }
 
     /// Build ternary caches for weight matrices (Rule 1 speed: add/sub matmul).
@@ -1690,9 +1695,22 @@ pub const LanguageModel = struct {
     /// Load a model from a file written by `save` / `saveCheckpoint` (supports GXLMv1 and GXLMv2).
     /// The caller owns the returned model and must call `deinit`.
     pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !LanguageModel {
-        const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_model_file_bytes));
-        defer allocator.free(data);
-        return loadFromBytes(allocator, data);
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.size == 0) return error.InvalidFile;
+        const mapped = try std.posix.mmap(
+            null,
+            @intCast(stat.size),
+            .{ .READ = true },
+            .{ .TYPE = .SHARED },
+            file.handle,
+            0,
+        );
+        errdefer std.posix.munmap(mapped);
+        var model = try loadFromBytesBacked(allocator, mapped, mapped);
+        model.mmap_data = mapped;
+        return model;
     }
 
     /// Load a model directly from memory (supports GXLMv1 f64, GXLMv2 f32, GXLMt1 ternary).
