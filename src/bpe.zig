@@ -36,61 +36,90 @@ pub const BpeTokenizer = struct {
     }
 
     pub fn train(self: *BpeTokenizer, text: []const u8, max_vocab: usize) !void {
-        if (max_vocab <= 256) return;
-        // Intermediate data must use a freeing allocator: callers may pass an
-        // arena, which never releases memory and would OOM on large vocabularies.
+        if (max_vocab <= 256 or text.len < 2) return;
+        // Use a freeing allocator for intermediates; callers may pass an arena.
         const alloc = std.heap.smp_allocator;
 
-        var ids = std.ArrayList(u32).empty;
-        defer ids.deinit(alloc);
-        for (text) |b| try ids.append(alloc, b);
+        // Token sequence, compacted in place as merges are applied.
+        var ids = try alloc.alloc(u32, text.len);
+        defer alloc.free(ids);
+        for (text, 0..) |b, i| ids[i] = b;
+        var n: usize = text.len;
 
-        while (self.vocab.items.len < max_vocab) {
-            const pair = try mostFrequentPair(alloc, ids.items) orelse break;
-            const new_id: u32 = @intCast(self.vocab.items.len);
-            try self.merges.append(self.allocator, .{ .a = pair.a, .b = pair.b });
-
-            const merged = try std.mem.concat(self.allocator, u8, &.{ self.vocab.items[pair.a], self.vocab.items[pair.b] });
-            try self.vocab.append(self.allocator, merged);
-
-            // apply merge
-            var out = std.ArrayList(u32).empty;
-            defer out.deinit(alloc);
-            var i: usize = 0;
-            while (i < ids.items.len) {
-                if (i + 1 < ids.items.len and ids.items[i] == pair.a and ids.items[i + 1] == pair.b) {
-                    try out.append(alloc, new_id);
-                    i += 2;
-                } else {
-                    try out.append(alloc, ids.items[i]);
-                    i += 1;
-                }
-            }
-            std.mem.swap(std.ArrayList(u32), &ids, &out);
-        }
-    }
-
-    fn mostFrequentPair(allocator: std.mem.Allocator, ids: []const u32) !?Merge {
-        // O(n) pair counting with a hash map (was O(n^2), unusable on large corpora).
-        var counts = std.AutoHashMap(Merge, usize).init(allocator);
+        // Pair counts, maintained incrementally so we never rescan the whole
+        // sequence just to find the most frequent pair.
+        var counts = std.AutoHashMap(Merge, usize).init(alloc);
         defer counts.deinit();
+
         var i: usize = 0;
-        while (i + 1 < ids.len) : (i += 1) {
-            const pair = Merge{ .a = ids[i], .b = ids[i + 1] };
-            const gop = try counts.getOrPut(pair);
+        while (i + 1 < n) : (i += 1) {
+            const p = BpeTokenizer.Merge{ .a = ids[i], .b = ids[i + 1] };
+            const gop = try counts.getOrPut(p);
             if (!gop.found_existing) gop.value_ptr.* = 0;
             gop.value_ptr.* += 1;
         }
-        var best: ?Merge = null;
-        var best_count: usize = 1;
-        var it = counts.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* > best_count) {
-                best_count = entry.value_ptr.*;
-                best = entry.key_ptr.*;
+
+        while (self.vocab.items.len < max_vocab and n >= 2) {
+            // Pick the pair with the highest count (ties broken arbitrarily).
+            var best: ?BpeTokenizer.Merge = null;
+            var best_count: usize = 1;
+            var cit = counts.iterator();
+            while (cit.next()) |entry| {
+                if (entry.value_ptr.* > best_count) {
+                    best_count = entry.value_ptr.*;
+                    best = entry.key_ptr.*;
+                }
+            }
+            const pair = best orelse break;
+
+            const new_id: u32 = @intCast(self.vocab.items.len);
+            try self.merges.append(self.allocator, .{ .a = pair.a, .b = pair.b });
+            const merged = try std.mem.concat(self.allocator, u8, &.{ self.vocab.items[pair.a], self.vocab.items[pair.b] });
+            try self.vocab.append(self.allocator, merged);
+
+            // Apply the merge in place, updating neighbor pair counts.
+            var write: usize = 0;
+            var j: usize = 0;
+            while (j < n) {
+                if (j + 1 < n and ids[j] == pair.a and ids[j + 1] == pair.b) {
+                    if (write > 0) {
+                        const left = ids[write - 1];
+                        decCount(&counts, Merge{ .a = left, .b = pair.a });
+                        try incCount(&counts, Merge{ .a = left, .b = new_id });
+                    }
+                    if (j + 2 < n) {
+                        const right = ids[j + 2];
+                        decCount(&counts, Merge{ .a = pair.b, .b = right });
+                        try incCount(&counts, Merge{ .a = new_id, .b = right });
+                    }
+                    decCount(&counts, pair);
+                    ids[write] = new_id;
+                    write += 1;
+                    j += 2;
+                } else {
+                    ids[write] = ids[j];
+                    write += 1;
+                    j += 1;
+                }
+            }
+            n = write;
+        }
+    }
+
+    fn incCount(counts: *std.AutoHashMap(Merge, usize), pair: Merge) !void {
+        const gop = try counts.getOrPut(pair);
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        gop.value_ptr.* += 1;
+    }
+
+    fn decCount(counts: *std.AutoHashMap(Merge, usize), pair: Merge) void {
+        if (counts.getPtr(pair)) |v| {
+            if (v.* <= 1) {
+                _ = counts.remove(pair);
+            } else {
+                v.* -= 1;
             }
         }
-        return best;
     }
 
     pub fn encode(self: *const BpeTokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u16 {
@@ -215,3 +244,4 @@ test "bpe train encode decode and serialization round trip" {
 
     try std.testing.expectError(error.InvalidFile, BpeTokenizer.loadFromBytes(allocator, "bad"));
 }
+
