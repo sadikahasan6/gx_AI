@@ -12,6 +12,7 @@
 //! Everything uses plain `f64` arrays and needs only the Zig standard library.
 
 const std = @import("std");
+const builtin = @import("builtin");
 pub const tokenizer = @import("tokenizer.zig");
 const trinary = @import("trinary.zig");
 
@@ -819,7 +820,7 @@ pub const LanguageModel = struct {
         self.kv_cache = null;
         if (self.kv_cached_tokens) |t| self.allocator.free(t);
         self.kv_cached_tokens = null;
-        if (self.mmap_data) |m| std.posix.munmap(m);
+        if (self.mmap_data) |m| unmapFile(m);
         self.mmap_data = null;
     }
 
@@ -2151,18 +2152,39 @@ pub const LanguageModel = struct {
         defer file.close(io);
         const stat = try file.stat(io);
         if (stat.size == 0) return error.InvalidFile;
-        const mapped = try std.posix.mmap(
+        const mapped = try mapFileReadOnly(io, file, @intCast(stat.size));
+        errdefer unmapFile(mapped);
+        var model = try loadFromBytesBacked(allocator, mapped, mapped, true);
+        model.mmap_data = mapped;
+        return model;
+    }
+
+    /// Map a file read-only. On Windows, fall back to a page-aligned heap read
+    /// because std.posix.mmap is not available there.
+    fn mapFileReadOnly(io: std.Io, file: std.Io.File, size: usize) ![]align(std.heap.page_size_min) const u8 {
+        if (builtin.os.tag == .windows) {
+            const buf = try std.heap.page_allocator.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(std.heap.page_size_min), size);
+            errdefer std.heap.page_allocator.free(buf);
+            const n = try file.readPositionalAll(io, buf, 0);
+            if (n != size) return error.UnexpectedEndOfFile;
+            return buf;
+        }
+        return try std.posix.mmap(
             null,
-            @intCast(stat.size),
+            size,
             .{ .READ = true },
             .{ .TYPE = .SHARED },
             file.handle,
             0,
         );
-        errdefer std.posix.munmap(mapped);
-        var model = try loadFromBytesBacked(allocator, mapped, mapped, true);
-        model.mmap_data = mapped;
-        return model;
+    }
+
+    fn unmapFile(memory: []align(std.heap.page_size_min) const u8) void {
+        if (builtin.os.tag == .windows) {
+            std.heap.page_allocator.free(memory);
+        } else {
+            std.posix.munmap(memory);
+        }
     }
 
     /// Load a model directly from memory (supports GXLMv1 f64, GXLMv2 f32, GXLMt1 ternary).

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const BpeTokenizer = @import("bpe.zig").BpeTokenizer;
 const LanguageModel = @import("lm.zig").LanguageModel;
 
@@ -21,7 +22,7 @@ pub const Loaded = struct {
         if (self.moved) return;
         self.model.deinit();
         if (self.tok) |*t| t.deinit();
-        if (self.mmap_data) |m| std.posix.munmap(m);
+        if (self.mmap_data) |m| unmapFile(m);
         self.mmap_data = null;
     }
 };
@@ -97,18 +98,39 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Loaded 
     defer file.close(io);
     const stat = try file.stat(io);
     if (stat.size == 0) return error.InvalidBundle;
-    const mapped = try std.posix.mmap(
+    const mapped = try mapFileReadOnly(io, file, @intCast(stat.size));
+    errdefer unmapFile(mapped);
+    var loaded = try loadFromBytes(allocator, mapped);
+    loaded.mmap_data = mapped;
+    return loaded;
+}
+
+/// Map a file read-only. On Windows, fall back to a page-aligned heap read
+/// because std.posix.mmap is not available there.
+fn mapFileReadOnly(io: std.Io, file: std.Io.File, size: usize) ![]align(std.heap.page_size_min) const u8 {
+    if (builtin.os.tag == .windows) {
+        const buf = try std.heap.page_allocator.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(std.heap.page_size_min), size);
+        errdefer std.heap.page_allocator.free(buf);
+        const n = try file.readPositionalAll(io, buf, 0);
+        if (n != size) return error.UnexpectedEndOfFile;
+        return buf;
+    }
+    return try std.posix.mmap(
         null,
-        @intCast(stat.size),
+        size,
         .{ .READ = true },
         .{ .TYPE = .SHARED },
         file.handle,
         0,
     );
-    errdefer std.posix.munmap(mapped);
-    var loaded = try loadFromBytes(allocator, mapped);
-    loaded.mmap_data = mapped;
-    return loaded;
+}
+
+fn unmapFile(memory: []align(std.heap.page_size_min) const u8) void {
+    if (builtin.os.tag == .windows) {
+        std.heap.page_allocator.free(memory);
+    } else {
+        std.posix.munmap(memory);
+    }
 }
 
 pub fn loadFromBytes(allocator: std.mem.Allocator, data: []const u8) !Loaded {
