@@ -621,8 +621,12 @@ pub const LanguageModel = struct {
     pub fn enableTrinaryInference(self: *LanguageModel) !void {
         const cfg = self.config;
         const dim = cfg.embed_dim;
+        // Clear any stale inference caches first so mode switches cannot reuse
+        // a cache from another quantization mode.
+        self.w_out.clearTernaryCache(self.allocator);
         try self.w_out.buildTrit(self.allocator, dim, cfg.vocab_size);
         for (self.layers) |*layer| {
+            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
             try layer.params[P.wq].buildTrit(self.allocator, dim, dim);
             try layer.params[P.wk].buildTrit(self.allocator, dim, dim);
             try layer.params[P.wv].buildTrit(self.allocator, dim, dim);
@@ -634,9 +638,9 @@ pub const LanguageModel = struct {
 
     /// Drop the trinary inference caches and return to the float path.
     pub fn disableTrinaryInference(self: *LanguageModel) void {
-        self.w_out.clearTrit(self.allocator);
+        self.w_out.clearTernaryCache(self.allocator);
         for (self.layers) |*layer| {
-            for (&layer.params) |*p| p.clearTrit(self.allocator);
+            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
         }
     }
 
@@ -645,8 +649,12 @@ pub const LanguageModel = struct {
     pub fn enableOctalInference(self: *LanguageModel) !void {
         const cfg = self.config;
         const dim = cfg.embed_dim;
+        // Clear any stale inference caches first so mode switches cannot reuse
+        // a cache from another quantization mode.
+        self.w_out.clearTernaryCache(self.allocator);
         try self.w_out.buildOct(self.allocator, dim, cfg.vocab_size);
         for (self.layers) |*layer| {
+            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
             try layer.params[P.wq].buildOct(self.allocator, dim, dim);
             try layer.params[P.wk].buildOct(self.allocator, dim, dim);
             try layer.params[P.wv].buildOct(self.allocator, dim, dim);
@@ -658,9 +666,9 @@ pub const LanguageModel = struct {
 
     /// Drop the octal inference caches and return to the float path.
     pub fn disableOctalInference(self: *LanguageModel) void {
-        self.w_out.clearOct(self.allocator);
+        self.w_out.clearTernaryCache(self.allocator);
         for (self.layers) |*layer| {
-            for (&layer.params) |*p| p.clearOct(self.allocator);
+            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
         }
     }
 
@@ -669,8 +677,12 @@ pub const LanguageModel = struct {
     pub fn enableBinaryInference(self: *LanguageModel) !void {
         const cfg = self.config;
         const dim = cfg.embed_dim;
+        // Clear any stale inference caches first so mode switches cannot reuse
+        // a cache from another quantization mode.
+        self.w_out.clearTernaryCache(self.allocator);
         try self.w_out.buildBin(self.allocator, dim, cfg.vocab_size);
         for (self.layers) |*layer| {
+            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
             try layer.params[P.wq].buildBin(self.allocator, dim, dim);
             try layer.params[P.wk].buildBin(self.allocator, dim, dim);
             try layer.params[P.wv].buildBin(self.allocator, dim, dim);
@@ -682,9 +694,9 @@ pub const LanguageModel = struct {
 
     /// Drop the binary inference caches and return to the float path.
     pub fn disableBinaryInference(self: *LanguageModel) void {
-        self.w_out.clearBin(self.allocator);
+        self.w_out.clearTernaryCache(self.allocator);
         for (self.layers) |*layer| {
-            for (&layer.params) |*p| p.clearBin(self.allocator);
+            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
         }
     }
 
@@ -3068,6 +3080,89 @@ test "mixed octal/trinary training and inference stay finite" {
     model.disableMixedInference();
     const float_after = try model.evaluate(allocator, &seq3, &tgt3);
     try std.testing.expectApproxEqAbs(float_before, float_after, 1e-12);
+}
+
+test "inference modes can switch on one model without stale caches" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(202);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    const tokens = [_]u16{ 1, 2, 3 };
+    const baseline = try model.nextLogits(allocator, &tokens);
+    defer allocator.free(baseline);
+
+    // Octal mode uses octal caches and no conflicting caches.
+    try model.enableOctalInference();
+    try std.testing.expect(model.w_out.oct != null);
+    try std.testing.expect(model.layers[0].params[P.wq].oct != null);
+    try std.testing.expect(model.layers[0].params[P.w1].oct != null);
+    try std.testing.expect(model.w_out.trit == null);
+    try std.testing.expect(model.layers[0].params[P.w1].trit == null);
+    const octal_logits = try model.nextLogits(allocator, &tokens);
+    defer allocator.free(octal_logits);
+    for (octal_logits) |v| try std.testing.expect(std.math.isFinite(v));
+    model.disableOctalInference();
+    try std.testing.expect(model.w_out.oct == null);
+    try std.testing.expect(model.layers[0].params[P.wq].oct == null);
+    const restored_oct = try model.nextLogits(allocator, &tokens);
+    defer allocator.free(restored_oct);
+    for (baseline, restored_oct) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-12);
+
+    // Trinary mode clears the octal caches and builds trinary caches.
+    try model.enableTrinaryInference();
+    try std.testing.expect(model.w_out.trit != null);
+    try std.testing.expect(model.layers[0].params[P.wq].trit != null);
+    try std.testing.expect(model.layers[0].params[P.w1].trit != null);
+    try std.testing.expect(model.w_out.oct == null);
+    try std.testing.expect(model.layers[0].params[P.wq].oct == null);
+    const trinary_logits = try model.nextLogits(allocator, &tokens);
+    defer allocator.free(trinary_logits);
+    for (trinary_logits) |v| try std.testing.expect(std.math.isFinite(v));
+    model.disableTrinaryInference();
+    const restored_tri = try model.nextLogits(allocator, &tokens);
+    defer allocator.free(restored_tri);
+    for (baseline, restored_tri) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-12);
+
+    // Mixed mode uses octal attention/output and trinary MLP caches.
+    try model.enableMixedInference();
+    try std.testing.expect(model.w_out.oct != null);
+    try std.testing.expect(model.layers[0].params[P.wq].oct != null);
+    try std.testing.expect(model.layers[0].params[P.w1].trit != null);
+    try std.testing.expect(model.layers[0].params[P.w1].oct == null);
+    const mixed_logits = try model.nextLogits(allocator, &tokens);
+    defer allocator.free(mixed_logits);
+    for (mixed_logits) |v| try std.testing.expect(std.math.isFinite(v));
+    model.disableMixedInference();
+    const restored_mixed = try model.nextLogits(allocator, &tokens);
+    defer allocator.free(restored_mixed);
+    for (baseline, restored_mixed) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-12);
+
+    // Enabling modes in sequence must not leave a stale cache from the
+    // previous mode behind.
+    try model.enableOctalInference();
+    try model.enableTrinaryInference();
+    try std.testing.expect(model.w_out.oct == null);
+    try std.testing.expect(model.layers[0].params[P.wq].trit != null);
+    const seq_trinary = try model.nextLogits(allocator, &tokens);
+    defer allocator.free(seq_trinary);
+    for (seq_trinary) |v| try std.testing.expect(std.math.isFinite(v));
+
+    try model.enableMixedInference();
+    try std.testing.expect(model.layers[0].params[P.wq].oct != null);
+    try std.testing.expect(model.layers[0].params[P.w1].trit != null);
+    try std.testing.expect(model.layers[0].params[P.w1].oct == null);
+    const seq_mixed = try model.nextLogits(allocator, &tokens);
+    defer allocator.free(seq_mixed);
+    for (seq_mixed) |v| try std.testing.expect(std.math.isFinite(v));
 }
 
 test "mixed packed format round-trips and shrinks storage" {
