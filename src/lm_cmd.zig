@@ -215,6 +215,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     }
 
     const should_train = opts.load_path == null or opts.corpus_path != null;
+    if (should_train and model.w_out.data_freed) {
+        try model.inflateForTraining();
+        std.debug.print("Inflated packed model into trainable float weights.\n", .{});
+    }
     const binary_train = should_train and opts.binary_train;
     const trinary_train = should_train and !binary_train and opts.trinary_train;
     const mixed_train = should_train and !binary_train and !opts.trinary_train and opts.mixed_train;

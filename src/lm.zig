@@ -963,6 +963,98 @@ pub const LanguageModel = struct {
         }
     }
 
+    /// Reconstruct f64 weight data from a freed/packed inference-only model
+    /// so training can resume. No-op if the model is not freed.
+    pub fn inflateForTraining(self: *LanguageModel) !void {
+        if (!self.w_out.data_freed) {
+            self.inference_locked = false;
+            return;
+        }
+        const cfg = self.config;
+        const dim = cfg.embed_dim;
+        const mlp = cfg.mlp_dim;
+        const vocab = cfg.vocab_size;
+
+        try self.inflateParam(&self.w_out, dim, vocab);
+        for (self.layers) |*layer| {
+            try self.inflateParam(&layer.params[P.wq], dim, dim);
+            try self.inflateParam(&layer.params[P.wk], dim, dim);
+            try self.inflateParam(&layer.params[P.wv], dim, dim);
+            try self.inflateParam(&layer.params[P.wo], dim, dim);
+            try self.inflateParam(&layer.params[P.w1], dim, mlp);
+            try self.inflateParam(&layer.params[P.w2], mlp, dim);
+        }
+        self.inference_locked = false;
+        self.disableKvCache();
+    }
+
+    fn inflateParam(self: *LanguageModel, p: *Param, in_dim: usize, out_dim: usize) !void {
+        if (!p.data_freed) return;
+        const numel = in_dim * out_dim;
+        const data = try self.allocator.alloc(f64, numel);
+        @memset(data, 0.0);
+
+        if (p.packed_trit) |pt| {
+            const bs = pt.block_size;
+            const bpr = pt.blocks_per_row;
+            const bytes_per_block = (bs + 3) / 4;
+            for (0..pt.rows) |r| {
+                for (0..pt.cols) |c| {
+                    const block = c / bs;
+                    const block_idx = r * bpr + block;
+                    const scale = pt.scales[block_idx];
+                    const local = c % bs;
+                    const byte_i = block_idx * bytes_per_block + (local / 4);
+                    const shift: u3 = @intCast((local % 4) * 2);
+                    const code: u8 = (pt.data[byte_i] >> shift) & 3;
+                    data[r * pt.cols + c] = switch (code) {
+                        1 => @as(f64, scale),
+                        2 => -@as(f64, scale),
+                        else => 0.0,
+                    };
+                }
+            }
+        } else if (p.packed_bytes) |pb| {
+            var off: usize = 0;
+            switch (p.packed_kind) {
+                .ternary_single => {
+                    if (pb.len < 4) return error.InvalidFile;
+                    const scale: f64 = @floatCast(@as(f32, @bitCast(std.mem.readInt(u32, pb[0..4], .little))));
+                    const code_bytes = (numel + 3) / 4;
+                    if (pb.len < 4 + code_bytes) return error.InvalidFile;
+                    for (0..numel) |idx| {
+                        const byte = pb[4 + idx / 4];
+                        const code: u8 = (byte >> @intCast((idx % 4) * 2)) & 3;
+                        data[idx] = switch (code) {
+                            1 => scale,
+                            2 => -scale,
+                            else => 0.0,
+                        };
+                    }
+                },
+                .ternary_out => try readTernaryParamOut(pb, &off, data),
+                .octal_out => try readOctalParamOut(pb, &off, data),
+                .ternary_block => try readTernaryParamT2(pb, &off, data),
+                .none => return error.CannotInflate,
+            }
+        } else {
+            return error.CannotInflate;
+        }
+
+        // Free inference caches.
+        p.clearInferenceCaches(self.allocator);
+        if (p.ternary_i8) |t| { self.allocator.free(t); p.ternary_i8 = null; }
+        if (p.quant) |q| { self.allocator.free(q); p.quant = null; }
+        if (p.packed_trit) |*t| { t.deinit(self.allocator); p.packed_trit = null; }
+
+        if (p.data_owned and p.data.len > 0) self.allocator.free(p.data);
+        p.data = data;
+        p.data_owned = true;
+        p.data_freed = false;
+        p.packed_bytes = null;
+        p.packed_kind = .none;
+    }
+
     /// Enable a quantized KV cache for long-context inference.
     /// `mode` is .f16 or .int8; `capacity` is the max sequence length.
     pub fn enableKvCache(self: *LanguageModel, mode: KvQuant, capacity: usize) !void {
