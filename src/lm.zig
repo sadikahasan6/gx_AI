@@ -490,28 +490,25 @@ const ParamStorage = enum(u8) { f32_full = 0, ternary_out = 1, octal_out = 2 };
 
 const StorageSpec = struct { kind: ParamStorage, out_dim: usize };
 
-fn paramStorageForIndex(index: usize, cfg: Config) StorageSpec {
+fn paramStorageForIndex(index: usize, cfg: Config, mixed: bool) StorageSpec {
     // 0 tok_emb,1 pos_emb,2 lnf_gamma,3 lnf_beta,4 w_out,5 b_out, then per-layer 16
-    if (index == 4) return .{ .kind = .ternary_out, .out_dim = cfg.vocab_size };
+    if (index == 4) return .{
+        .kind = if (mixed) .octal_out else .ternary_out,
+        .out_dim = cfg.vocab_size,
+    };
     if (index < 6) return .{ .kind = .f32_full, .out_dim = 0 };
     const li = index - 6;
     const p = li % layer_param_count;
+    if (mixed) {
+        return switch (p) {
+            P.wq, P.wk, P.wv, P.wo => .{ .kind = .octal_out, .out_dim = cfg.embed_dim },
+            P.w1 => .{ .kind = .ternary_out, .out_dim = cfg.mlp_dim },
+            P.w2 => .{ .kind = .ternary_out, .out_dim = cfg.embed_dim },
+            else => .{ .kind = .f32_full, .out_dim = 0 },
+        };
+    }
     return switch (p) {
         P.wq, P.wk, P.wv, P.wo => .{ .kind = .ternary_out, .out_dim = cfg.embed_dim },
-        P.w1 => .{ .kind = .ternary_out, .out_dim = cfg.mlp_dim },
-        P.w2 => .{ .kind = .ternary_out, .out_dim = cfg.embed_dim },
-        else => .{ .kind = .f32_full, .out_dim = 0 },
-    };
-}
-
-fn paramStorageForMixedIndex(index: usize, cfg: Config) StorageSpec {
-    // Mixed: octal attention/output weights, trinary MLP weights, f32 rest.
-    if (index == 4) return .{ .kind = .octal_out, .out_dim = cfg.vocab_size };
-    if (index < 6) return .{ .kind = .f32_full, .out_dim = 0 };
-    const li = index - 6;
-    const p = li % layer_param_count;
-    return switch (p) {
-        P.wq, P.wk, P.wv, P.wo => .{ .kind = .octal_out, .out_dim = cfg.embed_dim },
         P.w1 => .{ .kind = .ternary_out, .out_dim = cfg.mlp_dim },
         P.w2 => .{ .kind = .ternary_out, .out_dim = cfg.embed_dim },
         else => .{ .kind = .f32_full, .out_dim = 0 },
@@ -696,8 +693,12 @@ pub const LanguageModel = struct {
     pub fn enableMixedInference(self: *LanguageModel) !void {
         const cfg = self.config;
         const dim = cfg.embed_dim;
+        // Clear any stale inference caches first so mode switches cannot reuse
+        // a cache from another quantization mode.
+        self.w_out.clearTernaryCache(self.allocator);
         try self.w_out.buildOct(self.allocator, dim, cfg.vocab_size);
         for (self.layers) |*layer| {
+            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
             try layer.params[P.wq].buildOct(self.allocator, dim, dim);
             try layer.params[P.wk].buildOct(self.allocator, dim, dim);
             try layer.params[P.wv].buildOct(self.allocator, dim, dim);
@@ -709,12 +710,9 @@ pub const LanguageModel = struct {
 
     /// Drop the mixed inference caches and return to the float path.
     pub fn disableMixedInference(self: *LanguageModel) void {
-        self.w_out.clearOct(self.allocator);
+        self.w_out.clearTernaryCache(self.allocator);
         for (self.layers) |*layer| {
-            for (&layer.params) |*p| {
-                p.clearOct(self.allocator);
-                p.clearTrit(self.allocator);
-            }
+            for (&layer.params) |*p| p.clearTernaryCache(self.allocator);
         }
     }
 
@@ -1383,7 +1381,7 @@ pub const LanguageModel = struct {
         for (params, 0..) |p, i| {
             const len = p.data.len;
             bytes_f32_arr[i] = 1.0 + @as(f64, @floatFromInt(len)) * 4.0;
-            const spec = paramStorageForIndex(i, self.config);
+            const spec = paramStorageForIndex(i, self.config, false);
             const out_dim: usize = if (spec.kind == .ternary_out) spec.out_dim else 1;
             if (out_dim > 1 and len % out_dim != 0) return error.InvalidFile;
             bytes_t_arr[i] = 1.0 + 4.0 + @as(f64, @floatFromInt(out_dim)) * 4.0 + @as(f64, @floatFromInt((len + 3) / 4));
@@ -1544,7 +1542,7 @@ pub const LanguageModel = struct {
                 try writer.writeByte(@backingInt(ParamStorage.f32_full));
                 try writeF32Param(writer, p.data);
             } else {
-                const spec = paramStorageForIndex(idx, self.config);
+                const spec = paramStorageForIndex(idx, self.config, false);
                 const out_dim: usize = if (spec.kind == .ternary_out) spec.out_dim else 1;
                 try writer.writeByte(@backingInt(ParamStorage.ternary_out));
                 try writeTernaryParamOut(self.allocator, writer, p.data, out_dim);
@@ -1595,7 +1593,7 @@ pub const LanguageModel = struct {
         defer arena_state.deinit();
         const params = try self.collectParamsConst(arena_state.allocator());
         for (params, 0..) |p, idx| {
-            const spec = if (mixed) paramStorageForMixedIndex(idx, self.config) else paramStorageForIndex(idx, self.config);
+            const spec = paramStorageForIndex(idx, self.config, mixed);
             try writer.writeByte(@backingInt(spec.kind));
             switch (spec.kind) {
                 .f32_full => try writeF32Param(writer, p.data),
@@ -3123,7 +3121,7 @@ test "mixed packed format round-trips and shrinks storage" {
     var expected: usize = save_header_len_t3;
     expected += params.len; // one kind byte per param
     for (params, 0..) |p, idx| {
-        const spec = paramStorageForMixedIndex(idx, cfg);
+        const spec = paramStorageForIndex(idx, cfg, true);
         switch (spec.kind) {
             .f32_full => expected += p.data.len * @sizeOf(f32),
             .ternary_out => expected += 4 + spec.out_dim * @sizeOf(f32) + (p.data.len * 2 + 7) / 8,

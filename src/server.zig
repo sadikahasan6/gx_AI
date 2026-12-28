@@ -474,28 +474,26 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         }
     }
     defer if (lm_backend) |*lm| lm.deinit();
-    if (lm_octal and !lm_float and !lm_trinary and !lm_mixed) {
-        if (lm_backend) |*lm| {
-            try lm.model.enableOctalInference();
-            std.debug.print("LM octal inference enabled for dense layers (8-level row-major int8 math).\n", .{});
-        } else {
-            std.debug.print("GX_LM_OCTAL/--lm-octal is set, but no LM is loaded.\n", .{});
-        }
-    }
-    if (lm_trinary and !lm_mixed) {
-        if (lm_backend) |*lm| {
-            try lm.model.enableTrinaryInference();
-            std.debug.print("LM trinary inference enabled for dense layers (bit-plane popcount math).\n", .{});
-        } else {
-            std.debug.print("GX_LM_TRINARY/--lm-trinary is set, but no LM is loaded.\n", .{});
-        }
-    }
     if (lm_mixed) {
         if (lm_backend) |*lm| {
             try lm.model.enableMixedInference();
             std.debug.print("LM mixed inference enabled for dense layers (octal attention/output, trinary MLP).\n", .{});
         } else {
             std.debug.print("GX_LM_MIXED/--lm-mixed is set, but no LM is loaded.\n", .{});
+        }
+    } else if (lm_trinary) {
+        if (lm_backend) |*lm| {
+            try lm.model.enableTrinaryInference();
+            std.debug.print("LM trinary inference enabled for dense layers (bit-plane popcount math).\n", .{});
+        } else {
+            std.debug.print("GX_LM_TRINARY/--lm-trinary is set, but no LM is loaded.\n", .{});
+        }
+    } else if (lm_octal and !lm_float) {
+        if (lm_backend) |*lm| {
+            try lm.model.enableOctalInference();
+            std.debug.print("LM octal inference enabled for dense layers (8-level row-major int8 math).\n", .{});
+        } else {
+            std.debug.print("GX_LM_OCTAL/--lm-octal is set, but no LM is loaded.\n", .{});
         }
     }
 

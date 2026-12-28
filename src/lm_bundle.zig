@@ -108,8 +108,9 @@ pub fn loadFromBytes(allocator: std.mem.Allocator, data: []const u8) !Loaded {
 test "packed mixed bundle enables mixed inference with finite logits" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
+    const lm = @import("lm.zig");
     var prng = std.Random.DefaultPrng.init(123);
-    const cfg = @import("lm.zig").Config{
+    const cfg = lm.Config{
         .vocab_size = 8,
         .context_len = 4,
         .embed_dim = 8,
@@ -117,7 +118,7 @@ test "packed mixed bundle enables mixed inference with finite logits" {
         .n_layers = 1,
         .mlp_dim = 16,
     };
-    var model = try @import("lm.zig").LanguageModel.init(allocator, cfg, prng.random());
+    var model = try lm.LanguageModel.init(allocator, cfg, prng.random());
     defer model.deinit();
 
     var tmp = std.testing.tmpDir(.{});
