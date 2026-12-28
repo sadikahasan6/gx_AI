@@ -1606,6 +1606,7 @@ pub const LanguageModel = struct {
     }
 
     pub fn saveTernaryToWriter(self: *const LanguageModel, writer: *std.Io.Writer) !void {
+        if (self.w_out.data.len == 0) return error.CannotSaveFreedModel;
         return self.savePackedToWriter(writer, false);
     }
 
@@ -1620,6 +1621,7 @@ pub const LanguageModel = struct {
     }
 
     pub fn saveMixedToWriter(self: *const LanguageModel, writer: *std.Io.Writer) !void {
+        if (self.w_out.data.len == 0) return error.CannotSaveFreedModel;
         return self.savePackedToWriter(writer, true);
     }
 
@@ -1669,6 +1671,7 @@ pub const LanguageModel = struct {
 
     /// Serialize model as compact GXLMv2 (f32 weights, optional f32 Adam state + step_count).
     pub fn saveToWriter(self: *const LanguageModel, writer: *std.Io.Writer, include_adam: bool) !void {
+        if (self.w_out.data.len == 0) return error.CannotSaveFreedModel;
         if (self.config.vocab_size > std.math.maxInt(u32) or
             self.config.context_len > std.math.maxInt(u32) or
             self.config.embed_dim > std.math.maxInt(u32) or
@@ -1934,9 +1937,9 @@ pub const LanguageModel = struct {
             const bk = layer.data(P.bk);
             const bv = layer.data(P.bv);
             if (!fusedQKVInt8(self.allocator, arena, layer, ln1, bq, bk, bv, q, k, v, t_count, dim)) {
-                linearForward(ln1, wq, bq, q, t_count, dim, dim, self.qatActive());
-                linearForward(ln1, wk, bk, k, t_count, dim, dim, self.qatActive());
-                linearForward(ln1, wv, bv, v, t_count, dim, dim, self.qatActive());
+                try linearForward(ln1, wq, bq, q, t_count, dim, dim, self.qatActive());
+                try linearForward(ln1, wk, bk, k, t_count, dim, dim, self.qatActive());
+                try linearForward(ln1, wv, bv, v, t_count, dim, dim, self.qatActive());
             }
 
             const attn_probs = try arena.alloc(f64, heads * t_count * t_count);
@@ -1977,7 +1980,7 @@ pub const LanguageModel = struct {
             }
 
             const attn_out = try arena.alloc(f64, t_count * dim);
-            linearForward(attn_ctx, layer.weight(P.wo), layer.data(P.bo), attn_out, t_count, dim, dim, self.qatActive());
+            try linearForward(attn_ctx, layer.weight(P.wo), layer.data(P.bo), attn_out, t_count, dim, dim, self.qatActive());
             const x1 = try arena.alloc(f64, t_count * dim);
             for (0..t_count * dim) |i| x1[i] = x[i] + attn_out[i];
 
@@ -1997,11 +2000,11 @@ pub const LanguageModel = struct {
 
             const mlp_pre = try arena.alloc(f64, t_count * mlp);
             const mlp_act = try arena.alloc(f64, t_count * mlp);
-            linearForward(ln2, layer.weight(P.w1), layer.data(P.b1), mlp_pre, t_count, dim, mlp, self.qatActive());
+            try linearForward(ln2, layer.weight(P.w1), layer.data(P.b1), mlp_pre, t_count, dim, mlp, self.qatActive());
             for (mlp_pre, 0..) |z, i| mlp_act[i] = if (z > 0.0) z else 0.0;
 
             const mlp_out = try arena.alloc(f64, t_count * dim);
-            linearForward(mlp_act, layer.weight(P.w2), layer.data(P.b2), mlp_out, t_count, mlp, dim, self.qatActive());
+            try linearForward(mlp_act, layer.weight(P.w2), layer.data(P.b2), mlp_out, t_count, mlp, dim, self.qatActive());
             const x2 = try arena.alloc(f64, t_count * dim);
             for (0..t_count * dim) |i| x2[i] = x1[i] + mlp_out[i];
 
@@ -2054,9 +2057,9 @@ pub const LanguageModel = struct {
         const logits = try arena.alloc(f64, logits_count * cfg.vocab_size);
         if (last_only) {
             const last_ln = lnf_out[(t_count - 1) * dim .. t_count * dim];
-            linearForward(last_ln, &self.w_out, self.b_out.data, logits, 1, dim, cfg.vocab_size, self.qatActive());
+            try linearForward(last_ln, &self.w_out, self.b_out.data, logits, 1, dim, cfg.vocab_size, self.qatActive());
         } else {
-            linearForward(lnf_out, &self.w_out, self.b_out.data, logits, t_count, dim, cfg.vocab_size, self.qatActive());
+            try linearForward(lnf_out, &self.w_out, self.b_out.data, logits, t_count, dim, cfg.vocab_size, self.qatActive());
         }
 
         return .{
@@ -2541,7 +2544,12 @@ fn linearForward(
     in_dim: usize,
     out_dim: usize,
     trinary_training: bool,
-) void {
+) !void {
+    // Guard: freed packed models must use their caches; reading empty data
+    // would crash or yield zeros.
+    if (w.data.len == 0 and w.trit == null and w.oct == null and w.bin == null and w.ternary_i8 == null) {
+        return error.MissingWeights;
+    }
     const total = tokens * out_dim;
     // Ternary path is per-output-row; parallelize when useful.
     if (train_threads > 1 and tokens >= 2 and total * in_dim >= parallel_work_threshold) {
@@ -3527,7 +3535,7 @@ test "linear forward falls back to float path when out_dim exceeds the int8 buff
         }
     }.get;
 
-    linearForward(x, &w, null, out, tokens, in_dim, out_dim, false);
+    try linearForward(x, &w, null, out, tokens, in_dim, out_dim, false);
     for (0..tokens) |t| {
         for (0..out_dim) |o| {
             try std.testing.expectApproxEqAbs(expectedAt(x, w_i8, t, o, out_dim, 0.75), out[t * out_dim + o], 1e-12);
@@ -3599,9 +3607,9 @@ test "fused QKV int8 matches separate linearForward" {
         defer allocator.free(ks);
         const vs = try allocator.alloc(f64, 4 * dim);
         defer allocator.free(vs);
-        linearForward(&x, wq, bq, qs, 4, dim, dim, false);
-        linearForward(&x, wk, bk, ks, 4, dim, dim, false);
-        linearForward(&x, wv, bv, vs, 4, dim, dim, false);
+        try linearForward(&x, wq, bq, qs, 4, dim, dim, false);
+        try linearForward(&x, wk, bk, ks, 4, dim, dim, false);
+        try linearForward(&x, wv, bv, vs, 4, dim, dim, false);
 
         for (qf, qs) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-9);
         for (kf, ks) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-9);
