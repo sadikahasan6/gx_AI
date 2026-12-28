@@ -7,10 +7,16 @@ const magic = "GXLM_BND1";
 pub const Loaded = struct {
     model: LanguageModel,
     tok: ?BpeTokenizer = null,
+    // Read-only memory mapping of the source bundle file. Kept alive for the
+    // lifetime of Loaded so weights can page from disk on demand. Null when the
+    // bundle was loaded from an in-memory slice.
+    mmap_data: ?[]align(std.heap.page_size_min) const u8 = null,
 
     pub fn deinit(self: *Loaded) void {
         self.model.deinit();
         if (self.tok) |*t| t.deinit();
+        if (self.mmap_data) |m| std.posix.munmap(m);
+        self.mmap_data = null;
     }
 };
 
@@ -81,9 +87,22 @@ fn saveWithOptions(
 }
 
 pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Loaded {
-    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024 * 1024));
-    defer allocator.free(data);
-    return loadFromBytes(allocator, data);
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.size == 0) return error.InvalidBundle;
+    const mapped = try std.posix.mmap(
+        null,
+        @intCast(stat.size),
+        .{ .READ = true },
+        .{ .TYPE = .SHARED },
+        file.handle,
+        0,
+    );
+    errdefer std.posix.munmap(mapped);
+    var loaded = try loadFromBytes(allocator, mapped);
+    loaded.mmap_data = mapped;
+    return loaded;
 }
 
 pub fn loadFromBytes(allocator: std.mem.Allocator, data: []const u8) !Loaded {
