@@ -23,7 +23,7 @@ pub const Config = struct {
     n_heads: usize = 4,
     n_layers: usize = 2,
     mlp_dim: usize = 64,
-    learning_rate: f64 = 0.01,
+    learning_rate: f64 = 0.003,
     beta1: f64 = 0.9,
     beta2: f64 = 0.999,
     eps: f64 = 1e-8,
@@ -677,6 +677,8 @@ const save_header_len_v1 = save_tag_v1.len + 6 * @sizeOf(u32);
 const save_tag_v2 = "GXLMv2\x00\x00";
 const save_header_len_v2 = save_tag_v2.len + 8 * @sizeOf(u32);
 const flag_has_adam: u32 = 1;
+// Optional trailing f64 learning rate (written for checkpoints with Adam state).
+const flag_has_lr: u32 = 2;
 // Ternary (1.58-bit) packed weights: {-1,0,+1} per weight + f32 scale per param.
 // Much smaller than f32; loads back into f64 for the existing engine.
 const save_tag_t1 = "GXLMt1\x00\x00";
@@ -2128,7 +2130,8 @@ pub const LanguageModel = struct {
         std.mem.writeInt(u32, header[28..32], @intCast(self.config.mlp_dim), .little);
         const step_u32: u32 = std.math.cast(u32, self.step_count) orelse std.math.maxInt(u32);
         std.mem.writeInt(u32, header[32..36], step_u32, .little);
-        std.mem.writeInt(u32, header[36..40], if (include_adam) flag_has_adam else 0, .little);
+        const flags: u32 = (if (include_adam) flag_has_adam else 0) | (if (include_adam) flag_has_lr else 0);
+        std.mem.writeInt(u32, header[36..40], flags, .little);
         try writer.writeAll(&header);
 
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
@@ -2142,6 +2145,9 @@ pub const LanguageModel = struct {
                 for (p.m) |value| try writeF32(writer, @floatCast(value));
                 for (p.v) |value| try writeF32(writer, @floatCast(value));
             }
+            // Persist the current learning rate so resumed runs continue from it
+            // instead of jumping back to a fresh base rate.
+            try writeF64(writer, self.config.learning_rate);
         }
     }
 
@@ -2231,6 +2237,7 @@ pub const LanguageModel = struct {
         const step_count: usize = if (is_v2 or is_t1 or is_t2 or is_t3) std.mem.readInt(u32, data[32..36], .little) else 0;
         const flags: u32 = if (is_v2) std.mem.readInt(u32, data[36..40], .little) else 0;
         const has_adam = is_v2 and (flags & flag_has_adam) != 0;
+        const has_lr = is_v2 and (flags & flag_has_lr) != 0;
 
         var prng = std.Random.DefaultPrng.init(0);
         var model = try LanguageModel.init(allocator, cfg, prng.random());
@@ -2284,7 +2291,9 @@ pub const LanguageModel = struct {
             const mult: usize = if (has_adam) 3 else 1;
             const total_values = std.math.mul(usize, value_count, mult) catch return error.InvalidFile;
             const value_bytes = std.math.mul(usize, total_values, scalar_size) catch return error.InvalidFile;
-            const expected_len = std.math.add(usize, header_len, value_bytes) catch return error.InvalidFile;
+            const lr_bytes: usize = if (has_lr) @sizeOf(f64) else 0;
+            const payload_bytes = std.math.add(usize, value_bytes, lr_bytes) catch return error.InvalidFile;
+            const expected_len = std.math.add(usize, header_len, payload_bytes) catch return error.InvalidFile;
             if (data.len != expected_len) return error.InvalidFile;
             if (is_v2) {
                 for (params) |p| {
@@ -2296,6 +2305,7 @@ pub const LanguageModel = struct {
                         for (p.v) |*value| value.* = readF32(data, &offset);
                     }
                 }
+                if (has_lr) model.config.learning_rate = readF64(data, &offset);
             } else {
                 // V1 stores raw f64 weights. When a backing buffer is provided
                 // and aligned, point params directly into it (zero-copy, read-only).
@@ -2888,6 +2898,18 @@ fn readF32(data: []const u8, offset: *usize) f64 {
     offset.* += @sizeOf(f32);
     const v: f32 = @bitCast(bits);
     return @floatCast(v);
+}
+
+fn writeF64(writer: *std.Io.Writer, value: f64) !void {
+    var bytes: [@sizeOf(f64)]u8 = undefined;
+    std.mem.writeInt(u64, &bytes, @bitCast(value), .little);
+    try writer.writeAll(&bytes);
+}
+
+fn readF64(data: []const u8, offset: *usize) f64 {
+    const bits = std.mem.readInt(u64, data[offset.*..][0..@sizeOf(f64)], .little);
+    offset.* += @sizeOf(f64);
+    return @bitCast(bits);
 }
 
 fn sampleToken(logits: []const f64, temperature: f64, rng: std.Random) u16 {
@@ -3842,16 +3864,18 @@ test "save and load language model" {
     defer allocator.free(after);
     for (before, after) |b, a| try std.testing.expectApproxEqAbs(b, a, 1e-5);
 
-    // Compact GXLMv2 checkpoint preserves step_count and Adam state.
+    // Compact GXLMv2 checkpoint preserves step_count, Adam state, and learning rate.
     const seq = [_]u16{ 1, 2, 3 };
     const tgt = [_]u16{ 2, 3, 4 };
     _ = try model.trainStep(&seq, &tgt);
+    model.config.learning_rate = 0.0007;
     const cp_path = try std.fmt.allocPrint(allocator, "{s}/ckpt.bin", .{dir_buffer[0..dir_len]});
     defer allocator.free(cp_path);
     try model.saveCheckpoint(io, cp_path);
     var loaded_cp = try LanguageModel.load(allocator, io, cp_path);
     defer loaded_cp.deinit();
     try std.testing.expectEqual(model.step_count, loaded_cp.step_count);
+    try std.testing.expectApproxEqAbs(0.0007, loaded_cp.config.learning_rate, 1e-12);
     try std.testing.expectApproxEqAbs(model.tok_emb.m[0], loaded_cp.tok_emb.m[0], 1e-6);
 
     // Bad files must fail cleanly.

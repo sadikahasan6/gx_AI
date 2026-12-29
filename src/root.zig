@@ -30,6 +30,7 @@ test {
     _ = @import("gx_bundle.zig");
     _ = @import("lm_bundle.zig");
     _ = @import("lm.zig");
+    _ = @import("lm_cmd.zig");
     _ = @import("init_cmd.zig");
     _ = @import("skills.zig");
     _ = @import("docs.zig");
