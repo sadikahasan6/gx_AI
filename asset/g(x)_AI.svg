@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="G(x) AI">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="G(x) AI">
   <title>G(x) AI</title>
-  <path d="M187.4 68.6 A84 84 0 1 0 212 128 L150 128" fill="none" stroke="#09090b" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect width="32" height="32" rx="9" fill="#18181b"/>
+  <path d="M20.55 10.95A6.8 6.8 0 1 0 22.8 16H15.8" fill="none" stroke="#fafafa" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

@@ -662,6 +662,14 @@ fn profileNamePathAlloc(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/profile_name.txt", .{dir});
 }
 
+fn profileMemoryPathAlloc(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/profile_memory.txt", .{dir});
+}
+
+fn profileTopicPathAlloc(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/profile_topic.txt", .{dir});
+}
+
 fn saveUserName(io: std.Io, history_path: ?[]const u8, name: []const u8) void {
     const dir = historyDir(history_path);
     var buf: [256]u8 = undefined;
@@ -678,19 +686,367 @@ fn loadUserName(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const
     return name;
 }
 
+const max_memory_items: usize = 64;
+const max_memory_line_len: usize = 240;
+
+fn normalizeMemoryLine(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, " \t\r\n");
+}
+
+fn loadMemoryLines(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8) ![][]const u8 {
+    const dir = historyDir(history_path);
+    const path = try profileMemoryPathAlloc(allocator, dir);
+    defer allocator.free(path);
+    const data = readFileMaybe(allocator, io, path) orelse return try allocator.alloc([]const u8, 0);
+    defer allocator.free(data);
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const t = normalizeMemoryLine(line);
+        if (t.len == 0) continue;
+        try out.append(allocator, try allocator.dupe(u8, t));
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn saveMemoryLines(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, lines: []const []const u8) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    const start: usize = if (lines.len > max_memory_items) lines.len - max_memory_items else 0;
+    for (lines[start..]) |line| {
+        const t = normalizeMemoryLine(line);
+        if (t.len == 0) continue;
+        try out.appendSlice(allocator, t);
+        try out.append(allocator, '\n');
+    }
+    const dir = historyDir(history_path);
+    const path = try profileMemoryPathAlloc(allocator, dir);
+    defer allocator.free(path);
+    try writeFile(io, dir, path, out.items);
+}
+
+fn memoryLineEq(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(normalizeMemoryLine(a), normalizeMemoryLine(b));
+}
+
+fn rememberMemoryLine(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, fact: []const u8) !bool {
+    const t = normalizeMemoryLine(fact);
+    if (t.len == 0 or t.len > max_memory_line_len) return false;
+    const lines = try loadMemoryLines(allocator, io, history_path);
+    var out: std.ArrayList([]const u8) = .empty;
+    var replaced = false;
+    for (lines) |line| {
+        if (memoryLineEq(line, t)) {
+            if (!replaced) {
+                try out.append(allocator, t);
+                replaced = true;
+            }
+            continue;
+        }
+        try out.append(allocator, line);
+    }
+    if (!replaced) try out.append(allocator, t);
+    try saveMemoryLines(allocator, io, history_path, out.items);
+    return true;
+}
+
+fn clearMemory(io: std.Io, history_path: ?[]const u8, clear_name: bool) void {
+    const dir = historyDir(history_path);
+    var buf: [256]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}/profile_memory.txt", .{dir}) catch return;
+    std.Io.Dir.cwd().deleteFile(io, path) catch {
+        writeFile(io, dir, path, "") catch {};
+    };
+    if (clear_name) {
+        const name_path = std.fmt.bufPrint(&buf, "{s}/profile_name.txt", .{dir}) catch return;
+        std.Io.Dir.cwd().deleteFile(io, name_path) catch {};
+        const topic_path = std.fmt.bufPrint(&buf, "{s}/profile_topic.txt", .{dir}) catch return;
+        std.Io.Dir.cwd().deleteFile(io, topic_path) catch {};
+    }
+}
+
+fn saveTopic(io: std.Io, history_path: ?[]const u8, topic: []const u8) void {
+    const t = std.mem.trim(u8, topic, " \t\r\n.!?,");
+    if (t.len == 0 or t.len > 80) return;
+    const dir = historyDir(history_path);
+    var buf: [256]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}/profile_topic.txt", .{dir}) catch return;
+    writeFile(io, dir, path, t) catch {};
+}
+
+fn loadTopic(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8) ?[]const u8 {
+    const dir = historyDir(history_path);
+    const path = profileTopicPathAlloc(allocator, dir) catch return null;
+    defer allocator.free(path);
+    const data = readFileMaybe(allocator, io, path) orelse return null;
+    const t = std.mem.trim(u8, data, " \t\r\n");
+    if (t.len == 0) return null;
+    return t;
+}
+
+fn isPronounFollowUp(text: []const u8) bool {
+    const cues = [_][]const u8{
+        " she ", " her ", " hers ", " he ", " him ", " his ", " they ", " them ", " their ",
+        " it ", " its ", " that person", " that guy", " that woman", " that man",
+        " the killer", " the murderer", " this person", " that happened", " happened to",
+    };
+    // pad for simple matching
+    var buf: [512]u8 = undefined;
+    if (text.len + 2 > buf.len) return false;
+    buf[0] = ' ';
+    @memcpy(buf[1 .. 1 + text.len], text);
+    buf[1 + text.len] = ' ';
+    const padded = buf[0 .. text.len + 2];
+    // lowercase copy
+    var lower: [512]u8 = undefined;
+    for (padded, 0..) |c, i| lower[i] = std.ascii.toLower(c);
+    const lp = lower[0..padded.len];
+    for (cues) |cue| {
+        if (std.mem.indexOf(u8, lp, cue) != null) return true;
+    }
+    // starts with pronoun
+    const starts = [_][]const u8{ "she ", "he ", "they ", "her ", "his ", "their ", "it ", "did she", "did he", "did they", "is she", "is he", "was she", "was he", "why did she", "why did he", "how did she", "how did he", "how did that", "why did that", "how that", "why that", "what if she", "what if he", "what if they" };
+    for (starts) |pfx| {
+        if (std.ascii.startsWithIgnoreCase(text, pfx)) return true;
+    }
+    return false;
+}
+
+fn extractTopic(text: []const u8) ?[]const u8 {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    const prefixes = [_][]const u8{
+        "tell me about ",
+        "who is ",
+        "who was ",
+        "what happened to ",
+        "do you know ",
+        "do you know about ",
+    };
+    for (prefixes) |pfx| {
+        if (t.len > pfx.len and std.ascii.eqlIgnoreCase(t[0..pfx.len], pfx)) {
+            const rest = std.mem.trim(u8, t[pfx.len..], " \t\r\n.!?");
+            if (rest.len >= 2 and rest.len <= 80) return rest;
+        }
+    }
+    // "Dyana was beautiful..." / "Princess Diana died..." take first capitalized
+    // subject phrase before a linking/action verb.
+    const seps = [_][]const u8{ " was ", " is ", " were ", " had ", " died", " got " };
+    for (seps) |sep| {
+        if (indexOfIgnoreCaseLocal(t, sep)) |idx| {
+            if (idx >= 2 and idx <= 60) {
+                const subj = std.mem.trim(u8, t[0..idx], " \t\r\n,");
+                if (subj.len < 2) continue;
+                if (!std.ascii.isUpper(subj[0])) continue;
+                // Avoid generic sentence starters.
+                if (std.ascii.eqlIgnoreCase(subj, "I") or std.ascii.eqlIgnoreCase(subj, "My") or std.ascii.eqlIgnoreCase(subj, "The") or std.ascii.eqlIgnoreCase(subj, "This") or std.ascii.eqlIgnoreCase(subj, "That") or std.ascii.eqlIgnoreCase(subj, "It") or std.ascii.eqlIgnoreCase(subj, "There")) continue;
+                return subj;
+            }
+        }
+    }
+    return null;
+}
+
+fn rewriteFollowUp(allocator: std.mem.Allocator, question: []const u8, topic: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "About {s}: {s}", .{ topic, question });
+}
+
+fn isMemoryListQuestion(text: []const u8) bool {
+    const t = std.mem.trim(u8, text, " \t\r\n.!?");
+    const patterns = [_][]const u8{
+        "what do you remember",
+        "what do you remember about me",
+        "what did i tell you to remember",
+        "show memory",
+        "show memories",
+        "list memory",
+        "list memories",
+    };
+    for (patterns) |p| {
+        if (std.ascii.eqlIgnoreCase(t, p)) return true;
+    }
+    return false;
+}
+
+fn isMemoryClearRequest(text: []const u8) bool {
+    const t = std.mem.trim(u8, text, " \t\r\n.!?");
+    const patterns = [_][]const u8{
+        "forget memory",
+        "forget memories",
+        "clear memory",
+        "clear memories",
+        "forget everything you remember",
+    };
+    for (patterns) |p| {
+        if (std.ascii.eqlIgnoreCase(t, p)) return true;
+    }
+    return false;
+}
+
+fn extractRememberFact(text: []const u8) ?[]const u8 {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    const markers = [_][]const u8{ "remember that ", "remember this: ", "remember: ", "remember " };
+    for (markers) |m| {
+        if (t.len <= m.len) continue;
+        if (!std.ascii.eqlIgnoreCase(t[0..m.len], m)) continue;
+        const fact = std.mem.trim(u8, t[m.len..], " \t\r\n.!?");
+        if (fact.len < 2 or fact.len > max_memory_line_len) return null;
+        // Avoid capturing generic command-like phrases.
+        if (std.ascii.eqlIgnoreCase(fact, "my name") or std.ascii.eqlIgnoreCase(fact, "that")) return null;
+        return fact;
+    }
+    return null;
+}
+
+fn extractPersonalFact(text: []const u8) ?[]const u8 {
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    // Keep this conservative: short declarative "my ... is ..." / "i ...".
+    if (t.len == 0 or t.len > max_memory_line_len) return null;
+    if (std.mem.indexOfScalar(u8, t, '?') != null) return null;
+    const lower_prefixes = [_][]const u8{
+        "my favorite ",
+        "my favourite ",
+        "my birthday is ",
+        "my age is ",
+        "i live in ",
+        "i am from ",
+        "i work as ",
+        "i work at ",
+        "i study ",
+    };
+    for (lower_prefixes) |p| {
+        if (t.len > p.len and std.ascii.eqlIgnoreCase(t[0..p.len], p)) {
+            return std.mem.trim(u8, t, " \t\r\n.!?");
+        }
+    }
+    // Generic "my X is Y" but avoid "my name is ..." (handled separately).
+    if (std.ascii.startsWithIgnoreCase(t, "my ") and indexOfIgnoreCaseLocal(t, " is ") != null) {
+        if (std.ascii.startsWithIgnoreCase(t, "my name is ")) return null;
+        return std.mem.trim(u8, t, " \t\r\n.!?");
+    }
+    return null;
+}
+
+fn tokenOverlapScore(query: []const u8, line: []const u8) usize {
+    var score: usize = 0;
+    var it = std.mem.tokenizeAny(u8, query, " \t\r\n.,!?;:\"'()[]{}<>");
+    while (it.next()) |tok| {
+        if (tok.len < 3) continue;
+        if (isKeyStopWord(tok)) continue;
+        if (containsIgnoreCase(line, tok)) score += 1;
+    }
+    return score;
+}
+
+fn indexOfIgnoreCaseLocal(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (haystack.len < needle.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    return indexOfIgnoreCaseLocal(haystack, needle) != null;
+}
+
+fn isPersonalRecallQuestion(question: []const u8) bool {
+    const cues = [_][]const u8{
+        "my ", " i ", " me ", "mine", "remember", "did i", "do i", "what was", "what is my", "who am i",
+    };
+    // pad with spaces for simple contains checks
+    return blk: {
+        for (cues) |cue| {
+            if (containsIgnoreCase(question, cue)) break :blk true;
+        }
+        break :blk false;
+    };
+}
+
+fn recallMemory(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, question: []const u8) !?[]const u8 {
+    const lines = try loadMemoryLines(allocator, io, history_path);
+    if (lines.len == 0) return null;
+    const personal = isPersonalRecallQuestion(question);
+    var best: ?[]const u8 = null;
+    var best_score: usize = 0;
+    for (lines) |line| {
+        const score = tokenOverlapScore(question, line);
+        if (score > best_score) {
+            best_score = score;
+            best = line;
+        }
+    }
+    if (best == null) return null;
+    const min_score: usize = if (personal) 1 else 2;
+    if (best_score < min_score) return null;
+    // For non-personal questions require stronger overlap to avoid hijacking QA.
+    if (!personal and best_score < 3) return null;
+    return try std.fmt.allocPrint(allocator, "From what you told me: {s}.", .{best.?});
+}
+
 /// Deterministic answers that make gx_ai feel smarter without the LM:
 /// remembering the user's name and solving simple arithmetic.
 fn handleSkill(arena: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, question: []const u8) !?[]const u8 {
-    if (skills.extractName(question)) |name| {
-        saveUserName(io, history_path, name);
-        return try std.fmt.allocPrint(arena, "Got it, {s}. I will remember your name.", .{name});
+    const extracted_name = skills.extractName(question);
+    if (extracted_name) |name| saveUserName(io, history_path, name);
+
+    if (isMemoryClearRequest(question)) {
+        const clear_name = containsIgnoreCase(question, "everything") or containsIgnoreCase(question, "all");
+        clearMemory(io, history_path, clear_name);
+        return try arena.dupe(u8, if (clear_name) "Cleared saved memory and profile." else "Cleared saved memory.");
     }
+
+    if (extractRememberFact(question)) |fact| {
+        _ = try rememberMemoryLine(arena, io, history_path, fact);
+        if (extracted_name) |name| {
+            return try std.fmt.allocPrint(arena, "Got it, {s}. I will remember: {s}.", .{ name, fact });
+        }
+        return try std.fmt.allocPrint(arena, "Got it. I will remember: {s}.", .{fact});
+    }
+
     if (skills.isNameQuestion(question)) {
+        if (extracted_name) |name| {
+            return try std.fmt.allocPrint(arena, "Your name is {s}.", .{name});
+        }
         if (loadUserName(arena, io, history_path)) |name| {
             return try std.fmt.allocPrint(arena, "Your name is {s}.", .{name});
         }
         return try arena.dupe(u8, "I don't know your name yet. Say \"my name is ...\" and I will remember it.");
     }
+
+    if (isMemoryListQuestion(question)) {
+        const lines = try loadMemoryLines(arena, io, history_path);
+        if (lines.len == 0) return try arena.dupe(u8, "I don't have any saved memories yet. Say \"remember ...\" and I will store it.");
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, "I remember:\n");
+        const start: usize = if (lines.len > 10) lines.len - 10 else 0;
+        for (lines[start..], 0..) |line, i| {
+            if (i != 0) try out.appendSlice(arena, "\n");
+            try out.appendSlice(arena, "- ");
+            try out.appendSlice(arena, line);
+        }
+        return try out.toOwnedSlice(arena);
+    }
+
+    if (extracted_name) |name| {
+        // Also store as memory note for general recall.
+        const note = try std.fmt.allocPrint(arena, "user's name is {s}", .{name});
+        _ = rememberMemoryLine(arena, io, history_path, note) catch false;
+        return try std.fmt.allocPrint(arena, "Got it, {s}. I will remember your name.", .{name});
+    }
+
+    if (extractPersonalFact(question)) |fact| {
+        _ = try rememberMemoryLine(arena, io, history_path, fact);
+        return try std.fmt.allocPrint(arena, "Got it. I will remember: {s}.", .{fact});
+    }
+
+    // Recall from saved memory for explicit questions.
+    const trimmed_q = std.mem.trim(u8, question, " \t\r\n");
+    if (trimmed_q.len > 0 and std.mem.indexOfScalar(u8, trimmed_q, '?') != null) {
+        if (try recallMemory(arena, io, history_path, trimmed_q)) |answer| return answer;
+    }
+
     if (try skills.arithmeticAnswer(arena, question)) |result| return result;
     if (try skills.answer(arena, io, question)) |result| return result;
     return null;
@@ -1005,17 +1361,33 @@ fn deleteHistoryMessage(state: *const ServerState, io: std.Io, index: usize) boo
 /// Append the user's name and recent web chat lines to an LM prompt.
 fn appendHistoryContext(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, out: *std.ArrayList(u8)) !void {
     if (loadUserName(allocator, io, history_path)) |name| {
-        try out.appendSlice(allocator, "The user's name is ");
+        try out.appendSlice(allocator, "User name: ");
         try out.appendSlice(allocator, name);
         try out.appendSlice(allocator, ".\n");
+    }
+    if (loadMemoryLines(allocator, io, history_path) catch null) |mem_lines| {
+        if (mem_lines.len > 0) {
+            try out.appendSlice(allocator, "Remembered facts:\n");
+            const start: usize = if (mem_lines.len > 6) mem_lines.len - 6 else 0;
+            for (mem_lines[start..]) |line| {
+                try out.appendSlice(allocator, "- ");
+                const clipped = if (line.len > 120) line[0..120] else line;
+                try out.appendSlice(allocator, clipped);
+                if (line.len > 120) try out.appendSlice(allocator, "...");
+                try out.appendSlice(allocator, "\n");
+            }
+        }
     }
     const dir = historyDir(history_path);
     const id = currentSessionId(allocator, io, dir) catch return error.HistoryUnavailable;
     const msgs = loadHistoryById(allocator, io, dir, id) catch return error.HistoryUnavailable;
-    const start_idx: usize = if (msgs.len > 6) msgs.len - 6 else 0;
+    const max_msgs: usize = 12;
+    const start_idx: usize = if (msgs.len > max_msgs) msgs.len - max_msgs else 0;
     for (msgs[start_idx..]) |m| {
         try out.appendSlice(allocator, if (std.mem.eql(u8, m.role, "user")) "User: " else "Assistant: ");
-        try out.appendSlice(allocator, m.content);
+        const content = if (m.content.len > 320) m.content[0..320] else m.content;
+        try out.appendSlice(allocator, content);
+        if (m.content.len > 320) try out.appendSlice(allocator, "...");
         try out.appendSlice(allocator, "\n");
     }
 }
@@ -1496,6 +1868,16 @@ fn handleRequest(
         // asks for the server model name, so a custom model cannot leak through it.
         const cache_ok = std.mem.eql(u8, chat.model, model_name);
 
+        // Track conversation topic for follow-up questions ("she/he/they...").
+        if (extractTopic(chat.question)) |topic| saveTopic(io, state.history_path, topic);
+        const topic = loadTopic(arena, io, state.history_path);
+        const lookup_question = if (topic) |t| blk: {
+            if (isPronounFollowUp(chat.question) and !containsIgnoreCase(chat.question, t)) {
+                break :blk rewriteFollowUp(arena, chat.question, t) catch chat.question;
+            }
+            break :blk chat.question;
+        } else chat.question;
+
         // Fast path: deterministic skills (name memory, arithmetic) need no retrieval/LM.
         const skill_answer = handleSkill(arena, io, state.history_path, chat.question) catch null;
         if (skill_answer) |a| {
@@ -1508,9 +1890,9 @@ fn handleRequest(
             return;
         } else {
             // Single retrieval pass (classifier + lexical) for LM grounding.
-            const retrieved = state.answerer.retrieve(arena, chat.question, state.top_k) catch null;
+            const retrieved = state.answerer.retrieve(arena, lookup_question, state.top_k) catch null;
             defer if (retrieved) |r| arena.free(r);
-            const qa_fact = try state.answerer.tryFact(arena, chat.question);
+            const qa_fact = try state.answerer.tryFact(arena, lookup_question);
             if (qa_fact) |fact| {
                 answer = fact.a;
                 // The exact QA answer is the fast path. When an LM is loaded and
@@ -1519,7 +1901,7 @@ fn handleRequest(
                 // or when the LM fails or returns empty text.
                 if (state.lm) |lm| {
                     if (qa_rephrase) {
-                        if (generateRephrase(io, arena, state, lm, from_ui, chat.question, fact)) |reply| {
+                        if (generateRephrase(io, arena, state, lm, from_ui, lookup_question, fact)) |reply| {
                             if (rephraseGrounded(reply.text, fact)) {
                                 answer = reply.text;
                                 lm_new_tokens = reply.new_tokens;
@@ -1573,7 +1955,7 @@ fn handleRequest(
                         try facts_ctx.appendSlice(arena, hit.chunk.text);
                         try facts_ctx.appendSlice(arena, "\n");
                     }
-                    if (generateGrounded(io, arena, state, lm, from_ui, chat.question, facts_ctx.items)) |reply| {
+                    if (generateGrounded(io, arena, state, lm, from_ui, lookup_question, facts_ctx.items)) |reply| {
                         answer = reply.text;
                         lm_new_tokens = reply.new_tokens;
                         used_lm = true;
@@ -1596,7 +1978,7 @@ fn handleRequest(
             }
         }
         const answer_ns = started.raw.untilNow(io, .awake).toNanoseconds();
-        const prompt_tokens = if (used_lm) (if (state.lm) |lm| try lm.countTokens(arena, chat.question) else chat.question.len) else chat.question.len;
+        const prompt_tokens = if (used_lm) (if (state.lm) |lm| try lm.countTokens(arena, lookup_question) else lookup_question.len) else chat.question.len;
         const completion_tokens = if (used_lm) lm_new_tokens else answer.len;
         const model_label = if (used_lm) "gx_ai-lm" else if (std.mem.eql(u8, chat.model, model_name)) state.model_name else chat.model;
         if (from_ui) appendHistory(state, io, chat.question, answer);
@@ -2000,67 +2382,66 @@ const chat_page =
     \\  :root {
     \\    --bg: #ffffff;
     \\    --surface: #ffffff;
-    \\    --surface-subtle: #f4f4f5;
-    \\    --side: #fafafa;
-    \\    --text: #09090b;
+    \\    --surface-subtle: #f7f7f8;
+    \\    --side: #f7f7f8;
+    \\    --text: #18181b;
     \\    --text-secondary: #3f3f46;
     \\    --muted: #71717a;
     \\    --line: #e4e4e7;
     \\    --line-strong: #d4d4d8;
-    \\    --hover: #f4f4f5;
-    \\    --active: #ececef;
-    \\    --user-bubble: #f4f4f5;
-    \\    --code-bg: #f4f4f5;
-    \\    --code-head: #ececef;
-    \\    --accent: #18181b;
-    \\    --accent-fg: #fafafa;
-    \\    --accent-hover: #27272a;
+    \\    --hover: #f0f0f2;
+    \\    --active: #e8e8ec;
+    \\    --user-bubble: #f1f1f3;
+    \\    --code-bg: #f7f7f8;
+    \\    --code-head: #efeff1;
+    \\    --accent: #2563eb;
+    \\    --accent-hover: #1d4ed8;
+    \\    --accent-fg: #ffffff;
+    \\    --accent-text: #2563eb;
+    \\    --accent-soft: rgba(37, 99, 235, 0.10);
+    \\    --focus: rgba(37, 99, 235, 0.35);
     \\    --ok: #16a34a;
     \\    --danger: #dc2626;
     \\    --danger-bg: rgba(220, 38, 38, 0.08);
-    \\    --focus: rgba(24, 24, 27, 0.25);
     \\    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
-    \\    --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.06);
-    \\    --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.14);
-    \\    --r-sm: 6px;
-    \\    --r-md: 10px;
-    \\    --r-lg: 14px;
-    \\    --r-xl: 18px;
+    \\    --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.14);
+    \\    --r-sm: 5px;
+    \\    --r-md: 8px;
+    \\    --r-lg: 10px;
+    \\    --r-xl: 14px;
     \\    --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     \\    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     \\    --ease: cubic-bezier(0.2, 0, 0, 1);
-    \\    --sidebar-w: 264px;
+    \\    --sidebar-w: 260px;
     \\  }
     \\  html.dark {
-    \\    --bg: #0f0f11;
+    \\    --bg: #111113;
     \\    --surface: #18181b;
-    \\    --surface-subtle: #202024;
-    \\    --side: #131316;
-    \\    --text: #fafafa;
+    \\    --surface-subtle: #1d1d20;
+    \\    --side: #0e0e10;
+    \\    --text: #f4f4f5;
     \\    --text-secondary: #d4d4d8;
-    \\    --muted: #a1a1aa;
+    \\    --muted: #9a9aa5;
     \\    --line: #27272a;
     \\    --line-strong: #3f3f46;
-    \\    --hover: #1f1f23;
-    \\    --active: #27272a;
-    \\    --user-bubble: #232327;
-    \\    --code-bg: #16161a;
-    \\    --code-head: #1f1f24;
-    \\    --accent: #fafafa;
-    \\    --accent-fg: #09090b;
-    \\    --accent-hover: #e4e4e7;
-    \\    --ok: #22c55e;
-    \\    --danger: #f87171;
-    \\    --danger-bg: rgba(248, 113, 113, 0.12);
-    \\    --focus: rgba(250, 250, 250, 0.25);
-    \\    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
-    \\    --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.4);
-    \\    --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.6);
+    \\    --hover: #202024;
+    \\    --active: #29292e;
+    \\    --user-bubble: #26262a;
+    \\    --code-bg: #17171a;
+    \\    --code-head: #202024;
+    \\    --accent: #3b82f6;
+    \\    --accent-hover: #2563eb;
+    \\    --accent-fg: #ffffff;
+    \\    --accent-text: #60a5fa;
+    \\    --accent-soft: rgba(96, 165, 250, 0.14);
+    \\    --focus: rgba(96, 165, 250, 0.40);
+    \\    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+    \\    --shadow-lg: 0 20px 56px rgba(0, 0, 0, 0.55);
     \\  }
     \\  *, *::before, *::after { box-sizing: border-box; }
     \\  html, body { height: 100%; margin: 0; }
     \\  body {
-    \\    font: 14.5px/1.6 var(--font-sans);
+    \\    font: 14px/1.6 var(--font-sans);
     \\    background: var(--bg);
     \\    color: var(--text);
     \\    -webkit-font-smoothing: antialiased;
@@ -2068,6 +2449,7 @@ const chat_page =
     \\  }
     \\  button, input, textarea { font: inherit; color: inherit; }
     \\  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    \\  ::selection { background: var(--accent-soft); color: var(--text); }
     \\  ::-webkit-scrollbar { width: 8px; height: 8px; }
     \\  ::-webkit-scrollbar-track { background: transparent; }
     \\  ::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
@@ -2088,41 +2470,40 @@ const chat_page =
     \\    transition: margin-left 180ms var(--ease);
     \\  }
     \\  .app.sidebar-collapsed .sidebar { margin-left: calc(var(--sidebar-w) * -1); }
-    \\  .side-top { height: 52px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
+    \\  .side-top { height: 48px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
     \\  .side-brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; letter-spacing: -0.01em; color: var(--text); }
-    \\  .logo-img { height: 24px; width: auto; display: block; }
+    \\  .logo-img { height: 22px; width: 22px; display: block; }
     \\  html.dark .logo-img { filter: invert(1); }
-    \\  .side-actions { padding: 4px 10px 10px; }
+    \\  .side-actions { padding: 4px 10px 8px; }
     \\  .new-chat-btn {
     \\    width: 100%;
     \\    display: flex;
     \\    align-items: center;
     \\    justify-content: space-between;
-    \\    padding: 8px 10px;
+    \\    padding: 7px 10px;
     \\    border: 1px solid var(--line);
     \\    background: var(--surface);
     \\    color: var(--text);
     \\    border-radius: var(--r-md);
-    \\    font-size: 13.5px;
+    \\    font-size: 13px;
     \\    font-weight: 500;
     \\    cursor: pointer;
-    \\    box-shadow: var(--shadow-sm);
     \\    transition: background 120ms var(--ease), border-color 120ms var(--ease);
     \\  }
     \\  .new-chat-btn:hover { background: var(--hover); border-color: var(--line-strong); }
-    \\  .new-chat-left { display: inline-flex; align-items: center; gap: 8px; }
+    \\  .new-chat-left { display: inline-flex; align-items: center; gap: 7px; }
     \\  .kbd {
     \\    font-family: var(--font-mono);
-    \\    font-size: 10.5px;
+    \\    font-size: 10px;
     \\    line-height: 1;
     \\    padding: 3px 5px;
     \\    border-radius: 5px;
     \\    border: 1px solid var(--line);
     \\    color: var(--muted);
-    \\    background: var(--bg);
+    \\    background: var(--side);
     \\  }
     \\  .side-section {
-    \\    padding: 8px 14px 6px;
+    \\    padding: 10px 12px 6px;
     \\    font-size: 11px;
     \\    font-weight: 600;
     \\    letter-spacing: 0.04em;
@@ -2132,17 +2513,17 @@ const chat_page =
     \\    align-items: center;
     \\    justify-content: space-between;
     \\  }
-    \\  .sessions { flex: 1; overflow-y: auto; padding: 0 8px 12px; display: flex; flex-direction: column; gap: 2px; min-height: 0; }
+    \\  .sessions { flex: 1; overflow-y: auto; padding: 0 8px 10px; display: flex; flex-direction: column; gap: 1px; min-height: 0; }
     \\  .sessions-empty { padding: 10px; font-size: 12.5px; color: var(--muted); text-align: center; }
     \\  .session-item {
     \\    display: flex;
     \\    align-items: center;
     \\    gap: 6px;
     \\    padding: 7px 8px 7px 10px;
-    \\    border-radius: var(--r-md);
+    \\    border-radius: 7px;
     \\    cursor: pointer;
     \\    color: var(--text-secondary);
-    \\    font-size: 13.5px;
+    \\    font-size: 13px;
     \\    border: 1px solid transparent;
     \\    transition: background 120ms var(--ease), color 120ms var(--ease);
     \\  }
@@ -2164,7 +2545,7 @@ const chat_page =
     \\  .session-item:hover .session-del, .session-item:focus-within .session-del, .session-item.active .session-del { opacity: 1; }
     \\  .session-del:hover { color: var(--danger); background: var(--danger-bg); }
     \\  .side-foot {
-    \\    padding: 8px 10px;
+    \\    padding: 7px 10px;
     \\    border-top: 1px solid var(--line);
     \\    display: flex;
     \\    align-items: center;
@@ -2172,30 +2553,28 @@ const chat_page =
     \\    gap: 6px;
     \\  }
     \\  .side-foot-btns { display: inline-flex; gap: 2px; }
-    \\  .status-line { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); padding: 0 4px; }
-    \\  .status-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--muted); flex-shrink: 0; transition: background 200ms var(--ease); }
+    \\  .status-line { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); padding: 0 4px; }
+    \\  .status-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--muted); flex-shrink: 0; transition: background 200ms var(--ease); }
     \\  .status-dot.online { background: var(--ok); }
     \\  .status-dot.offline { background: var(--danger); }
     \\
     \\  /* Main column */
     \\  .main-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100%; overflow: hidden; }
     \\  .topbar {
-    \\    height: 52px;
+    \\    height: 48px;
     \\    flex-shrink: 0;
     \\    display: flex;
     \\    align-items: center;
     \\    justify-content: space-between;
-    \\    padding: 0 12px;
-    \\    border-bottom: 1px solid transparent;
+    \\    padding: 0 10px;
+    \\    border-bottom: 1px solid var(--line);
     \\    background: var(--bg);
     \\    z-index: 10;
-    \\    transition: border-color 150ms var(--ease);
     \\  }
-    \\  .topbar.scrolled { border-bottom-color: var(--line); }
-    \\  .topbar-left, .topbar-right { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    \\  .topbar-left, .topbar-right { display: flex; align-items: center; gap: 4px; min-width: 0; }
     \\  .icon-btn {
-    \\    width: 32px;
-    \\    height: 32px;
+    \\    width: 30px;
+    \\    height: 30px;
     \\    border: 0;
     \\    background: transparent;
     \\    color: var(--muted);
@@ -2209,16 +2588,16 @@ const chat_page =
     \\  .model-badge {
     \\    display: inline-flex;
     \\    align-items: center;
-    \\    gap: 7px;
-    \\    padding: 4px 10px;
-    \\    border-radius: 999px;
+    \\    gap: 6px;
+    \\    padding: 4px 9px;
+    \\    border-radius: var(--r-md);
     \\    border: 1px solid var(--line);
     \\    background: var(--surface);
-    \\    font-size: 12.5px;
+    \\    font-size: 12px;
     \\    font-weight: 500;
     \\    color: var(--text-secondary);
     \\    white-space: nowrap;
-    \\    max-width: 240px;
+    \\    max-width: 260px;
     \\    overflow: hidden;
     \\    text-overflow: ellipsis;
     \\  }
@@ -2228,31 +2607,31 @@ const chat_page =
     \\  #log {
     \\    flex: 1;
     \\    overflow-y: auto;
-    \\    padding: 28px 20px 24px;
+    \\    padding: 24px 20px 20px;
     \\    display: flex;
     \\    flex-direction: column;
-    \\    gap: 24px;
+    \\    gap: 20px;
     \\    min-height: 0;
     \\    scrollbar-gutter: stable both-edges;
     \\  }
-    \\  #log > * { width: 100%; max-width: 46rem; margin-left: auto; margin-right: auto; }
+    \\  #log > * { width: 100%; max-width: 48rem; margin-left: auto; margin-right: auto; }
     \\
-    \\  .empty { margin-top: auto; margin-bottom: auto; text-align: center; padding: 36px 8px 56px; }
-    \\  .empty-mark { display: inline-flex; align-items: center; justify-content: center; width: 52px; height: 52px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow-sm); margin-bottom: 18px; }
-    \\  .empty-mark img { height: 40px; width: auto; }
+    \\  .empty { margin-top: auto; margin-bottom: auto; text-align: center; padding: 32px 8px 48px; }
+    \\  .empty-mark { display: inline-flex; align-items: center; justify-content: center; margin-bottom: 16px; }
+    \\  .empty-mark img { height: 52px; width: 52px; display: block; }
     \\  html.dark .empty-mark img { filter: invert(1); }
-    \\  .empty h1 { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -0.025em; line-height: 1.2; }
-    \\  .empty p { margin: 8px 0 0; color: var(--muted); font-size: 14px; }
-    \\  .suggestions { margin-top: 26px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-width: 34rem; margin-left: auto; margin-right: auto; }
+    \\  .empty h1 { margin: 0; font-size: 24px; font-weight: 600; letter-spacing: -0.025em; line-height: 1.25; }
+    \\  .empty p { margin: 6px 0 0; color: var(--muted); font-size: 14px; }
+    \\  .suggestions { margin-top: 24px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-width: 34rem; margin-left: auto; margin-right: auto; }
     \\  .suggestion {
     \\    text-align: left;
     \\    border: 1px solid var(--line);
     \\    background: var(--surface);
     \\    color: var(--text-secondary);
-    \\    padding: 11px 13px;
+    \\    padding: 10px 12px;
     \\    border-radius: var(--r-lg);
     \\    font-size: 13px;
-    \\    line-height: 1.35;
+    \\    line-height: 1.4;
     \\    cursor: pointer;
     \\    display: flex;
     \\    align-items: center;
@@ -2261,17 +2640,17 @@ const chat_page =
     \\    transition: background 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
     \\  }
     \\  .suggestion:hover { background: var(--hover); border-color: var(--line-strong); color: var(--text); }
-    \\  .suggestion svg { flex-shrink: 0; opacity: 0.4; transition: transform 120ms var(--ease), opacity 120ms var(--ease); }
-    \\  .suggestion:hover svg { opacity: 0.85; transform: translateX(2px); }
+    \\  .suggestion svg { flex-shrink: 0; opacity: 0.25; transition: opacity 120ms var(--ease); }
+    \\  .suggestion:hover svg { opacity: 0.7; }
     \\
     \\  .msg { display: flex; flex-direction: column; }
     \\  .msg.user { align-items: flex-end; }
     \\  .msg.bot { align-items: flex-start; }
-    \\  .bubble { max-width: 100%; word-wrap: break-word; overflow-wrap: anywhere; font-size: 14.5px; line-height: 1.65; }
+    \\  .bubble { max-width: 100%; word-wrap: break-word; overflow-wrap: anywhere; font-size: 14px; line-height: 1.65; }
     \\  .msg.user .bubble {
     \\    max-width: min(78%, 36rem);
     \\    background: var(--user-bubble);
-    \\    padding: 9px 14px;
+    \\    padding: 8px 13px;
     \\    border-radius: var(--r-xl);
     \\    color: var(--text);
     \\    white-space: pre-wrap;
@@ -2335,30 +2714,32 @@ const chat_page =
     \\  .dots span:nth-child(3) { animation-delay: 0.3s; }
     \\  @keyframes gx-pulse { 0%, 80%, 100% { opacity: 0.25; transform: scale(0.85); } 40% { opacity: 1; transform: scale(1); } }
     \\
-    \\  .bot-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; flex-wrap: wrap; }
-    \\  .meta-pills { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    \\  .bot-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 8px; flex-wrap: wrap; }
+    \\  .meta-pills { display: inline-flex; align-items: center; flex-wrap: wrap; row-gap: 3px; color: var(--muted); }
     \\  .meta-pill {
     \\    display: inline-flex;
-    \\    gap: 5px;
+    \\    gap: 4px;
     \\    align-items: center;
-    \\    padding: 2px 8px;
-    \\    border-radius: 999px;
-    \\    border: 1px solid var(--line);
+    \\    padding: 0 8px;
     \\    color: var(--muted);
     \\    font-size: 11px;
     \\    font-family: var(--font-mono);
     \\    font-variant-numeric: tabular-nums;
+    \\    line-height: 1.5;
     \\  }
-    \\  .meta-pill svg { flex-shrink: 0; opacity: 0.72; }
+    \\  .meta-pill:first-child { padding-left: 0; }
+    \\  .meta-pill:last-child { padding-right: 0; }
+    \\  .meta-pill + .meta-pill { border-left: 1px solid var(--line); }
+    \\  .meta-pill svg { flex-shrink: 0; opacity: 0.5; }
     \\  .actions-row {
     \\    display: inline-flex;
-    \\    gap: 2px;
+    \\    gap: 1px;
     \\    align-items: center;
     \\    opacity: 0;
-    \\    transition: opacity 140ms var(--ease);
+    \\    transition: opacity 120ms var(--ease);
     \\  }
     \\  .msg:hover .actions-row, .msg:focus-within .actions-row, .msg:last-child .actions-row { opacity: 1; }
-    \\  .user-actions { margin-top: 4px; }
+    \\  .user-actions { margin-top: 2px; }
     \\  .action-btn {
     \\    border: 0;
     \\    background: transparent;
@@ -2375,18 +2756,17 @@ const chat_page =
     \\  .action-btn.copied { color: var(--ok); }
     \\
     \\  /* Composer */
-    \\  .composer-wrap { padding: 8px 20px calc(14px + env(safe-area-inset-bottom)); background: var(--bg); flex-shrink: 0; }
+    \\  .composer-wrap { padding: 8px 20px calc(12px + env(safe-area-inset-bottom)); background: var(--bg); flex-shrink: 0; }
     \\  .composer {
-    \\    max-width: 46rem;
+    \\    max-width: 48rem;
     \\    margin: 0 auto;
     \\    background: var(--surface);
     \\    border: 1px solid var(--line);
     \\    border-radius: var(--r-xl);
-    \\    box-shadow: var(--shadow-sm);
     \\    transition: border-color 140ms var(--ease), box-shadow 140ms var(--ease);
     \\  }
-    \\  .composer:focus-within { border-color: var(--line-strong); box-shadow: var(--shadow-md); }
-    \\  .composer form { padding: 12px 12px 10px 16px; }
+    \\  .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+    \\  .composer form { padding: 10px 10px 8px 14px; }
     \\  #q {
     \\    width: 100%;
     \\    min-width: 0;
@@ -2395,18 +2775,21 @@ const chat_page =
     \\    resize: none;
     \\    background: transparent;
     \\    color: var(--text);
-    \\    font-size: 14.5px;
+    \\    font-size: 14px;
     \\    line-height: 1.55;
     \\    min-height: 24px;
     \\    max-height: 180px;
     \\    padding: 0;
     \\  }
     \\  #q::placeholder { color: var(--muted); }
-    \\  .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; }
-    \\  .composer-hint { font-size: 11.5px; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    \\  .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 6px; }
+    \\  .composer-hint { font-size: 11px; color: var(--muted); display: inline-flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    \\  .hint-group { display: inline-flex; align-items: center; gap: 4px; }
+    \\  .hint-sep { color: var(--line-strong); }
+    \\  .composer-hint .kbd { background: var(--surface-subtle); border-color: var(--line); color: var(--text-secondary); font-size: 10px; padding: 2px 5px; border-radius: 4px; }
     \\  .send {
-    \\    width: 32px;
-    \\    height: 32px;
+    \\    width: 30px;
+    \\    height: 30px;
     \\    border: 0;
     \\    border-radius: 999px;
     \\    background: var(--accent);
@@ -2414,34 +2797,34 @@ const chat_page =
     \\    cursor: pointer;
     \\    display: grid;
     \\    place-items: center;
-    \\    flex: 0 0 32px;
+    \\    flex: 0 0 30px;
     \\    transition: background 120ms var(--ease), opacity 120ms var(--ease);
     \\  }
     \\  .send:hover:not(:disabled) { background: var(--accent-hover); }
     \\  .send:disabled { opacity: 0.3; cursor: default; }
-    \\  .footnote { max-width: 46rem; margin: 8px auto 0; text-align: center; font-size: 11.5px; color: var(--muted); }
+    \\  .footnote { max-width: 48rem; margin: 6px auto 0; text-align: center; font-size: 11px; color: var(--muted); }
     \\
     \\  /* Modal */
     \\  .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); display: none; place-items: center; z-index: 50; padding: 16px; }
     \\  .modal-backdrop.open { display: grid; }
     \\  html.dark .modal-backdrop { background: rgba(0, 0, 0, 0.6); }
     \\  .modal { width: min(500px, 100%); background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-xl); box-shadow: var(--shadow-lg); overflow: hidden; }
-    \\  .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--line); }
-    \\  .modal-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
-    \\  .modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 18px; }
+    \\  .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 13px 16px; border-bottom: 1px solid var(--line); }
+    \\  .modal-head h2 { margin: 0; font-size: 14.5px; font-weight: 600; }
+    \\  .modal-body { padding: 16px; display: flex; flex-direction: column; gap: 16px; }
     \\  .setting-group { display: flex; flex-direction: column; gap: 8px; }
     \\  .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-    \\  .setting-title { font-size: 13.5px; font-weight: 500; }
+    \\  .setting-title { font-size: 13px; font-weight: 500; }
     \\  .setting-desc { color: var(--muted); font-size: 12.5px; line-height: 1.45; }
     \\  .setting-meta { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
     \\  .setting-divider { height: 1px; background: var(--line); }
     \\  .segmented { display: inline-flex; padding: 2px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--side); gap: 2px; }
-    \\  .seg-btn { border: 0; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 500; padding: 4px 10px; border-radius: 7px; cursor: pointer; transition: background 120ms var(--ease), color 120ms var(--ease); }
+    \\  .seg-btn { border: 0; background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: 6px; cursor: pointer; transition: background 120ms var(--ease), color 120ms var(--ease); }
     \\  .seg-btn:hover { color: var(--text); }
     \\  .seg-btn.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
     \\  .token-row { display: flex; gap: 6px; }
     \\  .token-input { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg); color: var(--text); font-family: var(--font-mono); font-size: 12.5px; }
-    \\  .token-input:focus { border-color: var(--line-strong); outline: none; }
+    \\  .token-input:focus { border-color: var(--accent); outline: none; }
     \\  .btn-ghost { border: 1px solid var(--line); background: var(--surface); color: var(--text-secondary); padding: 6px 10px; border-radius: var(--r-md); font-size: 12.5px; cursor: pointer; white-space: nowrap; }
     \\  .btn-ghost:hover { background: var(--hover); color: var(--text); }
     \\  .btn-danger { border: 1px solid var(--danger); background: transparent; color: var(--danger); padding: 6px 11px; border-radius: var(--r-md); font-size: 12.5px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background 120ms var(--ease); }
@@ -2455,13 +2838,13 @@ const chat_page =
     \\    bottom: 20px;
     \\    left: 50%;
     \\    transform: translateX(-50%) translateY(8px);
-    \\    background: var(--accent);
-    \\    color: var(--accent-fg);
+    \\    background: var(--text);
+    \\    color: var(--bg);
     \\    padding: 7px 13px;
-    \\    border-radius: 999px;
+    \\    border-radius: var(--r-md);
     \\    font-size: 12.5px;
     \\    font-weight: 500;
-    \\    box-shadow: var(--shadow-md);
+    \\    box-shadow: var(--shadow-lg);
     \\    opacity: 0;
     \\    pointer-events: none;
     \\    transition: opacity 150ms var(--ease), transform 150ms var(--ease);
@@ -2480,154 +2863,19 @@ const chat_page =
     \\    .kbd-hide-mobile { display: none; }
     \\  }
     \\  @media (max-width: 600px) {
-    \\    #log { padding: 20px 14px 16px; }
+    \\    #log { padding: 18px 14px 14px; }
     \\    .composer-wrap { padding-left: 12px; padding-right: 12px; }
     \\    .suggestions { grid-template-columns: 1fr; }
     \\    .shortcuts { grid-template-columns: 1fr; }
     \\    .msg.user .bubble { max-width: 88%; }
+    \\    .meta-pill { padding: 0 6px; }
+    \\    .meta-pill:first-child { padding-left: 0; }
+    \\    .meta-pill + .meta-pill { border-left: 0; }
+    \\    .meta-pills { gap: 2px 8px; }
     \\  }
     \\  @media (prefers-reduced-motion: reduce) {
     \\    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
     \\  }
-    \\  /* --- Visual upgrade: dawn theme --- */
-    \\  :root {
-    \\    --accent: #4f46e5;
-    \\    --accent-fg: #ffffff;
-    \\    --accent-hover: #4338ca;
-    \\    --accent-grad: linear-gradient(135deg, #0369a1 0%, #4f46e5 55%, #7e22ce 100%);
-    \\    --user-grad: linear-gradient(135deg, #2563eb 0%, #4f46e5 55%, #7c3aed 100%);
-    \\    --accent-soft: rgba(99, 102, 241, 0.12);
-    \\    --accent-ring: rgba(99, 102, 241, 0.30);
-    \\    --bg: #f7f7fb;
-    \\    --side: rgba(252, 252, 255, 0.72);
-    \\    --surface: rgba(255, 255, 255, 0.86);
-    \\    --focus: rgba(99, 102, 241, 0.45);
-    \\    --user-bubble: #ffffff;
-    \\  }
-    \\  html.dark {
-    \\    --accent: #6366f1;
-    \\    --accent-fg: #ffffff;
-    \\    --accent-hover: #818cf8;
-    \\    --accent-grad: linear-gradient(135deg, #38bdf8 0%, #818cf8 55%, #c084fc 100%);
-    \\    --user-grad: linear-gradient(135deg, #2563eb 0%, #4f46e5 55%, #7c3aed 100%);
-    \\    --accent-soft: rgba(129, 140, 248, 0.16);
-    \\    --accent-ring: rgba(129, 140, 248, 0.32);
-    \\    --bg: #08080d;
-    \\    --side: rgba(14, 14, 20, 0.72);
-    \\    --surface: rgba(24, 24, 32, 0.86);
-    \\    --focus: rgba(129, 140, 248, 0.5);
-    \\    --user-bubble: #232327;
-    \\  }
-    \\  body {
-    \\    background:
-    \\      radial-gradient(1100px 560px at 100% -12%, rgba(99, 102, 241, 0.14), transparent 62%),
-    \\      radial-gradient(900px 520px at -12% 112%, rgba(14, 165, 233, 0.14), transparent 62%),
-    \\      var(--bg);
-    \\    background-attachment: fixed;
-    \\  }
-    \\  html.dark body {
-    \\    background:
-    \\      radial-gradient(1100px 560px at 100% -12%, rgba(99, 102, 241, 0.20), transparent 62%),
-    \\      radial-gradient(900px 520px at -12% 112%, rgba(56, 189, 248, 0.14), transparent 62%),
-    \\      var(--bg);
-    \\  }
-    \\  ::selection { background: var(--accent-ring); color: var(--text); }
-    \\  .sidebar {
-    \\    background: var(--side);
-    \\    -webkit-backdrop-filter: saturate(160%) blur(16px);
-    \\    backdrop-filter: saturate(160%) blur(16px);
-    \\  }
-    \\  .topbar { background: transparent; }
-    \\  .topbar.scrolled {
-    \\    background: var(--side);
-    \\    -webkit-backdrop-filter: saturate(160%) blur(16px);
-    \\    backdrop-filter: saturate(160%) blur(16px);
-    \\    border-bottom-color: var(--line);
-    \\  }
-    \\  .side-brand { font-weight: 700; letter-spacing: -0.02em; }
-    \\  .side-brand span {
-    \\    background: var(--accent-grad);
-    \\    -webkit-background-clip: text;
-    \\    background-clip: text;
-    \\    color: transparent;
-    \\  }
-    \\  .new-chat-btn {
-    \\    background: var(--user-grad);
-    \\    color: #fff;
-    \\    border-color: transparent;
-    \\    box-shadow: 0 6px 18px -8px rgba(99, 102, 241, 0.7);
-    \\  }
-    \\  .new-chat-btn:hover { background: var(--user-grad); filter: brightness(1.06); border-color: transparent; }
-    \\  .new-chat-btn .kbd { background: rgba(255,255,255,0.18); border-color: rgba(255,255,255,0.28); color: #fff; }
-    \\  .session-item.active {
-    \\    background: var(--accent-soft);
-    \\    box-shadow: inset 2px 0 0 var(--accent);
-    \\    color: var(--text);
-    \\  }
-    \\  .session-item:hover { background: var(--hover); }
-    \\  .model-badge { background: var(--surface); border-color: var(--line); box-shadow: var(--shadow-sm); }
-    \\  .empty h1 {
-    \\    font-size: 28px;
-    \\    letter-spacing: -0.03em;
-    \\    background: var(--accent-grad);
-    \\    -webkit-background-clip: text;
-    \\    background-clip: text;
-    \\    color: transparent;
-    \\  }
-    \\  .empty-mark {
-    \\    border: 0;
-    \\    background: transparent;
-    \\    box-shadow: none;
-    \\  }
-    \\  .suggestion {
-    \\    background: var(--surface);
-    \\    transition: transform 140ms var(--ease), background 140ms var(--ease), border-color 140ms var(--ease), box-shadow 140ms var(--ease), color 140ms var(--ease);
-    \\  }
-    \\  .suggestion:hover {
-    \\    background: var(--surface);
-    \\    border-color: var(--accent);
-    \\    box-shadow: 0 8px 24px -14px rgba(99, 102, 241, 0.55);
-    \\    transform: translateY(-1px);
-    \\  }
-    \\  .msg { animation: gx-msg-in 220ms var(--ease) both; }
-    \\  @keyframes gx-msg-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
-    \\  .msg.user .bubble {
-    \\    background: var(--user-grad);
-    \\    color: #fff;
-    \\    border-bottom-right-radius: 6px;
-    \\    box-shadow: 0 8px 22px -14px rgba(99, 102, 241, 0.8);
-    \\  }
-    \\  .composer-wrap { background: transparent; }
-    \\  .composer {
-    \\    background: var(--surface);
-    \\    -webkit-backdrop-filter: saturate(160%) blur(14px);
-    \\    backdrop-filter: saturate(160%) blur(14px);
-    \\    border-radius: 22px;
-    \\    box-shadow: 0 10px 34px -20px rgba(0, 0, 0, 0.45), var(--shadow-sm);
-    \\  }
-    \\  .composer:focus-within {
-    \\    border-color: var(--accent);
-    \\    box-shadow: 0 0 0 4px var(--accent-soft), 0 14px 40px -20px rgba(99, 102, 241, 0.6);
-    \\  }
-    \\  .send {
-    \\    width: 34px;
-    \\    height: 34px;
-    \\    flex: 0 0 34px;
-    \\    background: var(--user-grad);
-    \\    box-shadow: 0 8px 20px -10px rgba(99, 102, 241, 0.9);
-    \\  }
-    \\  .send:hover:not(:disabled) { background: var(--user-grad); filter: brightness(1.08); }
-    \\  .status-dot.online { box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18); }
-    \\  .code-block { border-radius: var(--r-lg); }
-    \\  .modal {
-    \\    background: var(--surface);
-    \\    -webkit-backdrop-filter: saturate(160%) blur(18px);
-    \\    backdrop-filter: saturate(160%) blur(18px);
-    \\  }
-    \\  .toast { background: var(--user-grad); color: #fff; }
-    \\  .seg-btn.active { color: var(--accent); }
-    \\  .icon-btn:hover { background: var(--accent-soft); color: var(--accent); }
-    \\  .action-btn:hover { background: var(--accent-soft); color: var(--accent); }
     \\</style>
     \\</head>
     \\<body>
@@ -2635,7 +2883,7 @@ const chat_page =
     \\  <aside class="sidebar" id="sidebar" aria-label="Chat history">
     \\    <div class="side-top">
     \\      <div class="side-brand">
-    \\        <img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2IiByb2xlPSJpbWciIGFyaWEtbGFiZWw9IkcoeCkgQUkiPgogIDx0aXRsZT5HKHgpIEFJPC90aXRsZT4KICA8cGF0aCBkPSJNMTg3LjQgNjguNiBBODQgODQgMCAxIDAgMjEyIDEyOCBMMTUwIDEyOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMDkwOTBiIiBzdHJva2Utd2lkdGg9IjI2IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KPC9zdmc+Cg==" alt="G(x) AI" class="logo-img">
+    \\        <img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsPSJHKHgpIEFJIj4KICA8dGl0bGU+Ryh4KSBBSTwvdGl0bGU+CiAgPHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iOSIgZmlsbD0iIzE4MTgxYiIvPgogIDxwYXRoIGQ9Ik0yMC41NSAxMC45NUE2LjggNi44IDAgMSAwIDIyLjggMTZIMTUuOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmFmYWZhIiBzdHJva2Utd2lkdGg9IjIuNCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+Cjwvc3ZnPgo=" alt="G(x) AI" class="logo-img">
     \\        <span>G(x) AI</span>
     \\      </div>
     \\    </div>
@@ -2679,7 +2927,7 @@ const chat_page =
     \\        <form id="form">
     \\          <textarea id="q" rows="1" placeholder="Message G(x) AI..." autofocus></textarea>
     \\          <div class="composer-bar">
-    \\            <span class="composer-hint"><span class="kbd kbd-hide-mobile">Enter</span><span class="kbd-hide-mobile">to send ·</span><span class="kbd kbd-hide-mobile">Shift+Enter</span><span class="kbd-hide-mobile">for newline</span></span>
+    \\            <span class="composer-hint kbd-hide-mobile"><span class="hint-group"><span class="kbd">Enter</span>send</span><span class="hint-sep">·</span><span class="hint-group"><span class="kbd">Shift+Enter</span>new line</span></span>
     \\            <button id="send" class="send" type="submit" aria-label="Send message"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg></button>
     \\          </div>
     \\        </form>

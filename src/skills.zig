@@ -9,6 +9,21 @@ fn isNameChar(c: u8) bool {
     return std.ascii.isAlphabetic(c) or c == ' ' or c == '-' or c == '\'';
 }
 
+fn isNameBoundary(c: u8) bool {
+    return c == '.' or c == ',' or c == '!' or c == '?' or c == '\n' or c == '\r' or c == ';' or c == ':';
+}
+
+fn looksLikeNameFollower(word: []const u8) bool {
+    const followers = [_][]const u8{
+        "and", "what", "tell", "who", "please", "can", "could", "do", "remember", "say",
+        "so", "now", "ok", "okay", "hey", "hi", "hello",
+    };
+    for (followers) |f| {
+        if (std.ascii.eqlIgnoreCase(word, f)) return true;
+    }
+    return false;
+}
+
 /// Extract a name from statements like "my name is Sadik", "I'm Sadik",
 /// "call me Sadik". Returns a slice of `text`, or null when there is none.
 pub fn extractName(text: []const u8) ?[]const u8 {
@@ -25,17 +40,43 @@ pub fn extractName(text: []const u8) ?[]const u8 {
     for (markers) |marker| {
         if (trimmed.len <= marker.len) continue;
         if (!std.ascii.eqlIgnoreCase(trimmed[0..marker.len], marker)) continue;
-        var name = std.mem.trim(u8, trimmed[marker.len..], " \t\r\n.!?");
-        // "I'm Sadik" as a statement should only match a short bare name.
-        if (std.ascii.eqlIgnoreCase(marker, "i am ") or std.ascii.eqlIgnoreCase(marker, "i'm ") or std.ascii.eqlIgnoreCase(marker, "im ")) {
-            if (name.len == 0 or name.len > max_name_len) continue;
+        var rest = std.mem.trimStart(u8, trimmed[marker.len..], " \t");
+        if (rest.len == 0) continue;
+
+        // Take only the name portion: stop at punctuation or when a following word
+        // clearly starts a new clause ("and", "what", "tell", ...).
+        var end: usize = 0;
+        var words: usize = 0;
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            const c = rest[i];
+            if (isNameBoundary(c)) break;
+            if (c == ' ' or c == '\t') {
+                // Peek next word.
+                var j = i;
+                while (j < rest.len and (rest[j] == ' ' or rest[j] == '\t')) j += 1;
+                var k = j;
+                while (k < rest.len and std.ascii.isAlphabetic(rest[k])) k += 1;
+                const next = rest[j..k];
+                if (next.len > 0 and looksLikeNameFollower(next)) break;
+                // Allow up to 3 words in a name.
+                if (words >= 2) break;
+                continue;
+            }
+            if (!isNameChar(c)) break;
+            end = i + 1;
+            // Count words roughly.
+            if (i == 0 or rest[i - 1] == ' ' or rest[i - 1] == '\t') words += 1;
+            if (end > max_name_len) break;
         }
-        if (name.len == 0 or name.len > max_name_len) return null;
+        if (end == 0) continue;
+        var name = std.mem.trim(u8, rest[0..end], " \t\r\n.!?");
+        if (name.len == 0 or name.len > max_name_len) continue;
         for (name) |c| {
             if (!isNameChar(c)) return null;
         }
-        name = normalizeName(name) orelse return null;
-        if (name.len == 0) return null;
+        name = normalizeName(name) orelse continue;
+        if (name.len == 0) continue;
         return name;
     }
     return null;
@@ -58,11 +99,13 @@ pub fn isNameQuestion(text: []const u8) bool {
         "what is my name",
         "what's my name",
         "whats my name",
-        "what is my name?",
+        "what was my name",
         "who am i",
         "do you know my name",
         "remember my name",
         "what name",
+        "tell me my name",
+        "say my name",
     };
     for (patterns) |p| {
         if (std.ascii.eqlIgnoreCase(trimmed, p)) return true;
@@ -70,6 +113,11 @@ pub fn isNameQuestion(text: []const u8) bool {
     if (trimmed.len >= 4 and std.ascii.eqlIgnoreCase(trimmed[0..4], "what")) {
         if (indexOfIgnoreCase(trimmed, "my name") != null) return true;
     }
+    if (indexOfIgnoreCase(trimmed, "what is my name") != null) return true;
+    if (indexOfIgnoreCase(trimmed, "what was my name") != null) return true;
+    if (indexOfIgnoreCase(trimmed, "tell me my name") != null) return true;
+    if (indexOfIgnoreCase(trimmed, "what's my name") != null or indexOfIgnoreCase(trimmed, "whats my name") != null) return true;
+    if (indexOfIgnoreCase(trimmed, "who am i") != null) return true;
     return false;
 }
 

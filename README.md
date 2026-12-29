@@ -66,7 +66,7 @@ Hybrid mode uses the QA model and an optional LM together.
 - With an LM loaded (`--lm-model` / `GX_LM_MODEL`, or a `merge` bundle), the QA classifier still picks the fact. The server then sends that fact to the LM as grounded context and returns the LM reply. Set `GX_QA_REPHRASE=0` to turn rephrasing off and get the exact QA answer instead.
 - If the LM fails or returns empty text, the exact QA answer is returned.
 - Rephrased LM replies are not cached. Cached repeats return the exact QA answer.
-- Name memory, simple arithmetic, and strong doc matches answer directly without the LM.
+- Name/personal memory, simple arithmetic, and strong doc matches answer directly without the LM. The web chat stores remembered facts in the history dir (`profile_name.txt`, `profile_memory.txt`, `profile_topic.txt`) and injects them into LM prompts; follow-up pronoun questions are rewritten with the last conversation topic before QA/LM lookup.
 - Octal base (default): `gx_ai lm` trains and runs the LM dense layers with 8-level octal weights (`-4..3`, per-row max/4 scale) by default. `gx_ai serve` enables octal inference for a loaded LM by default via `--lm-octal` / `GX_LM_OCTAL`. Use `--float` with `gx_ai lm`, or `--lm-float` / `GX_LM_FLOAT=1` with `gx_ai serve`, to use the float path instead.
 - Octal-aware training: `gx_ai lm --corpus notes.txt --octal-train ...` trains dense weights as 8-level octal values in the forward pass with straight-through gradients, while Adam updates full-precision master weights.
 - Binary and mixed modes: `--binary` / `--binary-train` use 2-level sign weights with a per-row mean-abs scale. `--mixed` / `--mixed-train` use trinary MLP weights inside octal attention and output layers.
