@@ -107,7 +107,8 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
         try loadCorpus(allocator, io, path)
     else
         try allocator.dupe(u8, builtin_corpus);
-    defer allocator.free(corpus);
+    var corpus_freed = false;
+    defer if (!corpus_freed) allocator.free(corpus);
 
     var bpe: ?BpeTokenizer = null;
     defer if (bpe) |*t| t.deinit();
@@ -281,6 +282,10 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
             return error.CorpusTooSmall;
         }
     }
+    // Tokenization is complete; release the raw corpus (hundreds of MB on large runs)
+    // before training starts so the low-RAM footprint stays small.
+    allocator.free(corpus);
+    corpus_freed = true;
     defer if (eval_tokens) |et| allocator.free(et);
 
     var final_step: usize = model.step_count;

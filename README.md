@@ -106,3 +106,4 @@ Model: 831,404 params (vocab 3500 BPE, embed 96, 2 layers, 4 heads, mlp 192, mix
 - Training: 2,000 steps on ~778K chars of cleaned English text, ~20 min, final loss 7.28.
 - Generation: 100 tokens in 7.4 s (~13.5 tok/s).
 - Persistent KV cache: enabled by default for generation (`--no-kv-cache` disables it).
+- Dense float training kernels are now vectorized (4-wide f64 SIMD) and token-tiled (8-token matmul tiles), with vectorized attention/layer norm, single-pass softmax backward, and raw-corpus release after tokenization. A/B on the 1.1M BPE model around steps 800-900: **~1.6x faster** per training step than the pre-SIMD build with the same loss trajectory.

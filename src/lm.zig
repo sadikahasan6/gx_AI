@@ -365,12 +365,41 @@ const Param = struct {
         const step_f: f64 = @floatFromInt(step);
         const bc1 = 1.0 - std.math.pow(f64, cfg.beta1, step_f);
         const bc2 = 1.0 - std.math.pow(f64, cfg.beta2, step_f);
-        for (self.data, self.grad, self.m, self.v) |*w, g, *m_i, *v_i| {
-            m_i.* = cfg.beta1 * m_i.* + (1.0 - cfg.beta1) * g;
-            v_i.* = cfg.beta2 * v_i.* + (1.0 - cfg.beta2) * g * g;
-            const m_hat = m_i.* / bc1;
-            const v_hat = v_i.* / bc2;
-            w.* -= cfg.learning_rate * m_hat / (@sqrt(v_hat) + cfg.eps);
+        const b1 = cfg.beta1;
+        const b2 = cfg.beta2;
+        const lr = cfg.learning_rate;
+        const eps = cfg.eps;
+        const b1v: VecF64 = @splat(b1);
+        const b2v: VecF64 = @splat(b2);
+        const omb1v: VecF64 = @splat(1.0 - b1);
+        const omb2v: VecF64 = @splat(1.0 - b2);
+        const inv_bc1v: VecF64 = @splat(1.0 / bc1);
+        const inv_bc2v: VecF64 = @splat(1.0 / bc2);
+        const lrv: VecF64 = @splat(lr);
+        const epsv: VecF64 = @splat(eps);
+        const n = self.data.len;
+        var i: usize = 0;
+        while (i + simd_lanes <= n) : (i += simd_lanes) {
+            const wv: VecF64 = self.data[i..][0..simd_lanes].*;
+            const gv: VecF64 = self.grad[i..][0..simd_lanes].*;
+            const mold: VecF64 = self.m[i..][0..simd_lanes].*;
+            const vold: VecF64 = self.v[i..][0..simd_lanes].*;
+            const mv = b1v * mold + omb1v * gv;
+            const vv = b2v * vold + omb2v * (gv * gv);
+            self.m[i..][0..simd_lanes].* = mv;
+            self.v[i..][0..simd_lanes].* = vv;
+            const mhat = mv * inv_bc1v;
+            const vhat = vv * inv_bc2v;
+            const neww = wv - lrv * mhat / (@sqrt(vhat) + epsv);
+            self.data[i..][0..simd_lanes].* = neww;
+        }
+        while (i < n) : (i += 1) {
+            const g = self.grad[i];
+            self.m[i] = b1 * self.m[i] + (1.0 - b1) * g;
+            self.v[i] = b2 * self.v[i] + (1.0 - b2) * g * g;
+            const m_hat = self.m[i] / bc1;
+            const v_hat = self.v[i] / bc2;
+            self.data[i] -= lr * m_hat / (@sqrt(v_hat) + eps);
         }
     }
 };
@@ -2497,12 +2526,10 @@ pub const LanguageModel = struct {
                 const h_base = h * t_count * t_count;
                 for (0..t_count) |t| {
                     var max_score: f64 = -1e308;
+                    const q_row = q[t * dim + h_off ..][0..head_dim];
                     for (0..t + 1) |u| {
-                        var score: f64 = 0.0;
-                        for (0..head_dim) |d| {
-                            score += q[t * dim + h_off + d] * k_all[u * dim + h_off + d];
-                        }
-                        score *= inv_sqrt;
+                        const k_row = k_all[u * dim + h_off ..][0..head_dim];
+                        const score = dotF64(q_row, k_row) * inv_sqrt;
                         attn_probs[h_base + t * t_count + u] = score;
                         if (score > max_score) max_score = score;
                     }
@@ -2515,14 +2542,12 @@ pub const LanguageModel = struct {
                     for (0..t + 1) |u| {
                         attn_probs[h_base + t * t_count + u] /= sum_exp;
                     }
-                    for (0..head_dim) |d| {
-                        attn_ctx[t * dim + h_off + d] = 0.0;
-                    }
+                    const ctx_row = attn_ctx[t * dim + h_off ..][0..head_dim];
+                    @memset(ctx_row, 0.0);
                     for (0..t + 1) |u| {
                         const prob = attn_probs[h_base + t * t_count + u];
-                        for (0..head_dim) |d| {
-                            attn_ctx[t * dim + h_off + d] += prob * v_all[u * dim + h_off + d];
-                        }
+                        const v_row = v_all[u * dim + h_off ..][0..head_dim];
+                        axpy(ctx_row, prob, v_row);
                     }
                 }
             }
@@ -2685,10 +2710,10 @@ pub const LanguageModel = struct {
             for (0..heads) |h| {
                 const h_off = h * head_dim;
                 var max_score: f64 = -1e308;
+                const q_head = q[h_off..][0..head_dim];
                 for (0..pos + 1) |u| {
-                    var score: f64 = 0.0;
-                    for (0..head_dim) |d| score += q[h_off + d] * Kall[u * dim + h_off + d];
-                    score *= inv_sqrt;
+                    const k_row = Kall[u * dim + h_off ..][0..head_dim];
+                    const score = dotF64(q_head, k_row) * inv_sqrt;
                     scores[u] = score;
                     if (score > max_score) max_score = score;
                 }
@@ -2700,12 +2725,12 @@ pub const LanguageModel = struct {
                 }
                 for (0..pos + 1) |u| scores[u] /= sum_exp;
 
-                for (0..head_dim) |d| attn_ctx[h_off + d] = 0.0;
+                const ctx_head = attn_ctx[h_off..][0..head_dim];
+                @memset(ctx_head, 0.0);
                 for (0..pos + 1) |u| {
                     const prob = scores[u];
-                    for (0..head_dim) |d| {
-                        attn_ctx[h_off + d] += prob * Vall[u * dim + h_off + d];
-                    }
+                    const v_row = Vall[u * dim + h_off ..][0..head_dim];
+                    axpy(ctx_head, prob, v_row);
                 }
             }
 
@@ -2761,12 +2786,17 @@ pub const LanguageModel = struct {
                 if (value > max_v) max_v = value;
             }
             var sum_exp: f64 = 0.0;
-            for (row) |value| sum_exp += @exp(value - max_v);
+            const drow = dlogits[t * vocab .. (t + 1) * vocab];
+            for (row, 0..) |value, vi| {
+                const e = @exp(value - max_v);
+                drow[vi] = e;
+                sum_exp += e;
+            }
             loss += -((row[target] - max_v) - @log(sum_exp)) * scale;
             for (0..vocab) |vi| {
-                const probability = @exp(row[vi] - max_v) / sum_exp;
+                const probability = drow[vi] / sum_exp;
                 const one: f64 = if (vi == target) 1.0 else 0.0;
-                dlogits[t * vocab + vi] = (probability - one) * scale;
+                drow[vi] = (probability - one) * scale;
             }
         }
 
@@ -2967,6 +2997,138 @@ fn quantizeActivationInt8(x_row: []const f64, xq: []i8) f64 {
         xq[i] = @intFromFloat(@round(std.math.clamp(v * inv, -127.0, 127.0)));
     }
     return x_scale;
+}
+
+const simd_lanes: usize = 4;
+const VecF64 = @Vector(simd_lanes, f64);
+/// Token rows held in vector registers per weight load in dense matmul tiles.
+const matmul_token_tile: usize = 8;
+
+/// Vectorized dot product with scalar tail for arbitrary lengths.
+fn dotF64(a: []const f64, b: []const f64) f64 {
+    std.debug.assert(a.len == b.len);
+    var i: usize = 0;
+    var acc: VecF64 = @splat(0.0);
+    while (i + simd_lanes <= a.len) : (i += simd_lanes) {
+        const av: VecF64 = a[i..][0..simd_lanes].*;
+        const bv: VecF64 = b[i..][0..simd_lanes].*;
+        acc += av * bv;
+    }
+    var sum: f64 = @reduce(.Add, acc);
+    while (i < a.len) : (i += 1) sum += a[i] * b[i];
+    return sum;
+}
+
+/// Vectorized sum with scalar tail.
+fn sumF64(a: []const f64) f64 {
+    var i: usize = 0;
+    var acc: VecF64 = @splat(0.0);
+    while (i + simd_lanes <= a.len) : (i += simd_lanes) {
+        const av: VecF64 = a[i..][0..simd_lanes].*;
+        acc += av;
+    }
+    var sum: f64 = @reduce(.Add, acc);
+    while (i < a.len) : (i += 1) sum += a[i];
+    return sum;
+}
+
+/// dst += alpha * src, vectorized over contiguous rows.
+fn axpy(dst: []f64, alpha: f64, src: []const f64) void {
+    std.debug.assert(dst.len == src.len);
+    if (alpha == 0.0) return;
+    const av: VecF64 = @splat(alpha);
+    var i: usize = 0;
+    while (i + simd_lanes <= dst.len) : (i += simd_lanes) {
+        const sv: VecF64 = src[i..][0..simd_lanes].*;
+        var dv: VecF64 = dst[i..][0..simd_lanes].*;
+        dv += av * sv;
+        dst[i..][0..simd_lanes].* = dv;
+    }
+    while (i < dst.len) : (i += 1) dst[i] += alpha * src[i];
+}
+
+/// Dense float forward: out[o] = sum_i x[i] * w[i][o] + b[o].
+/// Accumulates across output features with SIMD while streaming rows of w.
+fn linearForwardFloat(wdata: []const f64, x_row: []const f64, b: ?[]const f64, out_row: []f64, in_dim: usize, out_dim: usize) void {
+    if (b) |bb| {
+        @memcpy(out_row, bb);
+    } else {
+        @memset(out_row, 0.0);
+    }
+    for (0..in_dim) |i| {
+        const xi = x_row[i];
+        if (xi == 0.0) continue;
+        const w_row = wdata[i * out_dim .. (i + 1) * out_dim];
+        const xv: VecF64 = @splat(xi);
+        var o: usize = 0;
+        while (o + simd_lanes <= out_dim) : (o += simd_lanes) {
+            const wv: VecF64 = w_row[o..][0..simd_lanes].*;
+            var dv: VecF64 = out_row[o..][0..simd_lanes].*;
+            dv += xv * wv;
+            out_row[o..][0..simd_lanes].* = dv;
+        }
+        while (o < out_dim) : (o += 1) out_row[o] += xi * w_row[o];
+    }
+}
+
+/// True when a parameter uses the plain dense f64 path (no packed/quantized cache).
+fn isDenseFloatParam(w: *const Param) bool {
+    return !w.data_freed and
+        w.packed_bytes == null and w.bin == null and w.oct == null and w.trit == null and
+        w.ternary_i8 == null and w.ternary_codes == null and w.packed_trit == null;
+}
+
+/// Batched dense float matmul with output-stationary vector blocks.
+/// Keeps `matmul_token_tile` output rows in registers per weight load, so the
+/// weight matrix is streamed once per tile instead of once per token. This is
+/// the main training speedup: arithmetic intensity rises with the tile size.
+fn linearForwardFloatRange(
+    wdata: []const f64,
+    x: []const f64,
+    b: ?[]const f64,
+    out: []f64,
+    in_dim: usize,
+    out_dim: usize,
+    token_start: usize,
+    token_end: usize,
+) void {
+    if (out_dim == 0 or in_dim == 0 or token_start >= token_end) return;
+    const vec_out = out_dim - (out_dim % simd_lanes);
+    var t = token_start;
+    while (t + matmul_token_tile <= token_end) : (t += matmul_token_tile) {
+        var o: usize = 0;
+        while (o < vec_out) : (o += simd_lanes) {
+            var acc: [matmul_token_tile]VecF64 = undefined;
+            if (b) |bb| {
+                const bv: VecF64 = bb[o..][0..simd_lanes].*;
+                inline for (0..matmul_token_tile) |j| acc[j] = bv;
+            } else {
+                inline for (0..matmul_token_tile) |j| acc[j] = @splat(0.0);
+            }
+            for (0..in_dim) |i| {
+                const wv: VecF64 = wdata[i * out_dim + o ..][0..simd_lanes].*;
+                inline for (0..matmul_token_tile) |j| {
+                    const xv: VecF64 = @splat(x[(t + j) * in_dim + i]);
+                    acc[j] += xv * wv;
+                }
+            }
+            inline for (0..matmul_token_tile) |j| {
+                out[(t + j) * out_dim + o ..][0..simd_lanes].* = acc[j];
+            }
+        }
+        while (o < out_dim) : (o += 1) {
+            inline for (0..matmul_token_tile) |j| {
+                var acc = if (b) |bb| bb[o] else 0.0;
+                for (0..in_dim) |i| acc += x[(t + j) * in_dim + i] * wdata[i * out_dim + o];
+                out[(t + j) * out_dim + o] = acc;
+            }
+        }
+    }
+    while (t < token_end) : (t += 1) {
+        const x_row = x[t * in_dim .. (t + 1) * in_dim];
+        const out_row = out[t * out_dim .. (t + 1) * out_dim];
+        linearForwardFloat(wdata, x_row, b, out_row, in_dim, out_dim);
+    }
 }
 
 /// Ternary weights multiply int8 activations (symmetric per-row scale) for
@@ -3211,6 +3373,11 @@ fn fusedQKVInt8(
 
 fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
     // Partition by token rows for contiguous row-major reads/writes.
+    if (isDenseFloatParam(ctx.w)) {
+        const wdata = if (ctx.trinary_training) (ctx.w.quant orelse ctx.w.data) else ctx.w.data;
+        linearForwardFloatRange(wdata, ctx.x, ctx.b, ctx.out, ctx.in_dim, ctx.out_dim, start, end);
+        return;
+    }
     for (start..end) |t| {
         const x_row = ctx.x[t * ctx.in_dim .. (t + 1) * ctx.in_dim];
         const out_row = ctx.out[t * ctx.out_dim .. (t + 1) * ctx.out_dim];
@@ -3325,16 +3492,7 @@ fn linearForwardRange(ctx: LinearFwdCtx, start: usize, end: usize) void {
             }
         } else {
             const wdata = if (ctx.trinary_training) (ctx.w.quant orelse ctx.w.data) else ctx.w.data;
-            if (ctx.b) |bb| {
-                @memcpy(out_row, bb);
-            } else {
-                @memset(out_row, 0.0);
-            }
-            for (0..ctx.in_dim) |i| {
-                const xi = x_row[i];
-                const w_row = wdata[i * ctx.out_dim .. (i + 1) * ctx.out_dim];
-                for (out_row, w_row) |*dst, wv| dst.* += xi * wv;
-            }
+            linearForwardFloat(wdata, x_row, ctx.b, out_row, ctx.in_dim, ctx.out_dim);
         }
     }
 }
@@ -3354,6 +3512,11 @@ fn linearForward(
     // would crash or yield zeros.
     if ((w.data_freed or w.data.len == 0) and w.trit == null and w.oct == null and w.bin == null and w.ternary_i8 == null and w.packed_bytes == null) {
         return error.MissingWeights;
+    }
+    if (tokens >= 2 and isDenseFloatParam(w)) {
+        const wdata = if (trinary_training) (w.quant orelse w.data) else w.data;
+        linearForwardFloatRange(wdata, x, b, out, in_dim, out_dim, 0, tokens);
+        return;
     }
     const total = tokens * out_dim;
     // Ternary path is per-output-row; parallelize when useful.
@@ -3481,16 +3644,7 @@ fn linearForward(
             }
         } else {
             const wdata = if (trinary_training) (w.quant orelse w.data) else w.data;
-            if (b) |bb| {
-                @memcpy(out_row, bb);
-            } else {
-                @memset(out_row, 0.0);
-            }
-            for (0..in_dim) |i| {
-                const xi = x_row[i];
-                const w_row = wdata[i * out_dim .. (i + 1) * out_dim];
-                for (out_row, w_row) |*dst, wv| dst.* += xi * wv;
-            }
+            linearForwardFloat(wdata, x_row, b, out_row, in_dim, out_dim);
         }
     }
 }
@@ -3517,16 +3671,75 @@ const LinearBwdWeightCtx = struct {
 
 fn linearBackwardWeightRange(ctx: LinearBwdWeightCtx, start: usize, end: usize) void {
     // Partition by contiguous output feature slice so dw/db writes are race-free and cache-friendly.
-    for (0..ctx.tokens) |t| {
-        const x_row = ctx.x[t * ctx.in_dim .. (t + 1) * ctx.in_dim];
-        const dout_slice = ctx.dout[t * ctx.out_dim + start .. t * ctx.out_dim + end];
-        if (ctx.db) |bb| {
-            for (bb[start..end], dout_slice) |*b_o, g| b_o.* += g;
+    if (start >= end) return;
+    if (ctx.db) |bb| {
+        var j = start;
+        while (j + simd_lanes <= end) : (j += simd_lanes) {
+            var acc: VecF64 = bb[j..][0..simd_lanes].*;
+            for (0..ctx.tokens) |t| {
+                const gv: VecF64 = ctx.dout[t * ctx.out_dim + j ..][0..simd_lanes].*;
+                acc += gv;
+            }
+            bb[j..][0..simd_lanes].* = acc;
         }
-        for (0..ctx.in_dim) |i| {
-            const xi = x_row[i];
-            const dw_slice = ctx.dw[i * ctx.out_dim + start .. i * ctx.out_dim + end];
-            for (dw_slice, dout_slice) |*dw_o, g| dw_o.* += xi * g;
+        while (j < end) : (j += 1) {
+            var acc = bb[j];
+            for (0..ctx.tokens) |t| acc += ctx.dout[t * ctx.out_dim + j];
+            bb[j] = acc;
+        }
+    }
+
+    // Output-vector x 4-input-row blocking: each dout vector is loaded once and
+    // reused for four weight rows; dw is touched once instead of once per token.
+    var o = start;
+    while (o + simd_lanes <= end) : (o += simd_lanes) {
+        var i: usize = 0;
+        while (i + 8 <= ctx.in_dim) : (i += 8) {
+            var a0: VecF64 = ctx.dw[(i + 0) * ctx.out_dim + o ..][0..simd_lanes].*;
+            var a1: VecF64 = ctx.dw[(i + 1) * ctx.out_dim + o ..][0..simd_lanes].*;
+            var a2: VecF64 = ctx.dw[(i + 2) * ctx.out_dim + o ..][0..simd_lanes].*;
+            var a3: VecF64 = ctx.dw[(i + 3) * ctx.out_dim + o ..][0..simd_lanes].*;
+            var a4: VecF64 = ctx.dw[(i + 4) * ctx.out_dim + o ..][0..simd_lanes].*;
+            var a5: VecF64 = ctx.dw[(i + 5) * ctx.out_dim + o ..][0..simd_lanes].*;
+            var a6: VecF64 = ctx.dw[(i + 6) * ctx.out_dim + o ..][0..simd_lanes].*;
+            var a7: VecF64 = ctx.dw[(i + 7) * ctx.out_dim + o ..][0..simd_lanes].*;
+            for (0..ctx.tokens) |t| {
+                const x_base = t * ctx.in_dim + i;
+                const gv: VecF64 = ctx.dout[t * ctx.out_dim + o ..][0..simd_lanes].*;
+                a0 += @as(VecF64, @splat(ctx.x[x_base + 0])) * gv;
+                a1 += @as(VecF64, @splat(ctx.x[x_base + 1])) * gv;
+                a2 += @as(VecF64, @splat(ctx.x[x_base + 2])) * gv;
+                a3 += @as(VecF64, @splat(ctx.x[x_base + 3])) * gv;
+                a4 += @as(VecF64, @splat(ctx.x[x_base + 4])) * gv;
+                a5 += @as(VecF64, @splat(ctx.x[x_base + 5])) * gv;
+                a6 += @as(VecF64, @splat(ctx.x[x_base + 6])) * gv;
+                a7 += @as(VecF64, @splat(ctx.x[x_base + 7])) * gv;
+            }
+            ctx.dw[(i + 0) * ctx.out_dim + o ..][0..simd_lanes].* = a0;
+            ctx.dw[(i + 1) * ctx.out_dim + o ..][0..simd_lanes].* = a1;
+            ctx.dw[(i + 2) * ctx.out_dim + o ..][0..simd_lanes].* = a2;
+            ctx.dw[(i + 3) * ctx.out_dim + o ..][0..simd_lanes].* = a3;
+            ctx.dw[(i + 4) * ctx.out_dim + o ..][0..simd_lanes].* = a4;
+            ctx.dw[(i + 5) * ctx.out_dim + o ..][0..simd_lanes].* = a5;
+            ctx.dw[(i + 6) * ctx.out_dim + o ..][0..simd_lanes].* = a6;
+            ctx.dw[(i + 7) * ctx.out_dim + o ..][0..simd_lanes].* = a7;
+        }
+        while (i < ctx.in_dim) : (i += 1) {
+            var a: VecF64 = ctx.dw[i * ctx.out_dim + o ..][0..simd_lanes].*;
+            for (0..ctx.tokens) |t| {
+                const xv: VecF64 = @splat(ctx.x[t * ctx.in_dim + i]);
+                const gv: VecF64 = ctx.dout[t * ctx.out_dim + o ..][0..simd_lanes].*;
+                a += xv * gv;
+            }
+            ctx.dw[i * ctx.out_dim + o ..][0..simd_lanes].* = a;
+        }
+    }
+    while (o < end) : (o += 1) {
+        for (0..ctx.tokens) |t| {
+            const x_row = ctx.x[t * ctx.in_dim .. (t + 1) * ctx.in_dim];
+            const g = ctx.dout[t * ctx.out_dim + o];
+            if (g == 0.0) continue;
+            for (0..ctx.in_dim) |i| ctx.dw[i * ctx.out_dim + o] += x_row[i] * g;
         }
     }
 }
@@ -3539,15 +3752,39 @@ const LinearBwdInputCtx = struct {
     out_dim: usize,
 };
 
-fn linearBackwardInputRange(ctx: LinearBwdInputCtx, start: usize, end: usize) void {
-    for (start..end) |idx| {
-        const t = idx / ctx.in_dim;
-        const i = idx % ctx.in_dim;
-        const w_row = ctx.w[i * ctx.out_dim .. (i + 1) * ctx.out_dim];
-        const dout_row = ctx.dout[t * ctx.out_dim .. (t + 1) * ctx.out_dim];
-        var sum: f64 = 0.0;
-        for (w_row, dout_row) |wv, g| sum += wv * g;
-        ctx.dx[idx] = sum;
+fn linearBackwardInputRange(ctx: LinearBwdInputCtx, token_start: usize, token_end: usize) void {
+    if (token_start >= token_end) return;
+    const vec_out = ctx.out_dim - (ctx.out_dim % simd_lanes);
+    var t = token_start;
+    while (t + matmul_token_tile <= token_end) : (t += matmul_token_tile) {
+        for (0..ctx.in_dim) |i| {
+            var acc: [matmul_token_tile]VecF64 = undefined;
+            inline for (0..matmul_token_tile) |j| acc[j] = @splat(0.0);
+            const w_base = i * ctx.out_dim;
+            var o: usize = 0;
+            while (o < vec_out) : (o += simd_lanes) {
+                const wv: VecF64 = ctx.w[w_base + o ..][0..simd_lanes].*;
+                inline for (0..matmul_token_tile) |j| {
+                    const gv: VecF64 = ctx.dout[(t + j) * ctx.out_dim + o ..][0..simd_lanes].*;
+                    acc[j] += wv * gv;
+                }
+            }
+            inline for (0..matmul_token_tile) |j| {
+                var sum: f64 = @reduce(.Add, acc[j]);
+                var oo = vec_out;
+                while (oo < ctx.out_dim) : (oo += 1) {
+                    sum += ctx.w[w_base + oo] * ctx.dout[(t + j) * ctx.out_dim + oo];
+                }
+                ctx.dx[(t + j) * ctx.in_dim + i] = sum;
+            }
+        }
+    }
+    while (t < token_end) : (t += 1) {
+        for (0..ctx.in_dim) |i| {
+            const w_row = ctx.w[i * ctx.out_dim .. (i + 1) * ctx.out_dim];
+            const dout_row = ctx.dout[t * ctx.out_dim .. (t + 1) * ctx.out_dim];
+            ctx.dx[t * ctx.in_dim + i] = dotF64(w_row, dout_row);
+        }
     }
 }
 
@@ -3566,30 +3803,13 @@ fn linearBackward(
     @memset(dx, 0.0);
     if (train_threads > 1 and tokens * in_dim * out_dim >= parallel_work_threshold) {
         // Split the two accumulator targets so threads never write the same element:
-        // dw/db are partitioned by output feature, dx by (token, input feature).
+        // dw/db are partitioned by output feature, dx by token tile.
         runRange(LinearBwdWeightCtx, LinearBwdWeightCtx{ .x = x, .dout = dout, .dw = dw, .db = db, .tokens = tokens, .in_dim = in_dim, .out_dim = out_dim }, linearBackwardWeightRange, out_dim);
-        runRange(LinearBwdInputCtx, LinearBwdInputCtx{ .w = w, .dout = dout, .dx = dx, .in_dim = in_dim, .out_dim = out_dim }, linearBackwardInputRange, tokens * in_dim);
+        runRange(LinearBwdInputCtx, LinearBwdInputCtx{ .w = w, .dout = dout, .dx = dx, .in_dim = in_dim, .out_dim = out_dim }, linearBackwardInputRange, tokens);
         return;
     }
-    for (0..tokens) |t| {
-        const x_row = x[t * in_dim .. (t + 1) * in_dim];
-        const dout_row = dout[t * out_dim .. (t + 1) * out_dim];
-        const dx_row = dx[t * in_dim .. (t + 1) * in_dim];
-        if (db) |bb| {
-            for (bb, dout_row) |*b_o, g| b_o.* += g;
-        }
-        for (0..in_dim) |i| {
-            const xi = x_row[i];
-            const w_row = w[i * out_dim .. (i + 1) * out_dim];
-            const dw_row = dw[i * out_dim .. (i + 1) * out_dim];
-            var dx_acc: f64 = 0.0;
-            for (w_row, dw_row, dout_row) |wv, *dw_o, g| {
-                dw_o.* += xi * g;
-                dx_acc += wv * g;
-            }
-            dx_row[i] += dx_acc;
-        }
-    }
+    linearBackwardWeightRange(.{ .x = x, .dout = dout, .dw = dw, .db = db, .tokens = tokens, .in_dim = in_dim, .out_dim = out_dim }, 0, out_dim);
+    linearBackwardInputRange(.{ .w = w, .dout = dout, .dx = dx, .in_dim = in_dim, .out_dim = out_dim }, 0, tokens);
 }
 
 fn layerNormForward(
@@ -3602,18 +3822,34 @@ fn layerNormForward(
 ) void {
     const dim = x_row.len;
     const dim_f: f64 = @floatFromInt(dim);
-    var mean: f64 = 0.0;
-    for (x_row) |value| mean += value;
-    mean /= dim_f;
-    var variance: f64 = 0.0;
-    for (x_row) |value| {
-        const diff = value - mean;
+    const mean = sumF64(x_row) / dim_f;
+    const meanv: VecF64 = @splat(mean);
+    var i: usize = 0;
+    var var_acc: VecF64 = @splat(0.0);
+    while (i + simd_lanes <= dim) : (i += simd_lanes) {
+        const xv: VecF64 = x_row[i..][0..simd_lanes].*;
+        const diff = xv - meanv;
+        var_acc += diff * diff;
+    }
+    var variance: f64 = @reduce(.Add, var_acc);
+    while (i < dim) : (i += 1) {
+        const diff = x_row[i] - mean;
         variance += diff * diff;
     }
     variance /= dim_f;
     const inv_std = 1.0 / @sqrt(variance + 1e-5);
     inv_std_out.* = inv_std;
-    for (0..dim) |i| {
+    const invv: VecF64 = @splat(inv_std);
+    i = 0;
+    while (i + simd_lanes <= dim) : (i += simd_lanes) {
+        const xv: VecF64 = x_row[i..][0..simd_lanes].*;
+        const gv: VecF64 = gamma[i..][0..simd_lanes].*;
+        const bv: VecF64 = beta[i..][0..simd_lanes].*;
+        const xhat = (xv - meanv) * invv;
+        xhat_row[i..][0..simd_lanes].* = xhat;
+        out_row[i..][0..simd_lanes].* = xhat * gv + bv;
+    }
+    while (i < dim) : (i += 1) {
         const xhat = (x_row[i] - mean) * inv_std;
         xhat_row[i] = xhat;
         out_row[i] = xhat * gamma[i] + beta[i];
@@ -3631,18 +3867,46 @@ fn layerNormBackward(
 ) void {
     const dim = dy_row.len;
     const inv_dim = 1.0 / @as(f64, @floatFromInt(dim));
-    var sum_dxhat: f64 = 0.0;
-    var sum_dxhat_xhat: f64 = 0.0;
-    for (0..dim) |i| {
+    var i: usize = 0;
+    var sum_dx_v: VecF64 = @splat(0.0);
+    var sum_dxx_v: VecF64 = @splat(0.0);
+    while (i + simd_lanes <= dim) : (i += simd_lanes) {
+        const dy: VecF64 = dy_row[i..][0..simd_lanes].*;
+        const xh: VecF64 = xhat_row[i..][0..simd_lanes].*;
+        const g: VecF64 = gamma[i..][0..simd_lanes].*;
+        var dg: VecF64 = dgamma[i..][0..simd_lanes].*;
+        dg += dy * xh;
+        dgamma[i..][0..simd_lanes].* = dg;
+        var db: VecF64 = dbeta[i..][0..simd_lanes].*;
+        db += dy;
+        dbeta[i..][0..simd_lanes].* = db;
+        const dxhat = dy * g;
+        sum_dx_v += dxhat;
+        sum_dxx_v += dxhat * xh;
+    }
+    var sum_dxhat: f64 = @reduce(.Add, sum_dx_v);
+    var sum_dxhat_xhat: f64 = @reduce(.Add, sum_dxx_v);
+    while (i < dim) : (i += 1) {
         dgamma[i] += dy_row[i] * xhat_row[i];
         dbeta[i] += dy_row[i];
         const dxhat = dy_row[i] * gamma[i];
         sum_dxhat += dxhat;
         sum_dxhat_xhat += dxhat * xhat_row[i];
     }
-    for (0..dim) |i| {
+    const mean_coeff = sum_dxhat * inv_dim;
+    const xhat_coeff = sum_dxhat_xhat * inv_dim;
+    i = 0;
+    while (i + simd_lanes <= dim) : (i += simd_lanes) {
+        const dy: VecF64 = dy_row[i..][0..simd_lanes].*;
+        const xh: VecF64 = xhat_row[i..][0..simd_lanes].*;
+        const g: VecF64 = gamma[i..][0..simd_lanes].*;
+        const dxhat = dy * g;
+        const dx = dxhat - @as(VecF64, @splat(mean_coeff)) - xh * @as(VecF64, @splat(xhat_coeff));
+        dx_row[i..][0..simd_lanes].* = dx * @as(VecF64, @splat(inv_std));
+    }
+    while (i < dim) : (i += 1) {
         const dxhat = dy_row[i] * gamma[i];
-        dx_row[i] = inv_std * (dxhat - sum_dxhat * inv_dim - xhat_row[i] * sum_dxhat_xhat * inv_dim);
+        dx_row[i] = inv_std * (dxhat - mean_coeff - xhat_row[i] * xhat_coeff);
     }
 }
 
@@ -3672,38 +3936,36 @@ fn attentionBackward(
         const h_off = h * head_dim;
         const h_base = h * t_count * t_count;
         for (0..t_count) |t| {
+            const dctx_row = d_ctx_out[t * dim + h_off ..][0..head_dim];
             for (0..t + 1) |u| {
-                var dp: f64 = 0.0;
-                for (0..head_dim) |d| {
-                    dp += d_ctx_out[t * dim + h_off + d] * v[u * dim + h_off + d];
-                }
-                dp_row[u] = dp;
+                const v_row = v[u * dim + h_off ..][0..head_dim];
+                dp_row[u] = dotF64(dctx_row, v_row);
             }
 
             for (0..t + 1) |u| {
                 const p = probs[h_base + t * t_count + u];
-                for (0..head_dim) |d| {
-                    dv[u * dim + h_off + d] += p * d_ctx_out[t * dim + h_off + d];
-                }
+                const dv_row = dv[u * dim + h_off ..][0..head_dim];
+                axpy(dv_row, p, dctx_row);
             }
 
-            var dot: f64 = 0.0;
-            for (0..t + 1) |u| dot += probs[h_base + t * t_count + u] * dp_row[u];
+            const dot = dotF64(probs[h_base + t * t_count ..][0..t + 1], dp_row[0 .. t + 1]);
             for (0..t + 1) |u| {
-                ds_row[u] = probs[h_base + t * t_count + u] * (dp_row[u] - dot);
+                const p = probs[h_base + t * t_count + u];
+                ds_row[u] = p * (dp_row[u] - dot) * inv_sqrt;
             }
 
-            for (0..head_dim) |d| {
-                var acc: f64 = 0.0;
-                for (0..t + 1) |u| acc += ds_row[u] * k[u * dim + h_off + d];
-                dq[t * dim + h_off + d] += acc * inv_sqrt;
-            }
-
+            const dq_row = dq[t * dim + h_off ..][0..head_dim];
             for (0..t + 1) |u| {
-                const ds = ds_row[u] * inv_sqrt;
-                for (0..head_dim) |d| {
-                    dk[u * dim + h_off + d] += ds * q[t * dim + h_off + d];
-                }
+                const ds = ds_row[u];
+                const k_row = k[u * dim + h_off ..][0..head_dim];
+                axpy(dq_row, ds, k_row);
+            }
+
+            const q_row = q[t * dim + h_off ..][0..head_dim];
+            for (0..t + 1) |u| {
+                const ds = ds_row[u];
+                const dk_row = dk[u * dim + h_off ..][0..head_dim];
+                axpy(dk_row, ds, q_row);
             }
         }
     }
@@ -4626,4 +4888,87 @@ test "fused QKV int8 matches separate linearForward" {
         for (kf, ks) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-9);
         for (vf, vs) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-9);
     }
+}
+
+test "tiled dense matmul and backward match scalar reference" {
+    const allocator = std.testing.allocator;
+    const tokens: usize = 19;
+    const in_dim: usize = 13;
+    const out_dim: usize = 29;
+    var prng = std.Random.DefaultPrng.init(1234);
+    const rng = prng.random();
+    const x = try allocator.alloc(f64, tokens * in_dim);
+    defer allocator.free(x);
+    const w = try allocator.alloc(f64, in_dim * out_dim);
+    defer allocator.free(w);
+    const b = try allocator.alloc(f64, out_dim);
+    defer allocator.free(b);
+    const dout = try allocator.alloc(f64, tokens * out_dim);
+    defer allocator.free(dout);
+    for (x) |*v| v.* = rng.float(f64) * 2.0 - 1.0;
+    for (w) |*v| v.* = rng.float(f64) * 2.0 - 1.0;
+    for (b) |*v| v.* = rng.float(f64) * 2.0 - 1.0;
+    for (dout) |*v| v.* = rng.float(f64) * 2.0 - 1.0;
+
+    const out = try allocator.alloc(f64, tokens * out_dim);
+    defer allocator.free(out);
+    linearForwardFloatRange(w, x, b, out, in_dim, out_dim, 0, tokens);
+    for (0..tokens) |t| {
+        for (0..out_dim) |o| {
+            var expected = b[o];
+            for (0..in_dim) |i| expected += x[t * in_dim + i] * w[i * out_dim + o];
+            try std.testing.expectApproxEqAbs(expected, out[t * out_dim + o], 1e-11);
+        }
+    }
+
+    const dx_ref = try allocator.alloc(f64, tokens * in_dim);
+    defer allocator.free(dx_ref);
+    const dw_ref = try allocator.alloc(f64, in_dim * out_dim);
+    defer allocator.free(dw_ref);
+    const db_ref = try allocator.alloc(f64, out_dim);
+    defer allocator.free(db_ref);
+    @memset(dx_ref, 0.0);
+    @memset(dw_ref, 0.0);
+    @memset(db_ref, 0.0);
+    for (0..tokens) |t| {
+        for (0..out_dim) |o| {
+            const g = dout[t * out_dim + o];
+            db_ref[o] += g;
+            for (0..in_dim) |i| {
+                dx_ref[t * in_dim + i] += w[i * out_dim + o] * g;
+                dw_ref[i * out_dim + o] += x[t * in_dim + i] * g;
+            }
+        }
+    }
+
+    const dx = try allocator.alloc(f64, tokens * in_dim);
+    defer allocator.free(dx);
+    const dw = try allocator.alloc(f64, in_dim * out_dim);
+    defer allocator.free(dw);
+    const db = try allocator.alloc(f64, out_dim);
+    defer allocator.free(db);
+
+    const prev_threads = threadCount();
+    defer setThreads(prev_threads);
+    setThreads(1);
+    @memset(dw, 0.0);
+    @memset(db, 0.0);
+    linearBackward(x, w, dout, dx, dw, db, tokens, in_dim, out_dim);
+    for (dx, dx_ref) |a, e| try std.testing.expectApproxEqAbs(e, a, 1e-9);
+    for (dw, dw_ref) |a, e| try std.testing.expectApproxEqAbs(e, a, 1e-9);
+    for (db, db_ref) |a, e| try std.testing.expectApproxEqAbs(e, a, 1e-9);
+
+    // Worker partitions split by output feature / token range must match too.
+    @memset(dw, 0.0);
+    @memset(db, 0.0);
+    const wctx = LinearBwdWeightCtx{ .x = x, .dout = dout, .dw = dw, .db = db, .tokens = tokens, .in_dim = in_dim, .out_dim = out_dim };
+    linearBackwardWeightRange(wctx, 0, 11);
+    linearBackwardWeightRange(wctx, 11, out_dim);
+    const ictx = LinearBwdInputCtx{ .w = w, .dout = dout, .dx = dx, .in_dim = in_dim, .out_dim = out_dim };
+    linearBackwardInputRange(ictx, 0, 5);
+    linearBackwardInputRange(ictx, 5, 12);
+    linearBackwardInputRange(ictx, 12, tokens);
+    for (dx, dx_ref) |a, e| try std.testing.expectApproxEqAbs(e, a, 1e-9);
+    for (dw, dw_ref) |a, e| try std.testing.expectApproxEqAbs(e, a, 1e-9);
+    for (db, db_ref) |a, e| try std.testing.expectApproxEqAbs(e, a, 1e-9);
 }
