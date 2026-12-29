@@ -53,6 +53,8 @@ fn runMain(init: std.process.Init) !void {
         return rlm_cmd.runMain(allocator, init.io, rest);
     } else if (std.mem.eql(u8, cmd, "merge")) {
         return server.runMerge(init, allocator, rest);
+    } else if (std.mem.eql(u8, cmd, "qa-merge")) {
+        return gx_ai.qa.runMergeCmd(init, allocator, rest);
     } else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-v")) {
         const line = try std.fmt.allocPrint(allocator, "gx_ai {s}\n", .{version});
         try std.Io.File.stdout().writeStreamingAll(init.io, line);
@@ -146,6 +148,7 @@ const usage_text =
     \\  gx_ai lm [options]                        Train/run transformer LM (experimental)
     \\  gx_ai rlm [options]                       Train/run constant-state recurrent LM (experimental)
     \\  gx_ai merge [options] --out path          Bundle QA, LM, and optional BPE tokenizer
+    \\  gx_ai qa-merge --out path <inputs...>     Merge trained QA model chunks into one model
     \\  gx_ai version                             Print version (also --version / -v)
     \\  gx_ai upgrade                             Upgrade to the latest release
     \\  gx_ai help                                Show this help (also --help / -h)

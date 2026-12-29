@@ -1059,6 +1059,20 @@ fn buildRephrasePrompt(
     try out.appendSlice(allocator, fact.q);
     try out.appendSlice(allocator, "\nA: ");
     try out.appendSlice(allocator, fact.a);
+    if (fact.title.len > 0) {
+        try out.appendSlice(allocator, "\nTitle: ");
+        try out.appendSlice(allocator, fact.title);
+    }
+    if (fact.context.len > 0) {
+        try out.appendSlice(allocator, "\nContext: ");
+        const cap: usize = 512;
+        if (fact.context.len > cap) {
+            try out.appendSlice(allocator, fact.context[0..cap]);
+            try out.appendSlice(allocator, "...");
+        } else {
+            try out.appendSlice(allocator, fact.context);
+        }
+    }
     try out.appendSlice(allocator, "\n\nShort answer:");
     return out.toOwnedSlice(allocator);
 }
@@ -1136,6 +1150,8 @@ pub fn rephraseGrounded(reply: []const u8, fact: qa.Fact) bool {
         var fact_nums_len: usize = 0;
         collectNumbers(fact.q, &fact_nums_buf, &fact_nums_len);
         collectNumbers(fact.a, &fact_nums_buf, &fact_nums_len);
+        collectNumbers(fact.title, &fact_nums_buf, &fact_nums_len);
+        collectNumbers(fact.context, &fact_nums_buf, &fact_nums_len);
         for (reply_nums_buf[0..reply_nums_len]) |rnum| {
             var found = false;
             for (fact_nums_buf[0..fact_nums_len]) |fnum| {
@@ -1151,7 +1167,7 @@ pub fn rephraseGrounded(reply: []const u8, fact: qa.Fact) bool {
     // The reply must share key words from the fact (at least two when the fact has two).
     var key_buf: [64][]const u8 = undefined;
     var key_len: usize = 0;
-    inline for (.{ fact.q, fact.a }) |part| {
+    inline for (.{ fact.q, fact.a, fact.title }) |part| {
         var kit = std.mem.tokenizeAny(u8, part, word_separators);
         while (kit.next()) |w| {
             if (w.len < 4 or w.len > 32) continue;
@@ -1534,6 +1550,20 @@ fn handleRequest(
                             try facts_ctx.appendSlice(arena, f.q);
                             try facts_ctx.appendSlice(arena, "\n  A: ");
                             try facts_ctx.appendSlice(arena, f.a);
+                            if (f.title.len > 0) {
+                                try facts_ctx.appendSlice(arena, "\n  Title: ");
+                                try facts_ctx.appendSlice(arena, f.title);
+                            }
+                            if (f.context.len > 0) {
+                                try facts_ctx.appendSlice(arena, "\n  Context: ");
+                                const cap: usize = 256;
+                                if (f.context.len > cap) {
+                                    try facts_ctx.appendSlice(arena, f.context[0..cap]);
+                                    try facts_ctx.appendSlice(arena, "...");
+                                } else {
+                                    try facts_ctx.appendSlice(arena, f.context);
+                                }
+                            }
                             try facts_ctx.appendSlice(arena, "\n");
                         }
                     }

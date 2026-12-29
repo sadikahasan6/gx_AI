@@ -15,7 +15,7 @@ pub const Sections = struct {
 };
 
 pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, qa_path: ?[]const u8, lm_path: ?[]const u8, tok_path: ?[]const u8) !void {
-    const qa_bytes: []u8 = if (qa_path) |p| try std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(64 * 1024 * 1024)) else &.{};
+    const qa_bytes: []u8 = if (qa_path) |p| try std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(1024 * 1024 * 1024)) else &.{};
     defer if (qa_path != null) allocator.free(qa_bytes);
     const lm_bytes: []u8 = if (lm_path) |p| try std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(256 * 1024 * 1024)) else &.{};
     defer if (lm_path != null) allocator.free(lm_bytes);

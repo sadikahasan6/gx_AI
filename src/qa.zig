@@ -8,17 +8,20 @@ const std = @import("std");
 pub const Fact = struct {
     q: []const u8,
     a: []const u8,
+    title: []const u8 = "",
+    context: []const u8 = "",
 };
 
 const feature_count = 2048;
-const train_epochs = 1200;
+const train_epochs = 200;
 const learning_rate: f64 = 0.1;
 pub const min_confidence: f64 = 0.25;
+
 
 // Model file: tag (11 bytes), 1 pad byte, class count u32, feature count u32.
 const save_tag = "gx_ai-qa-v1";
 const save_header_len = 20;
-const max_model_file_bytes = 64 * 1024 * 1024;
+const max_model_file_bytes = 1024 * 1024 * 1024;
 
 pub const Model = struct {
     class_count: usize,
@@ -38,7 +41,7 @@ pub const Model = struct {
         defer allocator.free(probs);
         for (0..train_epochs) |epoch| {
             for (facts, 0..) |fact, class| {
-                const features = featureVector(fact.q);
+                const features = factFeatureVector(fact);
                 self.softmax(&features, probs);
                 for (0..self.class_count) |c| {
                     const target: f64 = if (c == class) 1.0 else 0.0;
@@ -53,7 +56,7 @@ pub const Model = struct {
             // Stop early when every training fact is classified with confidence.
             var correct: usize = 0;
             for (facts, 0..) |fact, class| {
-                const features = featureVector(fact.q);
+                const features = factFeatureVector(fact);
                 self.softmax(&features, probs);
                 var best: usize = 0;
                 for (probs[1..], 1..) |p, i| {
@@ -165,7 +168,9 @@ pub const Model = struct {
         var hits: f64 = 0;
         for (terms) |term| {
             if (containsToken(fact.q, term)) {
-                hits += 1;
+                hits += 1.0;
+            } else if (fact.title.len > 0 and containsToken(fact.title, term)) {
+                hits += 0.75;
             } else if (containsToken(fact.a, term)) {
                 hits += 0.25;
             }
@@ -264,6 +269,8 @@ pub const ModelBundle = struct {
         for (self.facts) |f| {
             allocator.free(@constCast(f.q));
             allocator.free(@constCast(f.a));
+            if (f.title.len > 0) allocator.free(@constCast(f.title));
+            if (f.context.len > 0) allocator.free(@constCast(f.context));
         }
         allocator.free(self.facts);
         allocator.free(self.model.weights);
@@ -281,13 +288,14 @@ pub fn saveBundle(self: *const Model, io: std.Io, path: []const u8, facts: []con
     try file_writer.interface.flush();
 }
 
-/// Write a compact v4 sparse bundle (only non-zero weights stored as (u16 idx, f32 val)).
+/// Write a compact v5 sparse bundle (only non-zero weights stored as (u16 idx, f32 val)).
+/// Each fact stores question, answer, title, and context.
 pub fn writeBundleTo(self: *const Model, w: *std.Io.Writer, facts: []const Fact) !void {
     if (self.class_count > std.math.maxInt(u32)) return error.ModelTooLarge;
     if (facts.len != self.class_count) return error.FactCountMismatch;
 
     var header: [save_header_len]u8 = @splat(0);
-    @memcpy(header[0..11], "gx_ai-qa-v4");
+    @memcpy(header[0..11], "gx_ai-qa-v5");
     std.mem.writeInt(u32, header[12..16], @intCast(self.class_count), .little);
     std.mem.writeInt(u32, header[16..20], @intCast(feature_count), .little);
     try w.writeAll(&header);
@@ -312,17 +320,32 @@ pub fn writeBundleTo(self: *const Model, w: *std.Io.Writer, facts: []const Fact)
     }
 
     for (facts) |f| {
-        if (f.q.len > std.math.maxInt(u32) or f.a.len > std.math.maxInt(u32)) return error.FactTooLarge;
-        var lens: [8]u8 = undefined;
+        if (f.q.len > std.math.maxInt(u32) or f.a.len > std.math.maxInt(u32) or
+            f.title.len > std.math.maxInt(u32) or f.context.len > std.math.maxInt(u32))
+            return error.FactTooLarge;
+        var lens: [16]u8 = undefined;
         std.mem.writeInt(u32, lens[0..4], @intCast(f.q.len), .little);
         std.mem.writeInt(u32, lens[4..8], @intCast(f.a.len), .little);
+        std.mem.writeInt(u32, lens[8..12], @intCast(f.title.len), .little);
+        std.mem.writeInt(u32, lens[12..16], @intCast(f.context.len), .little);
         try w.writeAll(&lens);
         try w.writeAll(f.q);
         try w.writeAll(f.a);
+        try w.writeAll(f.title);
+        try w.writeAll(f.context);
     }
 }
 
-/// Load a self-contained model bundle (v4 sparse f32, v3 f32, v2 f64, v1 weights-only).
+fn readFactString(allocator: std.mem.Allocator, data: []const u8, offset: *usize, len: usize) ![]const u8 {
+    const end = std.math.add(usize, offset.*, len) catch return error.InvalidFile;
+    if (end > data.len) return error.InvalidFile;
+    if (len == 0) return "";
+    const s = try allocator.dupe(u8, data[offset.*..end]);
+    offset.* = end;
+    return s;
+}
+
+/// Load a self-contained model bundle (v5/v4 sparse f32, v3 f32, v2 f64, v1 weights-only).
 pub fn loadBundle(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !ModelBundle {
     const data = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_model_file_bytes));
     defer allocator.free(data);
@@ -332,11 +355,12 @@ pub fn loadBundle(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !M
 /// Load a self-contained model bundle directly from memory.
 pub fn loadBundleFromBytes(allocator: std.mem.Allocator, data: []const u8) !ModelBundle {
     if (data.len < save_header_len) return error.InvalidFile;
+    const is_v5 = std.mem.eql(u8, data[0..11], "gx_ai-qa-v5");
     const is_v4 = std.mem.eql(u8, data[0..11], "gx_ai-qa-v4");
     const is_v3 = std.mem.eql(u8, data[0..11], "gx_ai-qa-v3");
     const is_v2 = std.mem.eql(u8, data[0..11], "gx_ai-qa-v2");
     const is_v1 = std.mem.eql(u8, data[0..save_tag.len], save_tag);
-    if (!is_v4 and !is_v3 and !is_v2 and !is_v1) return error.InvalidFile;
+    if (!is_v5 and !is_v4 and !is_v3 and !is_v2 and !is_v1) return error.InvalidFile;
 
     const class_count: usize = std.mem.readInt(u32, data[12..16], .little);
     const stored_features = std.mem.readInt(u32, data[16..20], .little);
@@ -344,7 +368,7 @@ pub fn loadBundleFromBytes(allocator: std.mem.Allocator, data: []const u8) !Mode
 
     var offset: usize = save_header_len;
 
-    const model = if (is_v4) blk: {
+    const model = if (is_v5 or is_v4) blk: {
         const m = try Model.init(allocator, class_count);
         errdefer {
             allocator.free(m.weights);
@@ -390,27 +414,221 @@ pub fn loadBundleFromBytes(allocator: std.mem.Allocator, data: []const u8) !Mode
     const facts = try allocator.alloc(Fact, class_count);
     var loaded: usize = 0;
     errdefer {
-        for (facts[0..loaded]) |f| { allocator.free(@constCast(f.q)); allocator.free(@constCast(f.a)); }
+        for (facts[0..loaded]) |f| {
+            allocator.free(@constCast(f.q));
+            allocator.free(@constCast(f.a));
+            if (f.title.len > 0) allocator.free(@constCast(f.title));
+            if (f.context.len > 0) allocator.free(@constCast(f.context));
+        }
         allocator.free(facts);
     }
     for (0..class_count) |idx| {
-        const len_end = std.math.add(usize, offset, 8) catch return error.InvalidFile;
+        const hdr_len: usize = if (is_v5) 16 else 8;
+        const len_end = std.math.add(usize, offset, hdr_len) catch return error.InvalidFile;
         if (len_end > data.len) return error.InvalidFile;
         const q_len: usize = std.mem.readInt(u32, data[offset..][0..4], .little);
         const a_len: usize = std.mem.readInt(u32, data[offset + 4 ..][0..4], .little);
+        const title_len: usize = if (is_v5) std.mem.readInt(u32, data[offset + 8 ..][0..4], .little) else 0;
+        const context_len: usize = if (is_v5) std.mem.readInt(u32, data[offset + 12 ..][0..4], .little) else 0;
         offset = len_end;
-        const q_end = std.math.add(usize, offset, q_len) catch return error.InvalidFile;
-        const a_end = std.math.add(usize, q_end, a_len) catch return error.InvalidFile;
-        if (a_end > data.len) return error.InvalidFile;
-        const q = try allocator.dupe(u8, data[offset..q_end]);
-        offset = q_end;
-        const a = try allocator.dupe(u8, data[offset..a_end]);
-        offset = a_end;
-        facts[idx] = .{ .q = q, .a = a };
+
+        const q = try readFactString(allocator, data, &offset, q_len);
+        errdefer if (q.len > 0) allocator.free(@constCast(q));
+        const a = try readFactString(allocator, data, &offset, a_len);
+        errdefer if (a.len > 0) allocator.free(@constCast(a));
+        const title = try readFactString(allocator, data, &offset, title_len);
+        errdefer if (title.len > 0) allocator.free(@constCast(title));
+        const context = try readFactString(allocator, data, &offset, context_len);
+        errdefer if (context.len > 0) allocator.free(@constCast(context));
+
+        facts[idx] = .{ .q = q, .a = a, .title = title, .context = context };
         loaded += 1;
     }
     if (offset != data.len) return error.InvalidFile;
     return .{ .model = model, .facts = facts };
+}
+
+pub const MergeStats = struct {
+    facts: usize,
+    duplicates: usize,
+    conflicts: usize,
+};
+
+/// Merge trained QA model bundles into one model. Facts and classifier rows
+/// are concatenated; duplicate questions are kept once (first model wins).
+pub fn mergeBundles(allocator: std.mem.Allocator, io: std.Io, inputs: []const []const u8, out_path: []const u8) !MergeStats {
+    if (inputs.len == 0) return error.NoInput;
+    var merged_facts: std.ArrayList(Fact) = .empty;
+    defer {
+        for (merged_facts.items) |f| {
+            allocator.free(@constCast(f.q));
+            allocator.free(@constCast(f.a));
+            if (f.title.len > 0) allocator.free(@constCast(f.title));
+            if (f.context.len > 0) allocator.free(@constCast(f.context));
+        }
+        merged_facts.deinit(allocator);
+    }
+    var rows: std.ArrayList([feature_count]f64) = .empty;
+    defer rows.deinit(allocator);
+    var biases: std.ArrayList(f64) = .empty;
+    defer biases.deinit(allocator);
+    var seen = std.StringHashMap([]const u8).init(allocator);
+    defer seen.deinit();
+
+    // Pre-count facts so the merged arrays can be reserved at their final
+    // size. This avoids ArrayList growth doubling, which would otherwise
+    // peak at roughly twice the final memory and can OOM on large merges.
+    var total_input_facts: usize = 0;
+    for (inputs) |path| {
+        var bundle = loadBundle(allocator, io, path) catch continue;
+        total_input_facts += bundle.facts.len;
+        bundle.deinit(allocator);
+    }
+    rows.ensureTotalCapacity(allocator, total_input_facts) catch {};
+    biases.ensureTotalCapacity(allocator, total_input_facts) catch {};
+    merged_facts.ensureTotalCapacity(allocator, total_input_facts) catch {};
+    seen.ensureTotalCapacity(@intCast(total_input_facts)) catch {};
+
+    var duplicates: usize = 0;
+    var conflicts: usize = 0;
+    for (inputs) |path| {
+        var bundle = loadBundle(allocator, io, path) catch |err| {
+            std.debug.print("Could not load QA model {s}: {s}\n", .{ path, @errorName(err) });
+            return err;
+        };
+        defer bundle.deinit(allocator);
+        if (bundle.facts.len != bundle.model.class_count) return error.InvalidFile;
+        for (bundle.facts, 0..) |f, ci| {
+            if (seen.get(f.q)) |kept_answer| {
+                duplicates += 1;
+                if (!std.mem.eql(u8, kept_answer, f.a)) {
+                    conflicts += 1;
+                    std.debug.print("Warning: conflicting answers for \"{s}\" (kept answer differs).\n", .{f.q});
+                }
+                continue;
+            }
+            const q = try allocator.dupe(u8, f.q);
+            const a = allocator.dupe(u8, f.a) catch |err| {
+                allocator.free(q);
+                return err;
+            };
+            const title: []const u8 = if (f.title.len > 0) allocator.dupe(u8, f.title) catch |err| {
+                allocator.free(q);
+                allocator.free(a);
+                return err;
+            } else "";
+            const context: []const u8 = if (f.context.len > 0) allocator.dupe(u8, f.context) catch |err| {
+                allocator.free(q);
+                allocator.free(a);
+                if (title.len > 0) allocator.free(@constCast(title));
+                return err;
+            } else "";
+            merged_facts.append(allocator, .{ .q = q, .a = a, .title = title, .context = context }) catch |err| {
+                allocator.free(q);
+                allocator.free(a);
+                if (title.len > 0) allocator.free(@constCast(title));
+                if (context.len > 0) allocator.free(@constCast(context));
+                return err;
+            };
+            try rows.append(allocator, bundle.model.weights[ci]);
+            try biases.append(allocator, bundle.model.bias[ci]);
+            try seen.put(q, a);
+        }
+    }
+    if (merged_facts.items.len == 0) return error.NoFacts;
+
+    const merged = Model{
+        .class_count = merged_facts.items.len,
+        .weights = try rows.toOwnedSlice(allocator),
+        .bias = try biases.toOwnedSlice(allocator),
+    };
+    defer allocator.free(merged.weights);
+    defer allocator.free(merged.bias);
+
+    if (estimatedBundleBytes(&merged, merged_facts.items) > max_model_file_bytes) {
+        std.debug.print("Warning: merged model is larger than 1 GB. `gx_ai serve` cannot load files over 1 GB.\n", .{});
+    }
+    try saveBundle(&merged, io, out_path, merged_facts.items);
+    return .{ .facts = merged_facts.items.len, .duplicates = duplicates, .conflicts = conflicts };
+}
+
+fn estimatedBundleBytes(model: *const Model, facts: []const Fact) usize {
+    var total: usize = save_header_len;
+    for (model.weights) |row| {
+        var nnz: usize = 0;
+        for (row) |value| {
+            if (@as(f32, @floatCast(value)) != 0.0) nnz += 1;
+        }
+        total += 2 + nnz * 6 + 4;
+    }
+    for (facts) |f| total += 16 + f.q.len + f.a.len + f.title.len + f.context.len;
+    return total;
+}
+
+const qa_merge_usage =
+    \\Usage: gx_ai qa-merge --out <merged.model> <chunk.model>...
+    \\       gx_ai qa-merge --out <merged.model> --in <chunk.model> [--in <chunk.model>...]
+    \\
+    \\Options:
+    \\  --in <path>         Input QA model file (repeatable)
+    \\  --out, -o <path>    Output merged QA model path (required)
+    \\  --help, -h          Show this help
+    \\
+    \\Notes:
+    \\  - Merges facts and classifier rows from trained QA models.
+    \\  - Duplicate questions are kept once (first model wins).
+    \\  - Output must stay under 1 GB to load in `gx_ai serve`.
+    \\
+;
+
+fn nextOptionValue(args: []const []const u8, i: *usize, inline_value: ?[]const u8, flag: []const u8) ![]const u8 {
+    if (inline_value) |v| return v;
+    if (i.* + 1 >= args.len) {
+        std.debug.print("Missing value for {s}\n", .{flag});
+        return error.MissingValue;
+    }
+    i.* += 1;
+    return args[i.*];
+}
+
+/// CLI entry point for `gx_ai qa-merge`.
+pub fn runMergeCmd(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
+    const io = init.io;
+    var out_path: ?[]const u8 = null;
+    var inputs: std.ArrayList([]const u8) = .empty;
+    defer inputs.deinit(allocator);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const raw = args[i];
+        const eq = std.mem.indexOfScalar(u8, raw, '=');
+        const a = if (eq) |idx| raw[0..idx] else raw;
+        const val: ?[]const u8 = if (eq) |idx| raw[idx + 1 ..] else null;
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            std.Io.File.stdout().writeStreamingAll(io, qa_merge_usage) catch {};
+            return;
+        } else if (std.mem.eql(u8, a, "--out") or std.mem.eql(u8, a, "-o")) {
+            out_path = try nextOptionValue(args, &i, val, a);
+        } else if (std.mem.eql(u8, a, "--in") or std.mem.eql(u8, a, "-i")) {
+            try inputs.append(allocator, try nextOptionValue(args, &i, val, a));
+        } else if (raw.len > 0 and raw[0] == '-') {
+            std.debug.print("Unknown argument: {s}\n{s}", .{ raw, qa_merge_usage });
+            return error.UnknownArgument;
+        } else {
+            try inputs.append(allocator, raw);
+        }
+    }
+    const out = out_path orelse {
+        std.debug.print("{s}", .{qa_merge_usage});
+        return error.MissingValue;
+    };
+    if (inputs.items.len == 0) {
+        std.debug.print("No input QA models given.\n{s}", .{qa_merge_usage});
+        return error.MissingValue;
+    }
+    // Use the page allocator for the merge: the arena allocator passed by
+    // main never frees, which would OOM on large merges.
+    const stats = try mergeBundles(std.heap.page_allocator, io, inputs.items, out);
+    std.debug.print("Merged {d} QA models into {s}: {d} facts ({d} duplicate(s) skipped).\n", .{ inputs.items.len, out, stats.facts, stats.duplicates });
 }
 
 fn readWeightsFrom(allocator: std.mem.Allocator, data: []const u8, class_count: usize, has_facts: bool, weights_f64: bool) !Model {
@@ -523,6 +741,32 @@ pub fn hasKnownWord(facts: []const Fact, text: []const u8) bool {
         var f_words: [64][]const u8 = undefined;
         var f_count = collectWords(fact.q, &f_store, &f_words, false);
         if (f_count == 0) f_count = collectWords(fact.q, &f_store, &f_words, true);
+        // include title words and a small cap of context words
+        if (f_count < 64 and fact.title.len > 0) {
+            var t_store: [128]u8 = undefined;
+            var t_words: [64][]const u8 = undefined;
+            var t_count = collectWords(fact.title, &t_store, &t_words, false);
+            if (t_count == 0) t_count = collectWords(fact.title, &t_store, &t_words, true);
+            var ti: usize = 0;
+            while (ti < t_count and f_count < 64) : (ti += 1) {
+                f_words[f_count] = t_words[ti];
+                f_count += 1;
+            }
+        }
+        // Small cap of context words, so hybrid answers can use context without
+        // making the known-word gate too loose.
+        if (f_count < 64 and fact.context.len > 0) {
+            var c_store: [256]u8 = undefined;
+            var c_words: [64][]const u8 = undefined;
+            var c_count = collectWords(fact.context, &c_store, &c_words, false);
+            if (c_count == 0) c_count = collectWords(fact.context, &c_store, &c_words, true);
+            var ci: usize = 0;
+            while (ci < c_count and ci < 8 and f_count < 64) : (ci += 1) {
+                f_words[f_count] = c_words[ci];
+                f_count += 1;
+            }
+        }
+
         for (q_words[0..q_count]) |qw| {
             for (f_words[0..f_count]) |fw| {
                 if (std.mem.eql(u8, qw, fw)) return true;
@@ -579,8 +823,8 @@ fn hashBytes(text: []const u8, seed: u64) usize {
 }
 
 const Sparse = struct {
-    indices: [64]usize = undefined,
-    values: [64]f64 = undefined,
+    indices: [128]usize = undefined,
+    values: [128]f64 = undefined,
     len: usize = 0,
 
     fn add(self: *Sparse, index: usize, value: f64) void {
@@ -597,6 +841,50 @@ const Sparse = struct {
         }
     }
 };
+
+/// Add weighted, normalized hashed features from one text field into a sparse vector.
+fn addTextFeatures(out: *Sparse, text: []const u8, weight: f64, max_words: usize) void {
+    var store: [512]u8 = undefined;
+    var word_slices: [64][]const u8 = undefined;
+    var word_count = collectWords(text, &store, &word_slices, false);
+    if (word_count == 0) word_count = collectWords(text, &store, &word_slices, true);
+    if (word_count > max_words) word_count = max_words;
+    if (word_count == 0) return;
+
+    var tmp = Sparse{};
+    for (word_slices[0..word_count], 0..) |word, i| {
+        tmp.add(hashBytes(word, 0), 1.0);
+        if (i + 1 < word_count) {
+            const next = word_slices[i + 1];
+            const bi = hashBytes(word, 1) ^ hashBytes(next, 2);
+            tmp.add(bi % feature_count, 0.5);
+        }
+    }
+    var norm: f64 = 0.0;
+    for (tmp.values[0..tmp.len]) |v| norm += v * v;
+    if (norm <= 0.0) return;
+    const scale = weight / @sqrt(norm);
+    for (tmp.indices[0..tmp.len], tmp.values[0..tmp.len]) |idx, v| {
+        out.add(idx, v * scale);
+    }
+}
+
+/// Feature vector for a stored fact: question with full weight, title with medium
+/// weight, and context with a small weight. Used at training time so the
+/// classifier rows also respond to title and context words.
+fn factFeatureVector(fact: Fact) Sparse {
+    var out = Sparse{};
+    addTextFeatures(&out, fact.q, 1.0, 64);
+    if (fact.title.len > 0) addTextFeatures(&out, fact.title, 0.5, 16);
+
+    var norm: f64 = 0.0;
+    for (out.values[0..out.len]) |v| norm += v * v;
+    if (norm > 0.0) {
+        const inv = 1.0 / @sqrt(norm);
+        for (out.values[0..out.len]) |*v| v.* *= inv;
+    }
+    return out;
+}
 
 /// Turn text into a normalized sparse bag of unigram and bigram hashed features.
 fn featureVector(text: []const u8) Sparse {
@@ -682,7 +970,7 @@ test "model save and load round trip" {
     try std.testing.expectError(error.InvalidFile, readFrom(std.testing.allocator, saved[0 .. saved.len - 1]));
 }
 
-test "qa v4 sparse bundle round trip is compact and exact" {
+test "qa sparse bundle round trip is compact and exact" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -701,7 +989,7 @@ test "qa v4 sparse bundle round trip is compact and exact" {
     var out: std.Io.Writer.Allocating = .init(arena);
     try writeBundleTo(&model, &out.writer, &test_facts);
     const saved = out.written();
-    // Sparse v4 must be dramatically smaller than dense f64 (2 * 2048 * 8 = 32KB).
+    // Sparse format must be dramatically smaller than dense f64 (2 * 2048 * 8 = 32KB).
     try std.testing.expect(saved.len < 2048);
 
     var bundle = try loadBundleFromBytes(std.testing.allocator, saved);
@@ -711,6 +999,111 @@ test "qa v4 sparse bundle round trip is compact and exact" {
     try std.testing.expectEqualStrings(test_facts[1].a, bundle.facts[got.class].a);
 
     try std.testing.expectError(error.InvalidFile, loadBundleFromBytes(std.testing.allocator, saved[0 .. saved.len - 1]));
+}
+
+test "qa v5 bundle keeps title and context beside q and a" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const test_facts = [_]Fact{
+        .{
+            .q = "Why is the sky blue",
+            .a = "Air scatters blue light more than red light.",
+            .title = "Rayleigh scattering",
+            .context = "Short waves scatter more in air than long waves.",
+        },
+        .{ .q = "What is gravity", .a = "Gravity pulls objects with mass toward each other." },
+    };
+    var model = try Model.init(std.testing.allocator, test_facts.len);
+    defer {
+        std.testing.allocator.free(model.weights);
+        std.testing.allocator.free(model.bias);
+    }
+    try model.train(std.testing.allocator, &test_facts);
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try writeBundleTo(&model, &out.writer, &test_facts);
+    const saved = out.written();
+
+    var bundle = try loadBundleFromBytes(std.testing.allocator, saved);
+    defer bundle.deinit(std.testing.allocator);
+    try std.testing.expectEqual(test_facts.len, bundle.facts.len);
+    try std.testing.expectEqualStrings("Rayleigh scattering", bundle.facts[0].title);
+    try std.testing.expectEqualStrings("Short waves scatter more in air than long waves.", bundle.facts[0].context);
+    try std.testing.expectEqualStrings("", bundle.facts[1].title);
+    try std.testing.expectEqualStrings("", bundle.facts[1].context);
+    try std.testing.expectError(error.InvalidFile, loadBundleFromBytes(std.testing.allocator, saved[0 .. saved.len - 1]));
+}
+
+/// Build an old v4 sparse QA file: facts store only q and a.
+fn writeV4SparseBundle(allocator: std.mem.Allocator, model: *const Model, facts: []const Fact) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    const w = &out.writer;
+    var header: [save_header_len]u8 = @splat(0);
+    @memcpy(header[0..11], "gx_ai-qa-v4");
+    std.mem.writeInt(u32, header[12..16], @intCast(model.class_count), .little);
+    std.mem.writeInt(u32, header[16..20], @intCast(feature_count), .little);
+    try w.writeAll(&header);
+    for (model.weights, model.bias) |row, bias_val| {
+        var nnz: u16 = 0;
+        for (row) |value| {
+            if (@as(f32, @floatCast(value)) != 0.0) nnz += 1;
+        }
+        var nnz_bytes: [2]u8 = undefined;
+        std.mem.writeInt(u16, &nnz_bytes, nnz, .little);
+        try w.writeAll(&nnz_bytes);
+        for (row, 0..) |value, idx| {
+            const v: f32 = @floatCast(value);
+            if (v == 0.0) continue;
+            var idx_bytes: [2]u8 = undefined;
+            std.mem.writeInt(u16, &idx_bytes, @intCast(idx), .little);
+            try w.writeAll(&idx_bytes);
+            try writeF32(w, v);
+        }
+        try writeF32(w, @floatCast(bias_val));
+    }
+    for (facts) |f| {
+        var lens: [8]u8 = undefined;
+        std.mem.writeInt(u32, lens[0..4], @intCast(f.q.len), .little);
+        std.mem.writeInt(u32, lens[4..8], @intCast(f.a.len), .little);
+        try w.writeAll(&lens);
+        try w.writeAll(f.q);
+        try w.writeAll(f.a);
+    }
+    return try out.toOwnedSlice();
+}
+
+test "qa v4 bundle loads with empty title and context" {
+    const allocator = std.testing.allocator;
+    const v4_facts = [_]Fact{
+        .{ .q = "Why is the sky blue", .a = "Air scatters blue light." },
+        .{ .q = "What is gravity", .a = "Gravity pulls objects with mass." },
+    };
+    var model = try Model.init(allocator, v4_facts.len);
+    defer {
+        allocator.free(model.weights);
+        allocator.free(model.bias);
+    }
+    model.weights[0][7] = 0.5;
+    model.weights[1][100] = -0.25;
+    model.bias[0] = 0.125;
+    model.bias[1] = -0.5;
+
+    const v4 = try writeV4SparseBundle(allocator, &model, &v4_facts);
+    defer allocator.free(v4);
+    var bundle = try loadBundleFromBytes(allocator, v4);
+    defer bundle.deinit(allocator);
+    try std.testing.expectEqual(v4_facts.len, bundle.facts.len);
+    for (v4_facts, 0..) |f, i| {
+        try std.testing.expectEqualStrings(f.q, bundle.facts[i].q);
+        try std.testing.expectEqualStrings(f.a, bundle.facts[i].a);
+        try std.testing.expectEqualStrings("", bundle.facts[i].title);
+        try std.testing.expectEqualStrings("", bundle.facts[i].context);
+    }
+    try std.testing.expectEqual(@as(f64, 0.5), bundle.model.weights[0][7]);
+    try std.testing.expectEqual(@as(f64, -0.25), bundle.model.weights[1][100]);
+    try std.testing.expectError(error.InvalidFile, loadBundleFromBytes(allocator, v4[0 .. v4.len - 1]));
 }
 
 /// Build an old dense QA file: v1 = f64 weights only, v2 = f64 weights + facts,
@@ -802,4 +1195,72 @@ test "qa v1, v2, and v3 bundles load weights and facts" {
     try std.testing.expectError(error.InvalidFile, loadBundleFromBytes(allocator, v1[0 .. v1.len - 1]));
     try std.testing.expectError(error.InvalidFile, loadBundleFromBytes(allocator, v2[0 .. v2.len - 1]));
     try std.testing.expectError(error.InvalidFile, loadBundleFromBytes(allocator, v3[0 .. v3.len - 1]));
+}
+
+test "qa merge combines model chunks and skips duplicate questions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir = dir_buf[0..dir_len];
+
+    const facts_a = [_]Fact{
+        .{ .q = "Why is the sky blue", .a = "Air scatters blue light more than red light.", .title = "Sky", .context = "Air scatters blue light." },
+        .{ .q = "What is the speed of light", .a = "About 300,000 kilometers per second." },
+    };
+    const facts_b = [_]Fact{
+        .{ .q = "What is gravity", .a = "Gravity pulls objects with mass toward each other.", .title = "Gravity", .context = "Mass attracts mass." },
+        .{ .q = "Why is the sky blue", .a = "Duplicate answer.", .title = "Dup", .context = "Dup context." },
+    };
+    var model_a = try Model.init(allocator, facts_a.len);
+    defer {
+        allocator.free(model_a.weights);
+        allocator.free(model_a.bias);
+    }
+    try model_a.train(allocator, &facts_a);
+    var model_b = try Model.init(allocator, facts_b.len);
+    defer {
+        allocator.free(model_b.weights);
+        allocator.free(model_b.bias);
+    }
+    try model_b.train(allocator, &facts_b);
+
+    const path_a = try std.fs.path.join(a, &.{ dir, "a.model" });
+    const path_b = try std.fs.path.join(a, &.{ dir, "b.model" });
+    const path_out = try std.fs.path.join(a, &.{ dir, "merged.model" });
+    try saveBundle(&model_a, io, path_a, &facts_a);
+    try saveBundle(&model_b, io, path_b, &facts_b);
+
+    const inputs = [_][]const u8{ path_a, path_b };
+    const stats = try mergeBundles(allocator, io, &inputs, path_out);
+    try std.testing.expectEqual(@as(usize, 3), stats.facts);
+    try std.testing.expectEqual(@as(usize, 1), stats.duplicates);
+    try std.testing.expectEqual(@as(usize, 1), stats.conflicts);
+
+    var merged = try loadBundle(allocator, io, path_out);
+    defer merged.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), merged.model.class_count);
+    try std.testing.expectEqual(@as(usize, 3), merged.facts.len);
+    try std.testing.expectEqualStrings("Why is the sky blue", merged.facts[0].q);
+    try std.testing.expectEqualStrings("Sky", merged.facts[0].title);
+    try std.testing.expectEqualStrings("Air scatters blue light.", merged.facts[0].context);
+    try std.testing.expectEqualStrings("Gravity", merged.facts[2].title);
+    try std.testing.expectEqualStrings("Mass attracts mass.", merged.facts[2].context);
+
+    const hits_gravity = try merged.model.retrieve(allocator, merged.facts, "What is gravity?", 3);
+    defer allocator.free(hits_gravity);
+    try std.testing.expect(hits_gravity.len > 0);
+    try std.testing.expectEqualStrings("Gravity pulls objects with mass toward each other.", merged.facts[hits_gravity[0].class].a);
+
+    const hits_light = try merged.model.retrieve(allocator, merged.facts, "What is the speed of light?", 3);
+    defer allocator.free(hits_light);
+    try std.testing.expect(hits_light.len > 0);
+    try std.testing.expectEqualStrings("About 300,000 kilometers per second.", merged.facts[hits_light[0].class].a);
+
+    try std.testing.expectError(error.NoInput, mergeBundles(allocator, io, &.{}, path_out));
 }

@@ -181,12 +181,20 @@ fn readData(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
 }
 
 fn addFact(allocator: std.mem.Allocator, facts: *std.ArrayList(qa.Fact), q: []const u8, a: []const u8) !bool {
+    return addFactWithMeta(allocator, facts, q, a, "", "");
+}
+
+fn addFactWithMeta(allocator: std.mem.Allocator, facts: *std.ArrayList(qa.Fact), q: []const u8, a: []const u8, title: []const u8, context: []const u8) !bool {
     const tq = std.mem.trim(u8, q, " \t\r\n");
     const ta = std.mem.trim(u8, a, " \t\r\n");
     if (tq.len == 0 or ta.len == 0) return false;
+    const tt = std.mem.trim(u8, title, " \t\r\n");
+    const tc = std.mem.trim(u8, context, " \t\r\n");
     try facts.append(allocator, .{
         .q = try allocator.dupe(u8, tq),
         .a = try allocator.dupe(u8, ta),
+        .title = if (tt.len > 0) try allocator.dupe(u8, tt) else "",
+        .context = if (tc.len > 0) try allocator.dupe(u8, tc) else "",
     });
     return true;
 }
@@ -482,7 +490,9 @@ fn addFactFromValue(allocator: std.mem.Allocator, item: std.json.Value, facts: *
     const obj = item.object;
     const q = getString(obj, "q") orelse getString(obj, "question") orelse return false;
     const a = getString(obj, "a") orelse getString(obj, "answer") orelse return false;
-    return addFact(allocator, facts, q, a);
+    const title = getString(obj, "ttl") orelse getString(obj, "title") orelse "";
+    const context = getString(obj, "ctx") orelse getString(obj, "context") orelse "";
+    return addFactWithMeta(allocator, facts, q, a, title, context);
 }
 
 fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -510,7 +520,7 @@ fn dedupeFacts(allocator: std.mem.Allocator, facts: *std.ArrayList(qa.Fact)) !vo
             duplicates += 1;
         } else {
             conflicts += 1;
-            std.debug.print("Warning: conflicting answers for \"{s}\":\n  kept:   {s}\n  ignored: {s}\n", .{ f.q, gop.value_ptr.*, f.a });
+            std.debug.print("Warning: conflicting answers for \"{s}\" (kept answer differs).\n", .{f.q});
         }
     }
     facts.shrinkRetainingCapacity(out);
@@ -535,8 +545,8 @@ fn printUsageStdout(io: std.Io) void {
         \\  --help, -h          Show this help
         \\
         \\Supported formats:
-        \\  .json    [{"q": "Question", "a": "Answer"}] or {"facts": [...]}
-        \\  .jsonl   one {"q": "...", "a": "..."} per line
+        \\  .json    [{"q": "Question", "a": "Answer", "ttl": "...", "ctx": "..."}] or {"facts": [...]}
+        \\  .jsonl   one {"q": "...", "a": "..."} per line (ttl/ctx optional)
         \\  .txt     "Q: question" / "A: answer" blocks, or "question => answer" lines
         \\  .csv     question,answer (header optional; quoted fields supported)
         \\
@@ -553,8 +563,8 @@ fn printUsage() void {
         \\  --out <path>    Output model file (default: {s})
         \\
         \\Supported formats:
-        \\  .json    [{{"q": "Question", "a": "Answer"}}] or {{"facts": [...]}}
-        \\  .jsonl   one {{"q": "...", "a": "..."}} per line
+        \\  .json    [{{"q": "Question", "a": "Answer", "ttl": "...", "ctx": "..."}}] or {{"facts": [...]}}
+        \\  .jsonl   one {{"q": "...", "a": "..."}} per line (ttl/ctx optional)
         \\  .txt     "Q: question" / "A: answer" blocks, or "question => answer" lines
         \\  .csv     question,answer (header optional; quoted fields supported)
         \\
@@ -583,8 +593,8 @@ test "parsers read JSON, JSONL, TXT, and CSV facts" {
     const json_path = try std.fs.path.join(a, &.{ dir, "a.json" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = json_path, .data =
         \\[
-        \\  {"q": "What is gravity?", "a": "A force that pulls objects."},
-        \\  {"question": "What is light?", "answer": "Energy that we can see."},
+        \\  {"q": "What is gravity?", "a": "A force that pulls objects.", "ttl": "Gravity", "ctx": "Gravity pulls mass."},
+        \\  {"question": "What is light?", "answer": "Energy that we can see.", "title": "Light", "context": "Light is energy we can see."},
         \\  {"q": "", "a": "empty question is skipped"}
         \\]
     });
@@ -593,6 +603,10 @@ test "parsers read JSON, JSONL, TXT, and CSV facts" {
     try std.testing.expectEqual(@as(usize, 2), facts.items.len);
     try std.testing.expect(testHasFact(facts.items, "What is gravity?", "A force that pulls objects."));
     try std.testing.expect(testHasFact(facts.items, "What is light?", "Energy that we can see."));
+    try std.testing.expectEqualStrings("Gravity", facts.items[0].title);
+    try std.testing.expectEqualStrings("Gravity pulls mass.", facts.items[0].context);
+    try std.testing.expectEqualStrings("Light", facts.items[1].title);
+    try std.testing.expectEqualStrings("Light is energy we can see.", facts.items[1].context);
 
     // JSON object with a "facts" array.
     const obj_json_path = try std.fs.path.join(a, &.{ dir, "b.json" });
