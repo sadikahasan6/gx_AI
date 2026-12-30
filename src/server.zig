@@ -53,7 +53,7 @@ const LmBackend = struct {
         else
             try ByteTokenizer.encode(allocator, prompt);
         defer allocator.free(prompt_tokens);
-        const out_tokens = try self.model.generate(allocator, prompt_tokens, 48, 0.8, rng);
+        const out_tokens = try self.model.generate(allocator, prompt_tokens, 64, 0.2, rng);
         defer allocator.free(out_tokens);
         // `model.generate` returns the kept prompt tokens, then the new tokens.
         // Decode and count only the new tokens, not the prompt.
@@ -195,11 +195,15 @@ pub const Answerer = struct {
 
     /// Return the best matching fact, or null when the classifier is unsure.
     pub fn tryFact(self: *const Answerer, allocator: std.mem.Allocator, question: []const u8) !?qa.Fact {
-        const result = try self.model.predict(allocator, question);
-        if (result.confidence < qa.min_confidence or !qa.hasKnownWord(self.facts, question)) {
-            return null;
-        }
-        return self.facts[result.class];
+        if (!qa.hasKnownWord(self.facts, question)) return null;
+        const ranked = try self.model.retrieve(allocator, self.facts, question, 3);
+        defer allocator.free(ranked);
+        if (ranked.len == 0) return null;
+        const best = ranked[0];
+        // Require real lexical overlap, or a very confident classifier match.
+        if (best.lexical < 0.12 and best.prob < 0.45) return null;
+        if (best.class >= self.facts.len) return null;
+        return self.facts[best.class];
     }
 
     /// Return a confident local answer, or null when unsure.
@@ -1955,11 +1959,31 @@ fn handleRequest(
                         try facts_ctx.appendSlice(arena, hit.chunk.text);
                         try facts_ctx.appendSlice(arena, "\n");
                     }
+                    var lm_used = false;
                     if (generateGrounded(io, arena, state, lm, from_ui, lookup_question, facts_ctx.items)) |reply| {
-                        answer = reply.text;
-                        lm_new_tokens = reply.new_tokens;
-                        used_lm = true;
-                    } else {
+                        var grounded = false;
+                        if (retrieved) |r| {
+                            for (r[0..@min(r.len, @as(usize, 3))]) |item| {
+                                if (item.class >= state.answerer.facts.len) continue;
+                                if (rephraseGrounded(reply.text, state.answerer.facts[item.class])) {
+                                    grounded = true;
+                                    break;
+                                }
+                            }
+                        }
+                        // If no facts to check against, only accept short, non-empty replies.
+                        if (!grounded and (retrieved == null or retrieved.?.len == 0)) {
+                            const trimmed = std.mem.trim(u8, reply.text, " \t\r\n");
+                            grounded = trimmed.len > 0 and trimmed.len <= 512;
+                        }
+                        if (grounded) {
+                            answer = reply.text;
+                            lm_new_tokens = reply.new_tokens;
+                            used_lm = true;
+                            lm_used = true;
+                        }
+                    }
+                    if (!lm_used) {
                         // grounded fallback: best doc chunk, then best fact
                         if (doc_hits.len > 0) {
                             answer = doc_hits[0].chunk.text;

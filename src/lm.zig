@@ -1560,6 +1560,15 @@ pub const LanguageModel = struct {
                 0;
             const logits = try self.nextLogitsCached(allocator, tokens.items[window_start..]);
             defer allocator.free(logits);
+
+            // Light repetition penalty to reduce loops/gibberish.
+            const penalty: f64 = 1.15;
+            const hist_start = if (tokens.items.len > 64) tokens.items.len - 64 else 0;
+            for (tokens.items[hist_start..]) |tok| {
+                if (tok >= logits.len) continue;
+                if (logits[tok] > 0) logits[tok] /= penalty else logits[tok] *= penalty;
+            }
+
             try tokens.append(allocator, sampleToken(logits, temperature, rng));
         }
         return tokens.toOwnedSlice(allocator);

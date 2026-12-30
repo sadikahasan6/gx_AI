@@ -118,7 +118,7 @@ pub const Model = struct {
         for (ranked) |r| {
             const lexical: f64 = if (terms.len == 0 or r.class >= facts.len) 0 else lexicalScore(facts[r.class], terms);
             const prob_norm: f64 = if (max_prob > 0) r.score / max_prob else 0;
-            const score = 0.55 * prob_norm + 0.45 * lexical;
+            const score = 0.25 * prob_norm + 0.75 * lexical;
             try out.append(allocator, .{ .class = r.class, .score = score, .prob = r.score, .lexical = lexical });
         }
         std.mem.sort(Retrieval, out.items, {}, struct {
@@ -166,16 +166,22 @@ pub const Model = struct {
     fn lexicalScore(fact: Fact, terms: []const []const u8) f64 {
         if (terms.len == 0) return 0;
         var hits: f64 = 0;
+        var q_hits: usize = 0;
         for (terms) |term| {
             if (containsToken(fact.q, term)) {
                 hits += 1.0;
+                q_hits += 1;
             } else if (fact.title.len > 0 and containsToken(fact.title, term)) {
                 hits += 0.75;
             } else if (containsToken(fact.a, term)) {
-                hits += 0.25;
+                hits += 0.20;
             }
         }
-        return hits / @as(f64, @floatFromInt(terms.len));
+        var score = hits / @as(f64, @floatFromInt(terms.len));
+        // Strong bonus when most query terms appear in the fact question itself.
+        if (q_hits == terms.len) score += 0.60
+        else if (q_hits + 1 >= terms.len and terms.len > 1) score += 0.30;
+        return @min(score, 1.6);
     }
 
     fn containsToken(haystack: []const u8, needle: []const u8) bool {
