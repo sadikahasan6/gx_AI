@@ -2606,7 +2606,7 @@ const chat_page =
     \\  .side-top { height: 48px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
     \\  .side-brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; letter-spacing: -0.01em; color: var(--text); }
     \\  .logo-img { height: 22px; width: 22px; display: block; }
-    \\  html.dark .logo-img { filter: invert(1); }
+    \\  html.dark .logo-img { filter: invert(1) hue-rotate(180deg); }
     \\  .side-actions { padding: 4px 10px 8px; }
     \\  .new-chat-btn {
     \\    width: 100%;
@@ -2899,7 +2899,8 @@ const chat_page =
     \\    border-radius: var(--r-xl);
     \\    transition: border-color 140ms var(--ease), box-shadow 140ms var(--ease);
     \\  }
-    \\  .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+    \\  .composer:focus-within { border-color: #555; box-shadow: 0 0 0 3px rgba(0,0,0,0.06); }
+    \\  html.dark .composer:focus-within { border-color: #888; box-shadow: 0 0 0 3px rgba(255,255,255,0.06); }
     \\  .composer form { padding: 10px 10px 8px 14px; }
     \\  #q {
     \\    width: 100%;
@@ -2917,25 +2918,31 @@ const chat_page =
     \\  }
     \\  #q::placeholder { color: var(--muted); }
     \\  .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 6px; }
+    \\  .composer-help-wrap { position: relative; }
+    \\  .composer-help-btn { width: 28px; height: 28px; color: var(--muted); }
+    \\  .composer-help-pop { position: absolute; left: 0; bottom: calc(100% + 8px); min-width: 190px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow-md); display: none; gap: 8px; }
+    \\  .composer-help-pop.open { display: grid; }
+    \\  .hint-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); }
     \\  .composer-hint { font-size: 11px; color: var(--muted); display: inline-flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     \\  .hint-group { display: inline-flex; align-items: center; gap: 4px; }
     \\  .hint-sep { color: var(--line-strong); }
     \\  .composer-hint .kbd { background: var(--surface-subtle); border-color: var(--line); color: var(--text-secondary); font-size: 10px; padding: 2px 5px; border-radius: 4px; }
     \\  .send {
-    \\    width: 30px;
-    \\    height: 30px;
-    \\    border: 0;
-    \\    border-radius: 999px;
-    \\    background: var(--accent);
-    \\    color: var(--accent-fg);
+    \\    width: 32px;
+    \\    height: 32px;
+    \\    border: 1px solid rgba(255,255,255,0.08);
+    \\    border-radius: 8px;
+    \\    background: linear-gradient(180deg, #3a3a3a 0%, #111111 100%);
+    \\    color: #f5f5f5;
     \\    cursor: pointer;
     \\    display: grid;
     \\    place-items: center;
-    \\    flex: 0 0 30px;
-    \\    transition: background 120ms var(--ease), opacity 120ms var(--ease);
+    \\    flex: 0 0 32px;
+    \\    transition: filter 120ms var(--ease), opacity 120ms var(--ease);
     \\  }
-    \\  .send:hover:not(:disabled) { background: var(--accent-hover); }
-    \\  .send:disabled { opacity: 0.3; cursor: default; }
+    \\  html.dark .send { border-color: rgba(255,255,255,0.18); background: linear-gradient(180deg, #4a4a4a 0%, #1f1f1f 100%); }
+    \\  .send:hover:not(:disabled) { filter: brightness(1.15); }
+    \\  .send:disabled { opacity: 0.35; cursor: default; }
     \\  .footnote { max-width: 48rem; margin: 6px auto 0; text-align: center; font-size: 11px; color: var(--muted); }
     \\
     \\  /* Modal */
@@ -2958,7 +2965,7 @@ const chat_page =
     \\  .seg-btn.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
     \\  .token-row { display: flex; gap: 6px; }
     \\  .token-input { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg); color: var(--text); font-family: var(--font-mono); font-size: 12.5px; }
-    \\  .token-input:focus { border-color: var(--accent); outline: none; }
+    \\  .token-input:focus { border-color: #555; outline: none; }
     \\  .btn-ghost { border: 1px solid var(--line); background: var(--surface); color: var(--text-secondary); padding: 6px 10px; border-radius: var(--r-md); font-size: 12.5px; cursor: pointer; white-space: nowrap; }
     \\  .btn-ghost:hover { background: var(--hover); color: var(--text); }
     \\  .btn-danger { border: 1px solid var(--danger); background: transparent; color: var(--danger); padding: 6px 11px; border-radius: var(--r-md); font-size: 12.5px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background 120ms var(--ease); }
@@ -3017,7 +3024,7 @@ const chat_page =
     \\  <aside class="sidebar" id="sidebar" aria-label="Chat history">
     \\    <div class="side-top">
     \\      <div class="side-brand">
-    \\        <img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsPSJHKHgpIEFJIj4KICA8dGl0bGU+Ryh4KSBBSTwvdGl0bGU+CiAgPHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iOSIgZmlsbD0iIzE4MTgxYiIvPgogIDxwYXRoIGQ9Ik0yMC41NSAxMC45NUE2LjggNi44IDAgMSAwIDIyLjggMTZIMTUuOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmFmYWZhIiBzdHJva2Utd2lkdGg9IjIuNCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+Cjwvc3ZnPgo=" alt="G(x) AI" class="logo-img">
+    \\        <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMiIgaGVpZ2h0PSIzMiIgdmlld0JveD0iMCAwIDMyIDMyIiBmaWxsPSJub25lIj4KICA8cmVjdCB4PSIzIiB5PSIzIiB3aWR0aD0iMjYiIGhlaWdodD0iMjYiIHJ4PSI4IiBzdHJva2U9IiMwRjE3MkEiIHN0cm9rZS13aWR0aD0iMiIvPgogIDxwYXRoIGQ9Ik0xOS41IDExLjJBNS4yIDUuMiAwIDEgMCAyMS4yIDE2aC01IiBzdHJva2U9IiMwRjE3MkEiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+CiAgPGNpcmNsZSBjeD0iMjEuNiIgY3k9IjIwLjQiIHI9IjEuMiIgZmlsbD0iIzAwQjhCMCIvPgo8L3N2Zz4K" alt="G(x) AI" class="logo-img">
     \\        <span>G(x) AI</span>
     \\      </div>
     \\    </div>
@@ -3061,7 +3068,15 @@ const chat_page =
     \\        <form id="form">
     \\          <textarea id="q" rows="1" placeholder="Message G(x) AI..." autofocus></textarea>
     \\          <div class="composer-bar">
-    \\            <span class="composer-hint kbd-hide-mobile"><span class="hint-group"><span class="kbd">Enter</span>send</span><span class="hint-sep">·</span><span class="hint-group"><span class="kbd">Shift+Enter</span>new line</span></span>
+    \\            <div class="composer-help-wrap">
+    \\              <button class="icon-btn composer-help-btn" id="hintBtn" type="button" aria-label="Input help" aria-expanded="false" title="Shortcuts">
+    \\                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.7.6 1 1.2 1 2.3V18h6v-1c0-1.1.3-1.7 1-2.3A7 7 0 0 0 12 2Z"/></svg>
+    \\              </button>
+    \\              <div class="composer-help-pop" id="hintPop" role="note">
+    \\                <div class="hint-row"><span class="kbd">Enter</span><span>Send message</span></div>
+    \\                <div class="hint-row"><span class="kbd">Shift + Enter</span><span>New line</span></div>
+    \\              </div>
+    \\            </div>
     \\            <button id="send" class="send" type="submit" aria-label="Send message"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg></button>
     \\          </div>
     \\        </form>
@@ -3615,6 +3630,10 @@ const chat_page =
     \\document.getElementById('settingsBtn').addEventListener('click', ()=>{ closeSidebar(); settingsModal.classList.add('open'); refreshHistoryMeta(); });
     \\document.getElementById('closeSettings').addEventListener('click', ()=>settingsModal.classList.remove('open'));
     \\settingsModal.addEventListener('click', (e)=>{ if (e.target === settingsModal) settingsModal.classList.remove('open'); });
+    \\const hintBtn = document.getElementById('hintBtn');
+    \\const hintPop = document.getElementById('hintPop');
+    \\hintBtn.addEventListener('click', (e)=>{ e.stopPropagation(); const open = hintPop.classList.toggle('open'); hintBtn.setAttribute('aria-expanded', open ? 'true' : 'false'); });
+    \\document.addEventListener('click', (e)=>{ if (!hintPop.contains(e.target) && e.target !== hintBtn) { hintPop.classList.remove('open'); hintBtn.setAttribute('aria-expanded','false'); } });
     \\document.getElementById('clearHistoryBtn').addEventListener('click', async ()=>{
     \\  await apiFetch('/v1/history/clear', { method:'POST' }).catch(()=>{});
     \\  lastQuestion = '';
@@ -3629,18 +3648,43 @@ const chat_page =
     \\  else if (e.key === 'Escape'){ settingsModal.classList.remove('open'); closeSidebar(); }
     \\});
     \\
+    \\let activeController = null;
+    \\let activePending = null;
+    \\let stopRequested = false;
+    \\function setSendMode(mode){
+    \\  if (mode === 'stop'){
+    \\    send.dataset.mode = 'stop';
+    \\    send.title = 'Stop';
+    \\    send.setAttribute('aria-label', 'Stop generating');
+    \\    send.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>';
+    \\  } else {
+    \\    send.dataset.mode = 'send';
+    \\    send.title = 'Send (Enter)';
+    \\    send.setAttribute('aria-label', 'Send message');
+    \\    send.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>';
+    \\  }
+    \\}
     \\async function submitQuestion(rawQuestion){
+    \\  if (send.dataset.mode === 'stop'){
+    \\    stopRequested = true;
+    \\    if (activeController) activeController.abort();
+    \\    return;
+    \\  }
     \\  const question = String(rawQuestion || '').trim();
     \\  if (!question || send.disabled) return;
     \\  input.value = ''; autoGrow(); lastQuestion = question;
     \\  add('user', question);
-    \\  send.disabled = true;
     \\  const pending = add('bot', '', { pending: true });
+    \\  activePending = pending;
+    \\  stopRequested = false;
+    \\  activeController = new AbortController();
+    \\  setSendMode('stop');
     \\  try {
     \\    const res = await apiFetch('/v1/chat/completions', {
     \\      method: 'POST',
     \\      headers: { 'Content-Type': 'application/json', 'X-GX-UI': '1' },
-    \\      body: JSON.stringify({ model: modelNameEl.textContent || 'gx_ai-local', messages: [{ role: 'user', content: question }] })
+    \\      body: JSON.stringify({ model: modelNameEl.textContent || 'gx_ai-local', messages: [{ role: 'user', content: question }] }),
+    \\      signal: activeController.signal
     \\    });
     \\    const data = await res.json();
     \\    if (!res.ok){
@@ -3653,10 +3697,12 @@ const chat_page =
     \\      let shown = '';
     \\      pending.setText('', false);
     \\      for (let i = 0; i < parts.length; i++){
+    \\        if (stopRequested) break;
     \\        shown += parts[i];
     \\        pending.setText(shown, false);
     \\        await new Promise(r => setTimeout(r, 18));
     \\      }
+    \\      if (stopRequested && !shown) pending.setText('Stopped.', true);
     \\      if (data.timings && pending.meta){
     \\        pending.meta.innerHTML = '';
     \\        const modeLabel = data.mode || (data.model === 'gx_ai-lm' ? 'lm' : 'qa');
@@ -3678,9 +3724,16 @@ const chat_page =
     \\    }
     \\    refreshHistoryMeta(); loadSessions();
     \\  } catch (err) {
-    \\    pending.setText('Request failed: ' + err, true);
+    \\    if (err && err.name === 'AbortError') {
+    \\      pending.setText(pending.text ? pending.text.textContent || 'Stopped.' : 'Stopped.', true);
+    \\    } else {
+    \\      pending.setText('Request failed: ' + err, true);
+    \\    }
     \\  } finally {
-    \\    send.disabled = false;
+    \\    activeController = null;
+    \\    activePending = null;
+    \\    stopRequested = false;
+    \\    setSendMode('send');
     \\    log.scrollTop = log.scrollHeight;
     \\    input.focus();
     \\  }
