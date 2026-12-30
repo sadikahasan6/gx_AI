@@ -19,6 +19,7 @@ pub const rlm_cmd = @import("rlm_cmd.zig");
 pub const lp = @import("lp.zig");
 pub const trinary = @import("trinary.zig");
 pub const trit_text = @import("trit_text.zig");
+pub const eval_cmd = @import("eval_cmd.zig");
 
 test {
     _ = @import("qa.zig");
@@ -38,4 +39,5 @@ test {
     _ = @import("rlm.zig");
     _ = @import("trinary.zig");
     _ = @import("trit_text.zig");
+    _ = @import("eval_cmd.zig");
 }

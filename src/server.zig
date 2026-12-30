@@ -151,11 +151,17 @@ const ConnectionSlot = struct {
 var connection_slots: [max_concurrent_connections]?ConnectionSlot = @splat(null);
 var connection_mutex: std.Io.Mutex = .init;
 
+fn clamp01(value: f64) f64 {
+    return @min(@max(value, 0.0), 1.0);
+}
+
 const ServerState = struct {
     answerer: *const Answerer,
     lm: ?*LmBackend = null,
     history_path: ?[]const u8 = null,
     model_name: []const u8 = "gx_ai-local",
+    mode: []const u8 = "qa",
+    lm_params: usize = 0,
     top_k: usize = 3,
     docs_store: ?*const docs.Store = null,
     trinary_text_output: bool = false,
@@ -193,17 +199,24 @@ pub const Answerer = struct {
         return self.model.retrieve(allocator, self.facts, question, top_k);
     }
 
-    /// Return the best matching fact, or null when the classifier is unsure.
-    pub fn tryFact(self: *const Answerer, allocator: std.mem.Allocator, question: []const u8) !?qa.Fact {
+    pub const QaMatch = struct { fact: qa.Fact, confidence: f64 };
+
+    /// Return the best matching fact with its confidence (0..1), or null when unsure.
+    pub fn tryFactMatch(self: *const Answerer, allocator: std.mem.Allocator, question: []const u8) !?QaMatch {
         if (!qa.hasKnownWord(self.facts, question)) return null;
         const ranked = try self.model.retrieve(allocator, self.facts, question, 3);
         defer allocator.free(ranked);
         if (ranked.len == 0) return null;
         const best = ranked[0];
-        // Require real lexical overlap, or a very confident classifier match.
-        if (best.lexical < 0.12 and best.prob < 0.45) return null;
-        if (best.class >= self.facts.len) return null;
-        return self.facts[best.class];
+        // Require a strong match: the fact question must cover the query words.
+        if (!qa.isConfidentMatch(self.facts, question, best)) return null;
+        return .{ .fact = self.facts[best.class], .confidence = clamp01(best.score) };
+    }
+
+    /// Return the best matching fact, or null when the classifier is unsure.
+    pub fn tryFact(self: *const Answerer, allocator: std.mem.Allocator, question: []const u8) !?qa.Fact {
+        const match = (try self.tryFactMatch(allocator, question)) orelse return null;
+        return match.fact;
     }
 
     /// Return a confident local answer, or null when unsure.
@@ -519,10 +532,17 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     if (std.mem.eql(u8, model_display_name, model_name)) {
         if (model_path) |mp| {
             const base = std.fs.path.basename(mp);
-            model_display_name = if (std.mem.endsWith(u8, base, ".model")) base[0 .. base.len - ".model".len] else base;
+            const raw = if (std.mem.endsWith(u8, base, ".model")) base[0 .. base.len - ".model".len] else base;
+            const pretty = try allocator.dupe(u8, raw);
+            for (pretty) |*c| {
+                if (c.* == '_' or c.* == '-') c.* = ' ';
+            }
+            model_display_name = pretty;
         }
     }
-    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history, .model_name = model_display_name, .top_k = top_k, .docs_store = &docs_store, .trinary_text_output = trinary_text };
+    const mode: []const u8 = if (lm_backend != null) "hybrid" else "qa";
+    const lm_params: usize = if (lm_backend) |*lm| lm.model.parameterCount() else 0;
+    const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history, .model_name = model_display_name, .mode = mode, .lm_params = lm_params, .top_k = top_k, .docs_store = &docs_store, .trinary_text_output = trinary_text };
     std.debug.print("History: {s}\n", .{resolved_history});
     std.debug.print("Model name: {s}\n", .{model_display_name});
 
@@ -644,6 +664,21 @@ fn historyDir(path: ?[]const u8) []const u8 {
 }
 
 /// Cut rambling LM output at turn markers (rule 4: early exit / stop).
+fn countApproxTokens(text: []const u8) usize {
+    var n: usize = 0;
+    var in_word = false;
+    for (text) |c| {
+        const ws = c == ' ' or c == '\n' or c == '\t' or c == '\r';
+        if (!ws and !in_word) {
+            in_word = true;
+            n += 1;
+        } else if (ws) {
+            in_word = false;
+        }
+    }
+    return if (n == 0) @min(text.len, 1) else n;
+}
+
 fn truncateAtStop(allocator: std.mem.Allocator, text: []const u8) []const u8 {
     const markers = [_][]const u8{ "\nUser:", "\nQ:", "\nHuman:", "\nAssistant:", "\n###" };
     var end: usize = text.len;
@@ -1868,6 +1903,9 @@ fn handleRequest(
         var used_lm = false;
         var lm_new_tokens: usize = 0;
         var cacheable = false;
+        // Debug metadata for the response: where the answer came from and how sure we are.
+        var source: []const u8 = "fallback";
+        var confidence: f64 = 0;
         // Cached JSON holds the model label. Only use the cache when the request
         // asks for the server model name, so a custom model cannot leak through it.
         const cache_ok = std.mem.eql(u8, chat.model, model_name);
@@ -1886,6 +1924,8 @@ fn handleRequest(
         const skill_answer = handleSkill(arena, io, state.history_path, chat.question) catch null;
         if (skill_answer) |a| {
             answer = a;
+            source = "skill";
+            confidence = 1.0;
             // Don't cache name-related answers (name can change); arithmetic is instant anyway.
         } else if (if (cache_ok) cacheGet(arena, io, chat.question) else null) |cached| {
             // Instant repeat for a previously answered deterministic/QA question.
@@ -1896,9 +1936,12 @@ fn handleRequest(
             // Single retrieval pass (classifier + lexical) for LM grounding.
             const retrieved = state.answerer.retrieve(arena, lookup_question, state.top_k) catch null;
             defer if (retrieved) |r| arena.free(r);
-            const qa_fact = try state.answerer.tryFact(arena, lookup_question);
-            if (qa_fact) |fact| {
+            const qa_match = try state.answerer.tryFactMatch(arena, lookup_question);
+            if (qa_match) |match| {
+                const fact = match.fact;
                 answer = fact.a;
+                source = "qa";
+                confidence = match.confidence;
                 // The exact QA answer is the fast path. When an LM is loaded and
                 // GX_QA_REPHRASE is on, let the LM rephrase the selected fact as
                 // grounded context. Keep the exact QA answer when rephrasing is off,
@@ -1910,6 +1953,7 @@ fn handleRequest(
                                 answer = reply.text;
                                 lm_new_tokens = reply.new_tokens;
                                 used_lm = true;
+                                source = "lm";
                             }
                         }
                     }
@@ -1923,6 +1967,8 @@ fn handleRequest(
                 // letting a small/weak LM garble it.
                 if (doc_hits.len > 0 and doc_hits[0].score >= 0.34) {
                     answer = doc_hits[0].chunk.text;
+                    source = "doc";
+                    confidence = clamp01(doc_hits[0].score);
                     cacheable = true;
                 } else if (state.lm) |lm| {
                     var facts_ctx: std.ArrayList(u8) = .empty;
@@ -1962,11 +2008,13 @@ fn handleRequest(
                     var lm_used = false;
                     if (generateGrounded(io, arena, state, lm, from_ui, lookup_question, facts_ctx.items)) |reply| {
                         var grounded = false;
+                        var grounded_conf: f64 = 0;
                         if (retrieved) |r| {
                             for (r[0..@min(r.len, @as(usize, 3))]) |item| {
                                 if (item.class >= state.answerer.facts.len) continue;
                                 if (rephraseGrounded(reply.text, state.answerer.facts[item.class])) {
                                     grounded = true;
+                                    grounded_conf = clamp01(item.score);
                                     break;
                                 }
                             }
@@ -1975,38 +2023,59 @@ fn handleRequest(
                         if (!grounded and (retrieved == null or retrieved.?.len == 0)) {
                             const trimmed = std.mem.trim(u8, reply.text, " \t\r\n");
                             grounded = trimmed.len > 0 and trimmed.len <= 512;
+                            if (grounded and doc_hits.len > 0) grounded_conf = clamp01(doc_hits[0].score);
                         }
                         if (grounded) {
                             answer = reply.text;
                             lm_new_tokens = reply.new_tokens;
                             used_lm = true;
                             lm_used = true;
+                            source = "lm";
+                            confidence = grounded_conf;
                         }
                     }
                     if (!lm_used) {
                         // grounded fallback: best doc chunk, then best fact
                         if (doc_hits.len > 0) {
                             answer = doc_hits[0].chunk.text;
+                            source = "doc";
+                            confidence = clamp01(doc_hits[0].score);
                         } else if (retrieved) |r| {
-                            if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len) answer = state.answerer.facts[r[0].class].a;
+                            if (r.len > 0 and r[0].score >= 0.25 and qa.isConfidentMatch(state.answerer.facts, lookup_question, r[0])) {
+                                answer = state.answerer.facts[r[0].class].a;
+                                source = "qa";
+                                confidence = clamp01(r[0].score);
+                            }
                         }
                     }
                 } else if (doc_hits.len > 0) {
                     answer = doc_hits[0].chunk.text;
+                    source = "doc";
+                    confidence = clamp01(doc_hits[0].score);
                 } else if (retrieved) |r| {
                     // no LM: prefer the best retrieved fact over the generic fallback
-                    if (r.len > 0 and r[0].score >= 0.25 and r[0].class < state.answerer.facts.len and qa.hasKnownWord(state.answerer.facts, chat.question)) {
+                    if (r.len > 0 and r[0].score >= 0.25 and qa.isConfidentMatch(state.answerer.facts, chat.question, r[0]) and qa.hasKnownWord(state.answerer.facts, chat.question)) {
                         answer = state.answerer.facts[r[0].class].a;
+                        source = "qa";
+                        confidence = clamp01(r[0].score);
                     }
                 }
             }
         }
         const answer_ns = started.raw.untilNow(io, .awake).toNanoseconds();
-        const prompt_tokens = if (used_lm) (if (state.lm) |lm| try lm.countTokens(arena, lookup_question) else lookup_question.len) else chat.question.len;
-        const completion_tokens = if (used_lm) lm_new_tokens else answer.len;
+        const prompt_tokens = if (state.lm) |lm|
+            (lm.countTokens(arena, lookup_question) catch countApproxTokens(lookup_question))
+        else
+            countApproxTokens(chat.question);
+        const completion_tokens = if (used_lm)
+            lm_new_tokens
+        else if (state.lm) |lm|
+            (lm.countTokens(arena, answer) catch countApproxTokens(answer))
+        else
+            countApproxTokens(answer);
         const model_label = if (used_lm) "gx_ai-lm" else if (std.mem.eql(u8, chat.model, model_name)) state.model_name else chat.model;
         if (from_ui) appendHistory(state, io, chat.question, answer);
-        const json = try buildChatResponseEx(arena, model_label, answer, prompt_tokens, completion_tokens, answer_ns, state.trinary_text_output);
+        const json = try buildChatResponseDebug(arena, model_label, state.mode, state.lm_params, answer, prompt_tokens, completion_tokens, answer_ns, state.trinary_text_output, .{ .source = source, .confidence = confidence });
         if (cacheable and cache_ok) cachePut(io, chat.question, answer, json);
         try respond(request, .ok, "application/json", json, &.{});
         return;
@@ -2147,6 +2216,7 @@ fn sendError(
 const ChatRequest = struct {
     question: []const u8,
     model: []const u8,
+    stream: bool = false,
 };
 
 /// Read one OpenAI-style chat request and return the last user message text.
@@ -2158,6 +2228,10 @@ pub fn parseChatRequest(arena: std.mem.Allocator, body: []const u8) !ChatRequest
     var model: []const u8 = model_name;
     if (root.object.get("model")) |m| {
         if (m == .string and m.string.len > 0) model = m.string;
+    }
+    var stream = false;
+    if (root.object.get("stream")) |sv| {
+        if (sv == .bool) stream = sv.bool;
     }
 
     const messages = root.object.get("messages") orelse return error.InvalidRequest;
@@ -2190,7 +2264,7 @@ pub fn parseChatRequest(arena: std.mem.Allocator, body: []const u8) !ChatRequest
 
     const question = content orelse return error.InvalidRequest;
     if (std.mem.trim(u8, question, " \t\r\n").len == 0) return error.InvalidRequest;
-    return .{ .question = question, .model = model };
+    return .{ .question = question, .model = model, .stream = stream };
 }
 
 pub fn buildChatResponse(
@@ -2201,8 +2275,15 @@ pub fn buildChatResponse(
     completion_tokens: usize,
     answer_ns: i96,
 ) ![]const u8 {
-    return buildChatResponseEx(arena, model, answer, prompt_tokens, completion_tokens, answer_ns, false);
+    return buildChatResponseEx(arena, model, "qa", 0, answer, prompt_tokens, completion_tokens, answer_ns, false);
 }
+
+/// Debug metadata for one chat response: the answer source and its confidence
+/// (0..1). `source` is "skill", "qa", "doc", "lm", or "fallback".
+pub const DebugInfo = struct {
+    source: []const u8 = "none",
+    confidence: f64 = 0,
+};
 
 /// Build a chat response. When `trinary_output` is true, the finished answer
 /// is encoded to Trit Text (GXTT1) and decoded back to normal UTF-8 for
@@ -2210,11 +2291,30 @@ pub fn buildChatResponse(
 pub fn buildChatResponseEx(
     arena: std.mem.Allocator,
     model: []const u8,
+    mode: []const u8,
+    lm_params: usize,
     answer: []const u8,
     prompt_tokens: usize,
     completion_tokens: usize,
     answer_ns: i96,
     trinary_output: bool,
+) ![]const u8 {
+    return buildChatResponseDebug(arena, model, mode, lm_params, answer, prompt_tokens, completion_tokens, answer_ns, trinary_output, .{});
+}
+
+/// Build a chat response with a `debug` object: `source`, `confidence`,
+/// `latency_ms`, and `tokens_per_second`.
+pub fn buildChatResponseDebug(
+    arena: std.mem.Allocator,
+    model: []const u8,
+    mode: []const u8,
+    lm_params: usize,
+    answer: []const u8,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    answer_ns: i96,
+    trinary_output: bool,
+    debug: DebugInfo,
 ) ![]const u8 {
     var trinary_answer: ?[]const u8 = null;
     var final_answer = answer;
@@ -2231,6 +2331,10 @@ pub fn buildChatResponseEx(
     const w = &out.writer;
     try w.writeAll("{\"id\":\"chatcmpl-local\",\"object\":\"chat.completion\",\"created\":0,\"model\":");
     try writeJsonString(w, model);
+    try w.writeAll(",\"mode\":");
+    try writeJsonString(w, mode);
+    try w.writeAll(",\"lm_params\":");
+    try w.print("{d}", .{lm_params});
     try w.writeAll(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
     try writeJsonString(w, final_answer);
     if (trinary_answer) |ta| {
@@ -2247,6 +2351,11 @@ pub fn buildChatResponseEx(
     try w.print("{d:.3}", .{answer_ms});
     try w.writeAll(",\"tokens_per_second\":");
     try w.print("{d:.1}", .{tokens_per_second});
+    try w.writeAll("},\"debug\":{\"source\":");
+    try writeJsonString(w, debug.source);
+    try w.print(",\"confidence\":{d:.3},\"latency_ms\":{d:.3},\"tokens_per_second\":{d:.1}", .{
+        clamp01(debug.confidence), answer_ms, tokens_per_second,
+    });
     try w.writeAll("}}");
     return out.toOwnedSlice();
 }
@@ -2744,17 +2853,18 @@ const chat_page =
     \\    display: inline-flex;
     \\    gap: 4px;
     \\    align-items: center;
-    \\    padding: 0 8px;
+    \\    padding: 0 7px;
     \\    color: var(--muted);
-    \\    font-size: 11px;
+    \\    font-size: 10px;
     \\    font-family: var(--font-mono);
     \\    font-variant-numeric: tabular-nums;
-    \\    line-height: 1.5;
+    \\    line-height: 1;
+    \\    white-space: nowrap;
     \\  }
     \\  .meta-pill:first-child { padding-left: 0; }
     \\  .meta-pill:last-child { padding-right: 0; }
     \\  .meta-pill + .meta-pill { border-left: 1px solid var(--line); }
-    \\  .meta-pill svg { flex-shrink: 0; opacity: 0.5; }
+    \\  .meta-pill svg { flex-shrink: 0; opacity: 0.5; display: block; }
     \\  .actions-row {
     \\    display: inline-flex;
     \\    gap: 1px;
@@ -3537,13 +3647,33 @@ const chat_page =
     \\      pending.setText(data.error?.message || ('Error ' + res.status), true);
     \\    } else {
     \\      const answer = data.choices?.[0]?.message?.content || 'No answer.';
-    \\      pending.setText(answer, false);
     \\      if (data.model) modelNameEl.textContent = data.model;
+    \\      // Reveal answer progressively (token-like chunks) for chat UX.
+    \\      const parts = answer.match(/\S+\s*/g) || [answer];
+    \\      let shown = '';
+    \\      pending.setText('', false);
+    \\      for (let i = 0; i < parts.length; i++){
+    \\        shown += parts[i];
+    \\        pending.setText(shown, false);
+    \\        await new Promise(r => setTimeout(r, 18));
+    \\      }
     \\      if (data.timings && pending.meta){
-    \\        pending.meta.appendChild(mkPill(I.model, data.model || modelNameEl.textContent || 'gx_ai-local'));
+    \\        pending.meta.innerHTML = '';
+    \\        const modeLabel = data.mode || (data.model === 'gx_ai-lm' ? 'lm' : 'qa');
+    \\        const p = data.lm_params ? (data.lm_params >= 1000000 ? (data.lm_params/1000000).toFixed(1)+'M' : Math.round(data.lm_params/1000)+'K') : '';
+    \\        const label = (data.model || modelNameEl.textContent || 'gx_ai-local') + ' · ' + modeLabel + (p ? ' · ' + p : '');
+    \\        pending.meta.appendChild(mkPill(I.model, label));
     \\        if (data.usage) pending.meta.appendChild(mkPill(I.tok, data.usage.prompt_tokens + '→' + data.usage.completion_tokens + ' tok'));
-    \\        pending.meta.appendChild(mkPill(I.clk, data.timings.answer_ms.toFixed(1) + ' ms'));
-    \\        pending.meta.appendChild(mkPill(I.spd, Math.round(data.timings.tokens_per_second).toLocaleString() + ' tok/s'));
+    \\        const dbg = data.debug || null;
+    \\        if (dbg){
+    \\          const conf = Number(dbg.confidence);
+    \\          pending.meta.appendChild(mkPill(I.model, String(dbg.source || 'none')));
+    \\          pending.meta.appendChild(mkPill(I.check, (Number.isFinite(conf) ? Math.round(Math.max(0, Math.min(1, conf)) * 100) + '%' : 'n/a')));
+    \\        }
+    \\        const ms = dbg ? Number(dbg.latency_ms) : data.timings.answer_ms;
+    \\        const tps = dbg ? Number(dbg.tokens_per_second) : data.timings.tokens_per_second;
+    \\        pending.meta.appendChild(mkPill(I.clk, (Number.isFinite(ms) ? ms : 0).toFixed(1) + ' ms'));
+    \\        pending.meta.appendChild(mkPill(I.spd, Math.round(Number.isFinite(tps) ? tps : 0).toLocaleString() + ' tok/s'));
     \\      }
     \\    }
     \\    refreshHistoryMeta(); loadSessions();
@@ -3613,7 +3743,7 @@ test "trinary response carries trinary text that decodes to content" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const json = try buildChatResponseEx(arena, "gx_ai-local", "Hello é 世界\n", 3, 5, 1_000_000, true);
+    const json = try buildChatResponseEx(arena, "gx_ai-local", "qa", 0, "Hello é 世界\n", 3, 5, 1_000_000, true);
     var parsed = try std.json.parseFromSlice(std.json.Value, arena, json, .{});
     defer parsed.deinit();
     const message = parsed.value.object.get("choices").?.array.items[0].object.get("message").?;

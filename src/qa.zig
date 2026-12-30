@@ -178,11 +178,13 @@ pub const Model = struct {
             }
         }
         var score = hits / @as(f64, @floatFromInt(terms.len));
-        // Strong bonus when most query terms appear in the fact question itself.
-        if (q_hits == terms.len) score += 0.60
-        else if (q_hits + 1 >= terms.len and terms.len > 1) score += 0.30;
+        // Strong bonus only when every query term appears in the fact question.
+        // Extra query words (like "green" in "Why is the sky green?") must
+        // lower the score, so a partial match is not treated as a full one.
+        if (q_hits == terms.len) score += 0.60;
         return @min(score, 1.6);
     }
+
 
     fn containsToken(haystack: []const u8, needle: []const u8) bool {
         var it = std.mem.tokenizeAny(u8, haystack, " \t\r\n.,!?;:'\"()[]{}<>/\\-_|");
@@ -241,6 +243,30 @@ pub const Model = struct {
         for (self.bias) |value| try writeF64(writer, value);
     }
 };
+
+/// Fraction of query content words that appear in the fact question or title.
+pub fn questionCoverage(fact: Fact, question: []const u8) f64 {
+    var buf: [32][]const u8 = undefined;
+    const terms = Model.tokenizeTerms(question, &buf);
+    if (terms.len == 0) return 0;
+    var hits: usize = 0;
+    for (terms) |term| {
+        if (Model.containsToken(fact.q, term) or (fact.title.len > 0 and Model.containsToken(fact.title, term))) hits += 1;
+    }
+    return @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(terms.len));
+}
+
+/// True when one retrieved candidate is strong enough to answer safely.
+/// Almost every query word must be in the fact question, or the classifier
+/// must be very confident with at least half of the words covered. Extra
+/// words in a false-premise question ("Why is the sky green?") fail this.
+pub fn isConfidentMatch(facts: []const Fact, question: []const u8, candidate: Model.Retrieval) bool {
+    if (candidate.class >= facts.len) return false;
+    if (candidate.lexical < 0.15 and candidate.prob < min_confidence) return false;
+    const coverage = questionCoverage(facts[candidate.class], question);
+    if (coverage >= 0.8) return true;
+    return coverage >= 0.5 and candidate.prob >= 0.8;
+}
 
 fn writeF64(writer: *std.Io.Writer, value: f64) !void {
     var bytes: [@sizeOf(f64)]u8 = undefined;
@@ -916,6 +942,45 @@ fn featureVector(text: []const u8) Sparse {
         for (out.values[0..out.len]) |*v| v.* *= inv;
     }
     return out;
+}
+
+test "confident match rejects false premises and weak partial matches" {
+    const allocator = std.testing.allocator;
+    const test_facts = [_]Fact{
+        .{ .q = "Why is the sky blue", .a = "Air scatters blue light more than red light." },
+        .{ .q = "What is a phone", .a = "A phone is a device used to talk to people far away." },
+        .{ .q = "What is gravity", .a = "Gravity pulls objects with mass toward each other." },
+    };
+    var model = try Model.init(allocator, test_facts.len);
+    defer {
+        allocator.free(model.weights);
+        allocator.free(model.bias);
+    }
+    try model.train(allocator, &test_facts);
+
+    const sky = try model.retrieve(allocator, &test_facts, "Why is the sky blue?", 3);
+    defer allocator.free(sky);
+    try std.testing.expect(sky.len > 0);
+    try std.testing.expect(isConfidentMatch(&test_facts, "Why is the sky blue?", sky[0]));
+
+    const green = try model.retrieve(allocator, &test_facts, "Why is the sky green?", 3);
+    defer allocator.free(green);
+    for (green) |candidate| {
+        try std.testing.expect(!isConfidentMatch(&test_facts, "Why is the sky green?", candidate));
+    }
+
+    const phone = try model.retrieve(allocator, &test_facts, "What is the phone number of my neighbor?", 3);
+    defer allocator.free(phone);
+    for (phone) |candidate| {
+        try std.testing.expect(!isConfidentMatch(&test_facts, "What is the phone number of my neighbor?", candidate));
+    }
+
+    const gravity = try model.retrieve(allocator, &test_facts, "What is gravity?", 3);
+    defer allocator.free(gravity);
+    try std.testing.expect(gravity.len > 0);
+    try std.testing.expect(isConfidentMatch(&test_facts, "What is gravity?", gravity[0]));
+    try std.testing.expectApproxEqAbs(1.0, questionCoverage(test_facts[2], "What is gravity?"), 1e-9);
+    try std.testing.expectApproxEqAbs(0.5, questionCoverage(test_facts[0], "Why is the sky green?"), 1e-9);
 }
 
 test "shared model answers a small fact list" {

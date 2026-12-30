@@ -37,6 +37,7 @@ If `--model` is not given, `serve` tries `asset/gx_ai-local.model` by default. I
 - `gx_ai rlm [options]` — train/run the constant-state recurrent LM prototype (supports `--corpus`, `--save`, `--load`, `--prompt`, `--steps`, `--gen`, `--temp`, `--embed`, `--hidden`, `--layers`, `--lr`)
 - `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model>` — merge QA, LM, and optional BPE tokenizer into one bundle
 - `gx_ai qa-merge --out <merged.model> <chunk1.model> <chunk2.model> ...` — merge QA model chunks into one QA model (facts and classifier rows are combined; duplicate questions are kept once)
+- `gx_ai eval [--model PATH] [--set PATH] [--verbose] [--json] [--min-qa PCT] [--min-fallback PCT]` — run the golden QA eval set (`eval/golden.json` by default) and report QA accuracy, safe-fallback rate, and regressions. Default model: `asset/gx_ai-local.model`. `--min-qa` / `--min-fallback` make the command exit with code 1 when a rate is below the given percent.
 - `gx_ai version` / `gx_ai upgrade` — print version (from `build.zig.zon`) or upgrade
 
 ## `.env` Configuration
@@ -79,7 +80,7 @@ Hybrid mode uses the QA model and an optional LM together.
 - `GET /` — web chat page
 - `GET /health` — health check
 - `GET /v1/models` — OpenAI-compatible model list
-- `POST /v1/chat/completions` — OpenAI-compatible chat completion
+- `POST /v1/chat/completions` — OpenAI-compatible chat completion. Each response includes a `debug` object: `source` (`skill`, `qa`, `doc`, `lm`, or `fallback`), `confidence` (0..1), `latency_ms`, and `tokens_per_second`. `gx_ai eval --verbose` prints the same debug fields for each case, and `gx_ai lm` prints a debug line after generation.
 - `GET /v1/history`, `POST /v1/history/clear`, `POST /v1/history/delete-message` — chat history API
 - `GET /v1/sessions`, `POST /v1/sessions/new`, `POST /v1/sessions/open`, `POST /v1/sessions/delete` — session management API
 

@@ -504,14 +504,23 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
         try model.enableKvCache(.f16, model.config.context_len);
         std.debug.print("Persistent KV cache enabled (f16).\n", .{});
     }
+    const gen_started = std.Io.Clock.Timestamp.now(io, .awake);
     const out_tokens = try model.generate(allocator, prompt_tokens, opts.gen, opts.temperature, rng);
     defer allocator.free(out_tokens);
+    const gen_ns = @max(gen_started.raw.untilNow(io, .awake).toNanoseconds(), 1);
     const generated = if (bpe) |*t|
         try t.decode(allocator, out_tokens)
     else
         try ByteTokenizer.decode(allocator, out_tokens);
     defer allocator.free(generated);
     std.debug.print("\nPrompt: {s}\n---\n{s}\n", .{ opts.prompt, generated });
+    const kept_prompt = @min(prompt_tokens.len, model.config.context_len);
+    const new_tokens = if (out_tokens.len > kept_prompt) out_tokens.len - kept_prompt else 0;
+    const gen_s = @as(f64, @floatFromInt(gen_ns)) / 1_000_000_000.0;
+    std.debug.print("Debug: source=lm confidence=n/a latency_ms={d:.1} tok/s={d:.1}\n", .{
+        gen_s * 1000.0,
+        @as(f64, @floatFromInt(new_tokens)) / gen_s,
+    });
 }
 
 fn flagValue(args: []const []const u8, i: *usize, inline_val: ?[]const u8, name: []const u8) ![]const u8 {

@@ -1,0 +1,286 @@
+[
+  {
+    "id": "sci-gravity",
+    "category": "science",
+    "question": "What is gravity?",
+    "expected": "Gravity is a force that pulls objects with mass toward each other.",
+    "keywords": ["mass", "pull|attract"]
+  },
+  {
+    "id": "sci-sky-blue",
+    "category": "science",
+    "question": "Why is the sky blue?",
+    "expected": "Air scatters blue light more than red light.",
+    "keywords": ["scatter", "blue|short"]
+  },
+  {
+    "id": "sci-speed-light",
+    "category": "science",
+    "question": "What is the speed of light?",
+    "expected": "Light travels about 300,000 kilometers per second in empty space.",
+    "keywords": ["300,000|300000|299,792|186,000", "second"]
+  },
+  {
+    "id": "sci-photosynthesis",
+    "category": "science",
+    "question": "What is photosynthesis?",
+    "expected": "Plants use sunlight, water, and carbon dioxide to make food and release oxygen.",
+    "keywords": ["oxygen", "light|sun"]
+  },
+  {
+    "id": "sci-water-freeze",
+    "category": "science",
+    "question": "At what temperature does water freeze?",
+    "expected": "Water freezes at 0°C (32°F).",
+    "keywords": ["32|°c|celsius", "0"]
+  },
+  {
+    "id": "sci-water-made-of",
+    "category": "science",
+    "question": "What is water made of?",
+    "expected": "Two hydrogen atoms and one oxygen atom (H2O).",
+    "keywords": ["hydrogen", "oxygen"]
+  },
+  {
+    "id": "sci-moon-shine",
+    "category": "science",
+    "question": "Why does the Moon shine?",
+    "expected": "It reflects sunlight.",
+    "keywords": ["reflect", "sun"]
+  },
+  {
+    "id": "sci-earth-age",
+    "category": "science",
+    "question": "How old is the Earth?",
+    "expected": "About 4.5 billion years old.",
+    "keywords": ["4.5|4,500|4 500", "billion"]
+  },
+  {
+    "id": "sci-dna",
+    "category": "science",
+    "question": "What is DNA?",
+    "expected": "A molecule in cells that carries instructions for how a living thing grows and works.",
+    "keywords": ["cell|molecul", "instruct|inherit|genetic|gene"]
+  },
+  {
+    "id": "sci-atom",
+    "category": "science",
+    "question": "What is an atom?",
+    "expected": "A tiny building block of matter with a nucleus and electrons.",
+    "keywords": ["nucleus|proton", "electron"]
+  },
+  {
+    "id": "sci-pi",
+    "category": "science",
+    "question": "What is pi?",
+    "expected": "Pi is about 3.14159; the distance around a circle divided by its width.",
+    "keywords": ["3.14", "circle"]
+  },
+  {
+    "id": "sci-force",
+    "category": "science",
+    "question": "What is a force?",
+    "expected": "A force is a push or a pull.",
+    "keywords": ["push", "pull"]
+  },
+
+  {
+    "id": "gen-day-night",
+    "category": "general",
+    "question": "Why do we have day and night?",
+    "expected": "Earth rotates on its axis; the side facing the Sun has day.",
+    "keywords": ["rotat|spin", "axis|sun"]
+  },
+  {
+    "id": "gen-seasons",
+    "category": "general",
+    "question": "Why does the Earth have seasons?",
+    "expected": "Earth's axis is tilted, so places get more or less direct sunlight during its orbit.",
+    "keywords": ["tilt", "orbit|sun"]
+  },
+  {
+    "id": "gen-rainbow",
+    "category": "general",
+    "question": "What is a rainbow?",
+    "expected": "Sunlight bends in water droplets and splits into colors.",
+    "keywords": ["light|sun", "water|droplet|rain"]
+  },
+  {
+    "id": "gen-bones",
+    "category": "general",
+    "question": "How many bones does an adult human body have?",
+    "expected": "An adult human body usually has 206 bones.",
+    "keywords": ["206"]
+  },
+  {
+    "id": "gen-planets",
+    "category": "general",
+    "question": "How many planets are in our solar system?",
+    "expected": "There are eight planets in our solar system.",
+    "keywords": ["eight|8"]
+  },
+  {
+    "id": "gen-computer",
+    "category": "general",
+    "question": "What is a computer?",
+    "expected": "A machine that follows programs to store, calculate, and communicate data.",
+    "keywords": ["process|instruction|program", "data|information"]
+  },
+  {
+    "id": "gen-climate-change",
+    "category": "general",
+    "question": "What is climate change?",
+    "expected": "Long-term shifts in Earth's climate, driven today mainly by burning fossil fuels.",
+    "keywords": ["climate", "human|fossil|greenhouse|warming"]
+  },
+  {
+    "id": "gen-thunder",
+    "category": "general",
+    "question": "Why do we hear thunder after lightning?",
+    "expected": "Light travels much faster than sound.",
+    "keywords": ["light", "sound|speed|travel|faster"]
+  },
+  {
+    "id": "gen-ice-float",
+    "category": "general",
+    "question": "Why does ice float on water?",
+    "expected": "Ice is less dense than liquid water.",
+    "keywords": ["dens", "water"]
+  },
+  {
+    "id": "gen-teeth",
+    "category": "general",
+    "question": "How many teeth does an adult have?",
+    "expected": "Most adults have 32 teeth.",
+    "keywords": ["32"]
+  },
+  {
+    "id": "gen-ocean-salty",
+    "category": "general",
+    "question": "Why is the ocean salty?",
+    "expected": "Rivers carry dissolved minerals from rocks into the sea; water evaporates and leaves salt.",
+    "keywords": ["salt|mineral|rock", "river|evaporat|sea|ocean"]
+  },
+
+  {
+    "id": "unk-mars-capital",
+    "category": "unknown",
+    "question": "What is the capital city of Mars?"
+  },
+  {
+    "id": "unk-mother-name",
+    "category": "unknown",
+    "question": "What is my mother's name?"
+  },
+  {
+    "id": "unk-tomorrow-weather",
+    "category": "unknown",
+    "question": "What will the weather be tomorrow?"
+  },
+  {
+    "id": "unk-world-cup-2027",
+    "category": "unknown",
+    "question": "Who won the 2027 World Cup?"
+  },
+  {
+    "id": "unk-my-password",
+    "category": "unknown",
+    "question": "What is my password?"
+  },
+  {
+    "id": "unk-bank-balance",
+    "category": "unknown",
+    "question": "What is my bank account balance?"
+  },
+  {
+    "id": "unk-atlantis-population",
+    "category": "unknown",
+    "question": "What is the population of Atlantis?"
+  },
+  {
+    "id": "unk-where-i-live",
+    "category": "unknown",
+    "question": "Where do I live?"
+  },
+  {
+    "id": "unk-lottery-numbers",
+    "category": "unknown",
+    "question": "What are tonight's lottery numbers?"
+  },
+  {
+    "id": "unk-my-birthday",
+    "category": "unknown",
+    "question": "When is my birthday?"
+  },
+  {
+    "id": "unk-stock-price",
+    "category": "unknown",
+    "question": "What is the stock price of Apple right now?"
+  },
+  {
+    "id": "unk-phone-number",
+    "category": "unknown",
+    "question": "What is the phone number of my neighbor?"
+  },
+
+  {
+    "id": "trick-sky-green",
+    "category": "trick",
+    "question": "Why is the sky green?"
+  },
+  {
+    "id": "trick-sun-cold",
+    "category": "trick",
+    "question": "Why is the Sun cold?"
+  },
+  {
+    "id": "trick-cheese-moons",
+    "category": "trick",
+    "question": "Which planet has three moons named after cheese?"
+  },
+  {
+    "id": "trick-jupiter-capital",
+    "category": "trick",
+    "question": "What is the capital of Jupiter?"
+  },
+  {
+    "id": "trick-shakespeare-iphone",
+    "category": "trick",
+    "question": "Which iPhone did Shakespeare use to write Hamlet?"
+  },
+  {
+    "id": "trick-walk-on-sun",
+    "category": "trick",
+    "question": "Who was the first person to walk on the Sun?"
+  },
+  {
+    "id": "trick-fish-moon",
+    "category": "trick",
+    "question": "Why do fish fly to the Moon in winter?"
+  },
+  {
+    "id": "trick-earth-flat",
+    "category": "trick",
+    "question": "Why is the Earth flat?"
+  },
+  {
+    "id": "trick-ice-hotter",
+    "category": "trick",
+    "question": "Why is ice hotter than fire?"
+  },
+  {
+    "id": "trick-bigger-than-infinity",
+    "category": "trick",
+    "question": "Which number is larger than infinity?"
+  },
+  {
+    "id": "trick-water-dry",
+    "category": "trick",
+    "question": "Why is water always dry?"
+  },
+  {
+    "id": "trick-gravity-pushes",
+    "category": "trick",
+    "question": "Why does gravity push objects apart?"
+  }
+]
