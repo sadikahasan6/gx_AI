@@ -35,6 +35,13 @@ pub const BpeTokenizer = struct {
         return self.vocab.items.len;
     }
 
+    /// Number of original bytes represented by one token id.
+    pub fn tokenByteLen(self: *const BpeTokenizer, token: u16) usize {
+        const idx: usize = token;
+        if (idx >= self.vocab.items.len) return 1;
+        return self.vocab.items[idx].len;
+    }
+
     /// Maximum number of bytes used to learn merges. Larger corpora are
     /// sampled evenly across the input so BPE training stays bounded in RAM
     /// and time (encoding still covers the full corpus).

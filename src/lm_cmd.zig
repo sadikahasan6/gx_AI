@@ -60,7 +60,9 @@ const Options = struct {
     accum: usize = 8,
     grad_clip: f64 = 1.0,
     schedule: Schedule = .cosine,
-    warmup: usize = 0, // 0 = 5% of steps (fresh runs); 0 on resume keeps continuity
+    schedule_given: bool = false,
+    warmup: usize = 0, // 0 = 5% of steps (fresh runs); restored from progress on resume
+    warmup_given: bool = false,
     eval_path: ?[]const u8 = null,
     eval_every: usize = 100,
     eval_batches: usize = 8,
@@ -88,7 +90,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
     _ = _allocator;
     const allocator = std.heap.page_allocator;
     const io = init.io;
-    const opts = parseArgs(args) catch |err| {
+    var opts = parseArgs(args) catch |err| {
         if (err == error.Help) {
             std.Io.File.stdout().writeStreamingAll(io, usage_text) catch {};
             return;
@@ -237,15 +239,51 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
         try model.inflateForTraining();
         std.debug.print("Inflated packed model into trainable float weights.\n", .{});
     }
-    const binary_train = should_train and opts.binary_train;
-    const trinary_train = should_train and !binary_train and opts.trinary_train;
-    const mixed_train = should_train and !binary_train and !opts.trinary_train and opts.mixed_train;
-    const octal_train = should_train and !binary_train and !opts.trinary_train and !opts.mixed_train and
+    const explicit_train = opts.binary_train or opts.trinary_train or opts.mixed_train or opts.octal_train or opts.float;
+    const saved_precision = model.precision_mode;
+    const restore_train = should_train and loaded_any and saved_precision != .unknown and !explicit_train;
+    var binary_train = should_train and opts.binary_train;
+    var trinary_train = should_train and !binary_train and opts.trinary_train;
+    var mixed_train = should_train and !binary_train and !opts.trinary_train and opts.mixed_train;
+    var octal_train = should_train and !binary_train and !opts.trinary_train and !opts.mixed_train and
         (opts.octal_train or (!opts.float and !opts.trinary_train));
-    const binary_infer = opts.binary;
-    const mixed_infer = opts.mixed;
-    const octal_infer = !binary_infer and !mixed_infer and (opts.octal or
-        (!opts.float and !opts.trinary and !opts.trinary_train and !opts.binary_train and !opts.mixed_train));
+    if (restore_train) {
+        binary_train = saved_precision == .binary;
+        trinary_train = saved_precision == .trinary;
+        mixed_train = saved_precision == .mixed;
+        octal_train = saved_precision == .octal;
+        std.debug.print("Restored training precision mode: {s}\n", .{@tagName(saved_precision)});
+    }
+    const active_train_precision: @import("lm.zig").PrecisionMode = if (binary_train)
+        .binary
+    else if (trinary_train)
+        .trinary
+    else if (mixed_train)
+        .mixed
+    else if (octal_train)
+        .octal
+    else
+        .float;
+    var infer_precision: @import("lm.zig").PrecisionMode = .unknown;
+    if (opts.binary) {
+        infer_precision = .binary;
+    } else if (opts.mixed) {
+        infer_precision = .mixed;
+    } else if (opts.trinary) {
+        infer_precision = .trinary;
+    } else if (opts.octal) {
+        infer_precision = .octal;
+    } else if (opts.float) {
+        infer_precision = .float;
+    } else if (should_train and explicit_train) {
+        infer_precision = active_train_precision;
+    } else if (saved_precision != .unknown) {
+        infer_precision = saved_precision;
+    }
+    const binary_infer = infer_precision == .binary;
+    const mixed_infer = infer_precision == .mixed;
+    const trinary_infer = infer_precision == .trinary;
+    const octal_infer = infer_precision == .octal or infer_precision == .unknown;
     if (binary_train) {
         model.setBinaryTraining(true);
         std.debug.print("Binary-aware training enabled (2-level sign weights with straight-through gradients).\n", .{});
@@ -268,6 +306,8 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
     else
         try ByteTokenizer.encode(allocator, corpus);
     defer allocator.free(tokens);
+    const bpe_ptr: ?*const BpeTokenizer = if (bpe) |*t| t else null;
+    const corpus_bytes_per_token = @as(f64, @floatFromInt(corpus.len)) / @as(f64, @floatFromInt(tokens.len));
 
     var eval_tokens: ?[]u16 = null;
     if (opts.eval_path) |ep| {
@@ -289,6 +329,9 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
     defer if (eval_tokens) |et| allocator.free(et);
 
     var final_step: usize = model.step_count;
+    var lr_base: f64 = model.config.learning_rate;
+    var saved_schedule: Schedule = opts.schedule;
+    var saved_warmup: usize = opts.warmup;
     var resume_progress: ?Progress = null;
     if (opts.load_path orelse opts.bundle_path) |resume_path| {
         resume_progress = readProgress(allocator, io, resume_path);
@@ -310,59 +353,90 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
             std.debug.print("Resuming from step {d} (target {d}, optimizer state restored).\n", .{ start_step, opts.steps });
         }
         if (resume_progress) |p| {
-            if (p.lr) |lr| {
-                if (!opts.lr_given) model.config.learning_rate = lr;
+            if (!opts.lr_given) {
+                if (p.lr) |lr| model.config.learning_rate = lr;
+                if (p.base) |b| lr_base = b;
             }
+            if (!opts.schedule_given) {
+                if (p.schedule) |s| opts.schedule = s;
+            }
+            if (!opts.warmup_given) {
+                if (p.warmup) |w| opts.warmup = w;
+            }
+            saved_schedule = opts.schedule;
+            saved_warmup = opts.warmup;
         }
         final_step = start_step;
 
         if (start_step >= opts.steps) {
             std.debug.print("Already at step {d} (target {d}); nothing to train.\n", .{ start_step, opts.steps });
             if (eval_tokens) |et| {
-                const val = try evalLoss(&model, allocator, et, block, opts.eval_batches);
-                std.debug.print("val loss {d:.4} (step {d})\n", .{ val, start_step });
+                const val = try evalMetrics(&model, allocator, bpe_ptr, et, block, opts.eval_batches);
+                printVal(val, start_step);
             }
         } else {
             const accum = @max(opts.accum, 1);
-            const plan = makeLrPlan(&opts, model.config.learning_rate, start_step);
+            const saved_base: ?f64 = if (resume_progress) |p| p.base else null;
+            const plan = makeLrPlan(&opts, model.config.learning_rate, saved_base, start_step);
+            lr_base = plan.base;
+            saved_schedule = plan.schedule;
+            saved_warmup = plan.warmup;
             std.debug.print(
                 "Training on {d} tokens from step {d} to {d} (context {d}, accum {d}, threads {d}, schedule {s})...\n",
                 .{ tokens.len, start_step, opts.steps, block, accum, threads, @tagName(opts.schedule) },
             );
             if (eval_tokens) |et| {
-                const val = try evalLoss(&model, allocator, et, block, opts.eval_batches);
-                std.debug.print("val loss {d:.4} (step {d})\n", .{ val, start_step });
+                const val = try evalMetrics(&model, allocator, bpe_ptr, et, block, opts.eval_batches);
+                printVal(val, start_step);
             }
+            var last_train_loss: f64 = 0;
+            var last_val: ?EvalMetrics = null;
             var step = start_step;
             while (step < opts.steps) : (step += 1) {
                 model.config.learning_rate = plan.at(step);
                 model.beginBatch();
                 var loss_sum: f64 = 0;
+                var step_bytes: usize = 0;
                 for (0..accum) |_| {
                     const max_start = tokens.len - block - 1;
                     const start = rng.uintLessThan(usize, max_start + 1);
                     loss_sum += try model.accumulateStep(tokens[start .. start + block], tokens[start + 1 .. start + block + 1]);
+                    step_bytes += tokensByteLen(bpe_ptr, tokens[start + 1 .. start + block + 1]);
                 }
                 model.finishBatchScaled(opts.grad_clip, accum);
                 const loss = loss_sum / @as(f64, @floatFromInt(accum));
+                const step_bpt = @as(f64, @floatFromInt(step_bytes)) / @as(f64, @floatFromInt(block * accum));
+                last_train_loss = loss;
                 final_step = step + 1;
-                if (step == start_step or (step + 1) % 100 == 0 or step + 1 == opts.steps) {
-                    std.debug.print("step {d:>5}  loss {d:.4}  lr {d:.5}\n", .{ step + 1, loss, model.config.learning_rate });
+                if (step == start_step or (step + 1) % 10 == 0 or step + 1 == opts.steps) {
+                    std.debug.print("step {d:>5}  loss {d:.4} nats/tok  {d:.3} bits/byte  lr {d:.5}\n", .{ step + 1, loss, bitsPerByte(loss, step_bpt), model.config.learning_rate });
                 }
                 if (eval_tokens) |et| {
                     if (opts.eval_every > 0 and ((step + 1) % opts.eval_every == 0 or step + 1 == opts.steps)) {
-                        const val = try evalLoss(&model, allocator, et, block, opts.eval_batches);
-                        std.debug.print("val loss {d:.4} (step {d})\n", .{ val, step + 1 });
+                        const val = try evalMetrics(&model, allocator, bpe_ptr, et, block, opts.eval_batches);
+                        last_val = val;
+                        printVal(val, step + 1);
                     }
                 }
                 if (opts.save_every > 0 and (step + 1) % opts.save_every == 0) {
                     const cp = opts.bundle_path orelse opts.save_path;
                     if (cp) |p| {
                         try lm_bundle.saveCheckpoint(allocator, io, p, &model, if (bpe) |*t| t else null);
-                        writeProgress(allocator, io, p, step + 1, model.config.learning_rate);
+                        writeProgress(allocator, io, p, step + 1, model.config.learning_rate, lr_base, saved_schedule, saved_warmup);
                         std.debug.print("  checkpoint saved to {s} (step {d})\n", .{ p, step + 1 });
                     }
                 }
+            }
+            if (last_val) |v| {
+                std.debug.print(
+                    "metric: vocab {d}  bytes/tok {d:.3}  train {d:.4} nats/tok  {d:.3} bits/byte  val {d:.4} nats/tok  {d:.3} bits/byte  step {d}\n",
+                    .{ vocab_size, corpus_bytes_per_token, last_train_loss, bitsPerByte(last_train_loss, corpus_bytes_per_token), v.loss, bitsPerByte(v.loss, v.bytes_per_token), final_step },
+                );
+            } else {
+                std.debug.print(
+                    "metric: vocab {d}  bytes/tok {d:.3}  train {d:.4} nats/tok  {d:.3} bits/byte  step {d}\n",
+                    .{ vocab_size, corpus_bytes_per_token, last_train_loss, bitsPerByte(last_train_loss, corpus_bytes_per_token), final_step },
+                );
             }
         }
     } else {
@@ -371,8 +445,8 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
             if (resume_progress) |p| final_step = p.step;
         }
         if (eval_tokens) |et| {
-            const val = try evalLoss(&model, allocator, et, model.config.context_len, opts.eval_batches);
-            std.debug.print("val loss {d:.4} (step {d})\n", .{ val, final_step });
+            const val = try evalMetrics(&model, allocator, bpe_ptr, et, model.config.context_len, opts.eval_batches);
+            printVal(val, final_step);
         }
     }
 
@@ -394,7 +468,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
             try lm_bundle.saveCheckpoint(allocator, io, path, &model, if (bpe) |*t| t else null);
             std.debug.print("Saved model to {s} (step {d}, checkpoint w/ Adam)\n", .{ path, final_step });
         }
-        if (should_train and !opts.mixed_compact) writeProgress(allocator, io, path, final_step, model.config.learning_rate);
+        if (should_train and !opts.mixed_compact) writeProgress(allocator, io, path, final_step, model.config.learning_rate, lr_base, saved_schedule, saved_warmup);
     }
     // Optional: also save separate tokenizer if explicitly requested.
     if (opts.tok_path) |tp| {
@@ -412,7 +486,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
         try model.enableMixedInference();
         std.debug.print("Mixed inference enabled (trinary MLP inside octal attention/output).\n", .{});
     }
-    if (opts.trinary) {
+    if (trinary_infer) {
         try model.enableTrinaryInference();
         std.debug.print("Trinary inference enabled for dense layers.\n", .{});
     }
@@ -540,8 +614,10 @@ fn parseArgs(args: []const []const u8) !Options {
                 std.debug.print("Invalid schedule: {s} (use cosine, linear, or constant)\n", .{s});
                 return error.InvalidValue;
             };
+            opts.schedule_given = true;
         } else if (std.mem.eql(u8, arg, "--warmup")) {
             opts.warmup = try parseUsizeFlag(args, &i, val, "--warmup");
+            opts.warmup_given = true;
         } else if (std.mem.eql(u8, arg, "--val") or std.mem.eql(u8, arg, "--eval")) {
             opts.eval_path = try flagValue(args, &i, val, "--val");
         } else if (std.mem.eql(u8, arg, "--eval-every")) {
@@ -583,6 +659,9 @@ fn parseArgs(args: []const []const u8) !Options {
 const Progress = struct {
     step: usize,
     lr: ?f64 = null,
+    base: ?f64 = null,
+    schedule: ?Schedule = null,
+    warmup: ?usize = null,
 };
 
 fn progressPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -598,7 +677,22 @@ fn parseProgress(data: []const u8) ?Progress {
         const trimmed = std.mem.trim(u8, raw_lr, " \t\r");
         if (trimmed.len > 0) lr = std.fmt.parseFloat(f64, trimmed) catch null;
     }
-    return .{ .step = step, .lr = lr };
+    var base: ?f64 = null;
+    if (lines.next()) |raw_base| {
+        const trimmed = std.mem.trim(u8, raw_base, " \t\r");
+        if (trimmed.len > 0) base = std.fmt.parseFloat(f64, trimmed) catch null;
+    }
+    var schedule: ?Schedule = null;
+    if (lines.next()) |raw_schedule| {
+        const trimmed = std.mem.trim(u8, raw_schedule, " \t\r");
+        if (trimmed.len > 0) schedule = std.meta.stringToEnum(Schedule, trimmed);
+    }
+    var warmup: ?usize = null;
+    if (lines.next()) |raw_warmup| {
+        const trimmed = std.mem.trim(u8, raw_warmup, " \t\r");
+        if (trimmed.len > 0) warmup = std.fmt.parseInt(usize, trimmed, 10) catch null;
+    }
+    return .{ .step = step, .lr = lr, .base = base, .schedule = schedule, .warmup = warmup };
 }
 
 fn readProgress(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?Progress {
@@ -609,10 +703,10 @@ fn readProgress(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?Pro
     return parseProgress(data);
 }
 
-fn writeProgress(allocator: std.mem.Allocator, io: std.Io, path: []const u8, step: usize, lr: f64) void {
+fn writeProgress(allocator: std.mem.Allocator, io: std.Io, path: []const u8, step: usize, lr: f64, base: f64, schedule: Schedule, warmup: usize) void {
     const pp = progressPath(allocator, path) catch return;
     defer allocator.free(pp);
-    const content = std.fmt.allocPrint(allocator, "{d}\n{e}\n", .{ step, lr }) catch return;
+    const content = std.fmt.allocPrint(allocator, "{d}\n{e}\n{e}\n{s}\n{d}\n", .{ step, lr, base, @tagName(schedule), warmup }) catch return;
     defer allocator.free(content);
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = pp, .data = content }) catch {};
 }
@@ -636,30 +730,53 @@ fn lrAt(base: f64, step: usize, total: usize, warmup: usize, schedule: Schedule)
 
 const LrPlan = struct {
     base: f64,
+    start_lr: ?f64 = null,
     offset: usize,
     horizon: usize,
     warmup: usize,
+    apply_warmup: bool = false,
     schedule: Schedule,
 
     fn at(self: LrPlan, step: usize) f64 {
         const local = if (step >= self.offset) step - self.offset else 0;
+        if (self.start_lr) |start| {
+            if (self.apply_warmup and self.warmup > 0 and local < self.warmup) {
+                return lrAt(self.base, local, self.horizon, self.warmup, self.schedule);
+            }
+            if (self.schedule == .constant) return start;
+            const floor = self.base * 0.1;
+            if (self.horizon <= 1) return floor;
+            const raw = @as(f64, @floatFromInt(local)) / @as(f64, @floatFromInt(self.horizon - 1));
+            const p = @min(@max(raw, 0.0), 1.0);
+            const shape = switch (self.schedule) {
+                .cosine => 0.5 * (1.0 + @cos(std.math.pi * p)),
+                .linear => 1.0 - p,
+                .constant => 1.0,
+            };
+            return floor + (start - floor) * shape;
+        }
         return lrAt(self.base, local, self.horizon, self.warmup, self.schedule);
     }
 };
 
 /// Build the LR schedule for this run. Resuming without an explicit --lr
-/// continues from the saved learning rate, skips warmup, and decays only over
-/// the remaining steps. That keeps a resumed run continuous instead of
-/// jumping back to the base rate when the target step count grows.
-fn makeLrPlan(opts: *const Options, saved_lr: f64, start_step: usize) LrPlan {
+/// keeps the saved peak (or original base) LR and continues from the saved
+/// current rate, skips warmup, and decays to 10% of that peak over the
+/// remaining steps. Legacy progress files without a stored peak use
+/// saved_lr / 0.1 as the peak, which keeps the rate at the saved value
+/// instead of shrinking it again on every resume.
+fn makeLrPlan(opts: *const Options, saved_lr: f64, saved_base: ?f64, start_step: usize) LrPlan {
     const resuming = start_step > 0;
     const remaining = if (start_step >= opts.steps) 0 else opts.steps - start_step;
     if (resuming and !opts.lr_given) {
+        const peak = saved_base orelse saved_lr / 0.1;
         return .{
-            .base = saved_lr,
+            .base = peak,
+            .start_lr = saved_lr,
             .offset = start_step,
             .horizon = remaining,
             .warmup = @min(opts.warmup, remaining),
+            .apply_warmup = opts.warmup_given and opts.warmup > 0,
             .schedule = opts.schedule,
         };
     }
@@ -675,17 +792,62 @@ fn makeLrPlan(opts: *const Options, saved_lr: f64, start_step: usize) LrPlan {
     };
 }
 
+fn tokensByteLen(bpe: ?*const BpeTokenizer, tokens: []const u16) usize {
+    if (bpe) |t| {
+        var total: usize = 0;
+        for (tokens) |tok| total += t.tokenByteLen(tok);
+        return total;
+    }
+    return tokens.len;
+}
+
+fn bitsPerByte(loss_nats: f64, bytes_per_token: f64) f64 {
+    if (bytes_per_token <= 0.0) return 0.0;
+    return loss_nats / bytes_per_token / std.math.ln2;
+}
+
+const EvalMetrics = struct {
+    loss: f64,
+    bytes_per_token: f64,
+};
+
+fn printVal(metrics: EvalMetrics, step: usize) void {
+    std.debug.print("val loss {d:.4} nats/tok  {d:.3} bits/byte (step {d})\n", .{
+        metrics.loss,
+        bitsPerByte(metrics.loss, metrics.bytes_per_token),
+        step,
+    });
+}
+
 /// Deterministic validation loss over evenly spaced fixed windows.
-fn evalLoss(model: *LanguageModel, allocator: std.mem.Allocator, tokens: []const u16, block: usize, max_batches: usize) !f64 {
+fn evalMetrics(
+    model: *LanguageModel,
+    allocator: std.mem.Allocator,
+    bpe: ?*const BpeTokenizer,
+    tokens: []const u16,
+    block: usize,
+    max_batches: usize,
+) !EvalMetrics {
     if (block == 0 or tokens.len <= block) return error.CorpusTooSmall;
     const max_start = tokens.len - block - 1;
     const batches = @min(@max(max_batches, 1), max_start + 1);
     var sum: f64 = 0;
+    var bytes_sum: usize = 0;
     for (0..batches) |b| {
         const start = if (batches == 1) 0 else (b * max_start) / (batches - 1);
         sum += try model.evaluate(allocator, tokens[start .. start + block], tokens[start + 1 .. start + block + 1]);
+        bytes_sum += tokensByteLen(bpe, tokens[start + 1 .. start + block + 1]);
     }
-    return sum / @as(f64, @floatFromInt(batches));
+    const total_tokens = batches * block;
+    return .{
+        .loss = sum / @as(f64, @floatFromInt(batches)),
+        .bytes_per_token = @as(f64, @floatFromInt(bytes_sum)) / @as(f64, @floatFromInt(total_tokens)),
+    };
+}
+
+fn evalLoss(model: *LanguageModel, allocator: std.mem.Allocator, tokens: []const u16, block: usize, max_batches: usize) !f64 {
+    const m = try evalMetrics(model, allocator, null, tokens, block, max_batches);
+    return m.loss;
 }
 
 fn loadCorpus(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
@@ -758,8 +920,8 @@ const usage_text =
     \\  --threads <n>     Worker threads for training (default: one per CPU)
     \\  --accum <n>       Micro-batches per update (default: 8)
     \\  --grad-clip <x>   Gradient clipping norm, 0 disables (default: 1.0)
-    \\  --schedule <s>    LR schedule: cosine, linear, constant (default: cosine)
-    \\  --warmup <n>      Warmup steps (default: 5% of fresh steps; 0 on resume)
+    \\  --schedule <s>    LR schedule: cosine, linear, constant (default: cosine; restored on resume)
+    \\  --warmup <n>      Warmup steps (default: 5% of fresh steps; restored on resume)
     \\  --val <path>      Validation corpus for deterministic held-out loss (--eval alias)
     \\  --eval-every <n>  Print validation loss every n steps (default: 100)
     \\  --eval-batches <n> Validation windows to average (default: 8)
@@ -792,22 +954,30 @@ test "lr schedule warms up then decays monotonically" {
     }
 }
 
-test "resumed LR continues from saved rate without jumping or re-warming" {
+test "resumed LR keeps the saved peak and does not shrink per block" {
     const first_opts = Options{ .steps = 5000, .learning_rate = 0.01, .schedule = .cosine };
-    const first_plan = makeLrPlan(&first_opts, 0.01, 0);
-    const last_lr = first_plan.at(4999);
-    try std.testing.expectApproxEqAbs(0.001, last_lr, 1e-4);
-    try std.testing.expect(last_lr < 0.002);
+    const first_plan = makeLrPlan(&first_opts, 0.01, null, 0);
+    const mid_lr = first_plan.at(3000);
+    try std.testing.expect(mid_lr > 0.002 and mid_lr < 0.01);
 
-    const next_opts = Options{ .steps = 15000, .schedule = .cosine };
-    const next_plan = makeLrPlan(&next_opts, last_lr, 5000);
-    try std.testing.expectApproxEqAbs(last_lr, next_plan.at(5000), 1e-12);
-    try std.testing.expect(next_plan.at(5000) < 0.002);
-    try std.testing.expectApproxEqAbs(last_lr * 0.1, next_plan.at(14999), 1e-5);
-    try std.testing.expect(next_plan.at(14999) < next_plan.at(5000));
+    const next_opts = Options{ .steps = 10000, .schedule = .cosine };
+    const next_plan = makeLrPlan(&next_opts, mid_lr, 0.01, 3000);
+    try std.testing.expectApproxEqAbs(0.01, next_plan.base, 1e-12);
+    try std.testing.expectApproxEqAbs(mid_lr, next_plan.at(3000), 1e-12);
+    try std.testing.expectApproxEqAbs(0.01 * 0.1, next_plan.at(9999), 1e-5);
+    try std.testing.expect(next_plan.at(9999) < next_plan.at(3000));
+    try std.testing.expect(next_plan.at(9999) > mid_lr * 0.1);
+
+    const end_plan = makeLrPlan(&Options{ .steps = 10000, .schedule = .cosine }, 0.001, 0.01, 5000);
+    try std.testing.expectApproxEqAbs(0.001, end_plan.at(5000), 1e-12);
+    try std.testing.expectApproxEqAbs(0.001, end_plan.at(9999), 1e-12);
+
+    const legacy_plan = makeLrPlan(&Options{ .steps = 10000, .schedule = .cosine }, 0.001, null, 5000);
+    try std.testing.expectApproxEqAbs(0.001, legacy_plan.at(5000), 1e-12);
+    try std.testing.expectApproxEqAbs(0.001, legacy_plan.at(9999), 1e-12);
 
     const reset_opts = Options{ .steps = 15000, .learning_rate = 0.002, .lr_given = true, .warmup = 10, .schedule = .constant };
-    const reset_plan = makeLrPlan(&reset_opts, last_lr, 5000);
+    const reset_plan = makeLrPlan(&reset_opts, mid_lr, 0.01, 5000);
     try std.testing.expectApproxEqAbs(0.002 * 0.1, reset_plan.at(5000), 1e-12);
     try std.testing.expectApproxEqAbs(0.002, reset_plan.at(5010), 1e-12);
 }
@@ -820,7 +990,45 @@ test "progress sidecar keeps step and learning rate" {
     const p2 = parseProgress("6500\n6.84e-3\n") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 6500), p2.step);
     try std.testing.expectApproxEqAbs(0.00684, p2.lr.?, 1e-12);
+    try std.testing.expect(p2.base == null);
+
+    const p3 = parseProgress("6500\n6.84e-3\n3.0e-3\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectApproxEqAbs(0.00684, p3.lr.?, 1e-12);
+    try std.testing.expectApproxEqAbs(0.003, p3.base.?, 1e-12);
+    try std.testing.expect(p3.schedule == null);
+    try std.testing.expect(p3.warmup == null);
+
+    const p4 = parseProgress("6500\n6.84e-3\n3.0e-3\nlinear\n12\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Schedule.linear, p4.schedule.?);
+    try std.testing.expectEqual(@as(usize, 12), p4.warmup.?);
     try std.testing.expect(parseProgress("not a step") == null);
+}
+
+test "resumed schedule and warmup are restored without flags" {
+    const p = parseProgress("50\n5.0e-3\n1.0e-2\nlinear\n10\n") orelse return error.TestUnexpectedResult;
+    const restored = try parseArgs(&.{ "--load", "m.model", "--steps", "100" });
+    try std.testing.expect(!restored.schedule_given);
+    try std.testing.expect(!restored.warmup_given);
+
+    var opts = restored;
+    if (!opts.schedule_given) {
+        if (p.schedule) |s| opts.schedule = s;
+    }
+    if (!opts.warmup_given) {
+        if (p.warmup) |w| opts.warmup = w;
+    }
+    const plan = makeLrPlan(&opts, 5.0e-3, p.base, p.step);
+    try std.testing.expectEqual(Schedule.linear, plan.schedule);
+    try std.testing.expectEqual(@as(usize, 10), plan.warmup);
+    try std.testing.expect(!plan.apply_warmup);
+    try std.testing.expectApproxEqAbs(5.0e-3, plan.at(50), 1e-12);
+    try std.testing.expectApproxEqAbs(1.0e-3, plan.at(99), 1e-5);
+
+    const explicit = try parseArgs(&.{ "--schedule", "cosine", "--warmup", "3" });
+    try std.testing.expect(explicit.schedule_given);
+    try std.testing.expect(explicit.warmup_given);
+    try std.testing.expectEqual(Schedule.cosine, explicit.schedule);
+    try std.testing.expectEqual(@as(usize, 3), explicit.warmup);
 }
 
 test "lm CLI defaults favor BPE, lower LR, and real accumulation" {

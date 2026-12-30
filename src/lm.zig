@@ -708,6 +708,19 @@ const save_header_len_v2 = save_tag_v2.len + 8 * @sizeOf(u32);
 const flag_has_adam: u32 = 1;
 // Optional trailing f64 learning rate (written for checkpoints with Adam state).
 const flag_has_lr: u32 = 2;
+// Bits 2..4 store the training precision mode so loads restore it.
+const flag_precision_shift: u5 = 2;
+const flag_precision_mask: u32 = 0x7 << flag_precision_shift;
+
+/// Training precision mode stored in model headers.
+pub const PrecisionMode = enum(u3) {
+    unknown = 0,
+    float = 1,
+    octal = 2,
+    mixed = 3,
+    trinary = 4,
+    binary = 5,
+};
 // Ternary (1.58-bit) packed weights: {-1,0,+1} per weight + f32 scale per param.
 // Much smaller than f32; loads back into f64 for the existing engine.
 const save_tag_t1 = "GXLMt1\x00\x00";
@@ -777,6 +790,9 @@ pub const LanguageModel = struct {
     binary_training: bool = false,
     /// Mixed QAT: trinary MLP weights inside an octal attention/output base.
     mixed_training: bool = false,
+    /// Training precision mode of the loaded/saved model. Unknown means a
+    /// legacy file that did not store this field.
+    precision_mode: PrecisionMode = .float,
     /// True when the QAT quantized weight cache is stale after an update.
     qat_cache_dirty: bool = true,
     /// True when inference caches are already built and weight data has been
@@ -1149,6 +1165,7 @@ pub const LanguageModel = struct {
         if (self.w_out.data_freed or self.w_out.data.len == 0) return; // freed models are inference-only
         self.trinary_training = enabled;
         if (enabled) {
+            self.precision_mode = .trinary;
             self.octal_training = false;
             self.binary_training = false;
             self.mixed_training = false;
@@ -1166,6 +1183,7 @@ pub const LanguageModel = struct {
         if (self.w_out.data_freed or self.w_out.data.len == 0) return; // freed models are inference-only
         self.octal_training = enabled;
         if (enabled) {
+            self.precision_mode = .octal;
             self.trinary_training = false;
             self.binary_training = false;
             self.mixed_training = false;
@@ -1183,6 +1201,7 @@ pub const LanguageModel = struct {
         if (self.w_out.data_freed or self.w_out.data.len == 0) return; // freed models are inference-only
         self.binary_training = enabled;
         if (enabled) {
+            self.precision_mode = .binary;
             self.trinary_training = false;
             self.octal_training = false;
             self.mixed_training = false;
@@ -1200,6 +1219,7 @@ pub const LanguageModel = struct {
         if (self.w_out.data_freed or self.w_out.data.len == 0) return; // freed models are inference-only
         self.mixed_training = enabled;
         if (enabled) {
+            self.precision_mode = .mixed;
             self.trinary_training = false;
             self.octal_training = false;
             self.binary_training = false;
@@ -2121,7 +2141,8 @@ pub const LanguageModel = struct {
         std.mem.writeInt(u32, header[28..32], @intCast(self.config.mlp_dim), .little);
         const step_u32: u32 = std.math.cast(u32, self.step_count) orelse std.math.maxInt(u32);
         std.mem.writeInt(u32, header[32..36], step_u32, .little);
-        std.mem.writeInt(u32, header[36..40], 0, .little);
+        const packed_prec: u32 = @intFromEnum(if (mixed) PrecisionMode.mixed else PrecisionMode.trinary);
+        std.mem.writeInt(u32, header[36..40], packed_prec << flag_precision_shift, .little);
         try writer.writeAll(&header);
 
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
@@ -2168,7 +2189,8 @@ pub const LanguageModel = struct {
         std.mem.writeInt(u32, header[28..32], @intCast(self.config.mlp_dim), .little);
         const step_u32: u32 = std.math.cast(u32, self.step_count) orelse std.math.maxInt(u32);
         std.mem.writeInt(u32, header[32..36], step_u32, .little);
-        const flags: u32 = (if (include_adam) flag_has_adam else 0) | (if (include_adam) flag_has_lr else 0);
+        const flags: u32 = (if (include_adam) flag_has_adam else 0) | (if (include_adam) flag_has_lr else 0) |
+            (@as(u32, @intFromEnum(self.precision_mode)) << flag_precision_shift);
         std.mem.writeInt(u32, header[36..40], flags, .little);
         try writer.writeAll(&header);
 
@@ -2273,7 +2295,7 @@ pub const LanguageModel = struct {
 
         const header_len: usize = if (is_v2 or is_t1 or is_t2 or is_t3) save_header_len_v2 else save_header_len_v1;
         const step_count: usize = if (is_v2 or is_t1 or is_t2 or is_t3) std.mem.readInt(u32, data[32..36], .little) else 0;
-        const flags: u32 = if (is_v2) std.mem.readInt(u32, data[36..40], .little) else 0;
+        const flags: u32 = if (is_v2 or is_t3) std.mem.readInt(u32, data[36..40], .little) else 0;
         const has_adam = is_v2 and (flags & flag_has_adam) != 0;
         const has_lr = is_v2 and (flags & flag_has_lr) != 0;
 
@@ -2281,6 +2303,16 @@ pub const LanguageModel = struct {
         var model = try LanguageModel.init(allocator, cfg, prng.random());
         errdefer model.deinit();
         model.step_count = step_count;
+        const precision_bits: u32 = (flags & flag_precision_mask) >> flag_precision_shift;
+        model.precision_mode = switch (precision_bits) {
+            1 => .float,
+            2 => .octal,
+            3 => .mixed,
+            4 => .trinary,
+            5 => .binary,
+            else => .unknown,
+        };
+        if (is_t1 or is_t2) model.precision_mode = .trinary;
 
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
@@ -2306,6 +2338,9 @@ pub const LanguageModel = struct {
                 if (kind == .octal_out) saw_octal = true;
             }
             if (offset != data.len) return error.InvalidFile;
+            if (model.precision_mode == .unknown) {
+                model.precision_mode = if (saw_octal) .mixed else .trinary;
+            }
             if (backing == null) try model.buildTernaryCaches();
         } else if (is_t2) {
             for (params) |p| {
@@ -2375,7 +2410,7 @@ pub const LanguageModel = struct {
         // Auto-enable inference for packed formats so caches are built and
         // (for mmap-backed models) the f64 weight data can be freed.
         if (auto_inference and (is_t1 or is_t2 or is_t3)) {
-            const is_mixed = saw_octal and (is_t3);
+            const is_mixed = is_t3 and (saw_octal or model.precision_mode == .mixed);
             // For mmap-backed (zero-copy) packed models, skip building decoded
             // caches; inference reads directly from the packed bytes. For
             // heap-loaded models, build caches as before.
@@ -3524,6 +3559,10 @@ fn linearForward(
     }
     if (tokens >= 2 and isDenseFloatParam(w)) {
         const wdata = if (trinary_training) (w.quant orelse w.data) else w.data;
+        if (train_threads > 1 and tokens * in_dim * out_dim >= parallel_work_threshold) {
+            runRange(LinearFwdCtx, LinearFwdCtx{ .x = x, .w = w, .b = b, .out = out, .in_dim = in_dim, .out_dim = out_dim, .trinary_training = trinary_training }, linearForwardRange, tokens);
+            return;
+        }
         linearForwardFloatRange(wdata, x, b, out, in_dim, out_dim, 0, tokens);
         return;
     }

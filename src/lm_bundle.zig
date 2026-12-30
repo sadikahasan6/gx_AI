@@ -222,4 +222,45 @@ test "lm_bundle in-memory save/load round trip without temp files" {
     try std.testing.expectEqual(model.parameterCount(), loaded.model.parameterCount());
     try std.testing.expect(loaded.tok != null);
     try std.testing.expectEqual(tok.vocabSize(), loaded.tok.?.vocabSize());
+    try std.testing.expectEqual(@import("lm.zig").PrecisionMode.float, loaded.model.precision_mode);
+}
+
+test "checkpoint bundle stores and restores the training precision mode" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const lm = @import("lm.zig");
+    var prng = std.Random.DefaultPrng.init(321);
+    const cfg = lm.Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try lm.LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const mixed_path = try std.fmt.allocPrint(allocator, "{s}/mixed-ckpt.model", .{dir_buf[0..dir_len]});
+    defer allocator.free(mixed_path);
+    const float_path = try std.fmt.allocPrint(allocator, "{s}/float-ckpt.model", .{dir_buf[0..dir_len]});
+    defer allocator.free(float_path);
+
+    model.setMixedTraining(true);
+    model.setMixedTraining(false);
+    try saveCheckpoint(allocator, io, mixed_path, &model, null);
+    var loaded_mixed = try load(allocator, io, mixed_path);
+    defer loaded_mixed.deinit();
+    try std.testing.expectEqual(lm.PrecisionMode.mixed, loaded_mixed.model.precision_mode);
+
+    model.setOctalTraining(true);
+    model.setOctalTraining(false);
+    try saveCheckpoint(allocator, io, float_path, &model, null);
+    var loaded_octal = try load(allocator, io, float_path);
+    defer loaded_octal.deinit();
+    try std.testing.expectEqual(lm.PrecisionMode.octal, loaded_octal.model.precision_mode);
 }
