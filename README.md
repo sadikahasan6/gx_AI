@@ -107,7 +107,8 @@ Hybrid mode uses the QA model and an optional LM together.
 ## Endpoints
 
 - `GET /` — web chat page
-- `GET /health` — health check
+- `GET /health` — health check (process alive)
+- `GET /ready` — readiness check (model loaded, ready to serve)
 - `GET /metrics` — local-only plaintext request metrics: total requests, counts by status and path, and latency totals in milliseconds. Unknown paths are counted as `other`, and the endpoint never includes headers, query strings, tokens, or file paths.
 - `GET /v1/models` — OpenAI-compatible model list
 - `POST /v1/chat/completions` — OpenAI-compatible chat completion. Each response includes a `debug` object: `source` (`skill`, `qa`, `doc`, `lm`, or `fallback`), `confidence` (0..1), `latency_ms`, and `tokens_per_second`. `gx_ai eval --verbose` prints the same debug fields for each case, and `gx_ai train-lm` prints a debug line after generation.

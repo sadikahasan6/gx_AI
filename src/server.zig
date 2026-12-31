@@ -319,6 +319,7 @@ const metric_status_other: usize = metric_statuses.len;
 const metric_paths = [_][]const u8{
     "/",
     "/health",
+    "/ready",
     "/metrics",
     "/v1/models",
     "/v1/history",
@@ -1014,7 +1015,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     installStopHandlers(&listener);
 
     log.print("gx_ai server listening on http://{s}:{d}\n", .{ host, port });
-    log.print("Endpoints: GET /, GET /health, GET /metrics, GET /v1/models, GET /v1/history, GET /v1/sessions, POST /v1/chat/completions\n", .{});
+    log.print("Endpoints: GET /, GET /health, GET /ready, GET /metrics, GET /v1/models, GET /v1/history, GET /v1/sessions, POST /v1/chat/completions\n", .{});
     log.print("Press Ctrl+C to stop.\n", .{});
     if (!isLoopbackAddress(address) and api_token == null) {
         log.print("Warning: server is bound to {s}:{d} without GX_API_TOKEN; set GX_API_TOKEN to require auth.\n", .{ host, port });
@@ -2272,6 +2273,18 @@ fn handleRequest(
 
     if (request.head.method == .GET and std.mem.eql(u8, target, "/health")) {
         try respond(io, request, .ok, "application/json", "{\"status\":\"ok\"}", &.{});
+        return;
+    }
+
+    if (request.head.method == .GET and std.mem.eql(u8, target, "/ready")) {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        try w.writeAll("{\"status\":\"ready\",\"mode\":");
+        try writeJsonString(w, state.mode);
+        try w.writeAll(",\"model\":");
+        try writeJsonString(w, state.model_name);
+        try w.writeAll("}");
+        try respond(io, request, .ok, "application/json", out.written(), &.{});
         return;
     }
 
