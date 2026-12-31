@@ -54,8 +54,12 @@ with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
   rm -rf "$pkg"
 done
 
+echo "==> Version file"
+VER=$(grep -oP '\.version = "\K[^"]+' build.zig.zon)
+printf '%s\n' "$VER" > "$DIST/version"
+
 echo "==> Checksums"
-(cd "$DIST" && (sha256sum ${APP}-*.tar.gz ${APP}-*.zip 2>/dev/null || shasum -a 256 ${APP}-*.tar.gz ${APP}-*.zip) > checksums.txt)
+(cd "$DIST" && (sha256sum ${APP}-*.tar.gz ${APP}-*.zip version 2>/dev/null || shasum -a 256 ${APP}-*.tar.gz ${APP}-*.zip version) > checksums.txt)
 cat "$DIST/checksums.txt"
 echo "==> Done. Files in $DIST/"
 ls -lh "$DIST"
