@@ -263,10 +263,17 @@ fn saveBaseline(allocator: std.mem.Allocator, io: std.Io, path: []const u8, m: M
     try w.print("  \"lm_tokens_per_second\": {d:.3},\n", .{m.lm_tokens_per_second});
     try w.print("  \"serve_latency_ms\": {d:.6},\n", .{m.serve_latency_ms});
     try w.print("  \"commit\": \"{s}\",\n", .{commit_str});
-    try w.print("  \"platform\": \"{s}\",\n", .{platform_str});
-    try w.print("  \"build_mode\": \"{s}\"\n", .{@tagName(builtin.mode)});
+    try w.print("  \"platform\": \"{s}\"\n", .{platform_str});
     try w.writeAll("}\n");
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.saving", .{path});
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    {
+        var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, out.written());
+    }
+    try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io);
 }
 
 const MetricCheck = struct {
@@ -316,8 +323,7 @@ fn printJsonResult(allocator: std.mem.Allocator, io: std.Io, result: *const Benc
     try w.print("  \"lm_tokens\": {d},\n", .{result.lm_tokens});
     try w.print("  \"serve_requests\": {d},\n", .{result.serve_requests});
     try w.print("  \"commit\": \"{s}\",\n", .{commit orelse "unknown"});
-    try w.print("  \"platform\": \"{s}\",\n", .{platform orelse "unknown"});
-    try w.print("  \"build_mode\": \"{s}\"", .{@tagName(builtin.mode)});
+    try w.print("  \"platform\": \"{s}\"\n", .{platform orelse "unknown"});
     if (checks) |c| {
         try w.writeAll(",\n  \"regressions\": [\n");
         for (c, 0..) |m, idx| {
@@ -359,7 +365,7 @@ fn printReport(allocator: std.mem.Allocator, io: std.Io, result: *const Benchmar
 
 fn median(values: []f64) f64 {
     if (values.len == 0) return 0.0;
-    std.mem.sort(f64, values, {}, struct {
+    std.mem.sortUnstable(f64, values, {}, struct {
         fn less(_: void, a: f64, b: f64) bool {
             return a < b;
         }

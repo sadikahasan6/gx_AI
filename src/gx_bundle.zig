@@ -27,21 +27,27 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, qa_path:
         tok_bytes.len > std.math.maxInt(u32))
         return error.SectionTooLarge;
 
-    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-    defer file.close(io);
-    var buffer: [8192]u8 = undefined;
-    var fw = file.writer(io, &buffer);
-    const w = &fw.interface;
-    try w.writeAll(magic);
-    var hdr: [12]u8 = undefined;
-    std.mem.writeInt(u32, hdr[0..4], @intCast(qa_bytes.len), .little);
-    std.mem.writeInt(u32, hdr[4..8], @intCast(lm_bytes.len), .little);
-    std.mem.writeInt(u32, hdr[8..12], @intCast(tok_bytes.len), .little);
-    try w.writeAll(&hdr);
-    if (qa_bytes.len > 0) try w.writeAll(qa_bytes);
-    if (lm_bytes.len > 0) try w.writeAll(lm_bytes);
-    if (tok_bytes.len > 0) try w.writeAll(tok_bytes);
-    try w.flush();
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.saving", .{path});
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    {
+        var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+        defer file.close(io);
+        var buffer: [8192]u8 = undefined;
+        var fw = file.writer(io, &buffer);
+        const w = &fw.interface;
+        try w.writeAll(magic);
+        var hdr: [12]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], @intCast(qa_bytes.len), .little);
+        std.mem.writeInt(u32, hdr[4..8], @intCast(lm_bytes.len), .little);
+        std.mem.writeInt(u32, hdr[8..12], @intCast(tok_bytes.len), .little);
+        try w.writeAll(&hdr);
+        if (qa_bytes.len > 0) try w.writeAll(qa_bytes);
+        if (lm_bytes.len > 0) try w.writeAll(lm_bytes);
+        if (tok_bytes.len > 0) try w.writeAll(tok_bytes);
+        try w.flush();
+    }
+    try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io);
 }
 
 pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Sections {

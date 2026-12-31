@@ -268,12 +268,18 @@ pub const BpeTokenizer = struct {
     }
 
     pub fn save(self: *const BpeTokenizer, io: std.Io, path: []const u8) !void {
-        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-        defer file.close(io);
-        var buffer: [4096]u8 = undefined;
-        var fw = file.writer(io, &buffer);
-        try self.saveToWriter(&fw.interface);
-        try fw.interface.flush();
+        var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.saving", .{path});
+        errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        {
+            var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+            defer file.close(io);
+            var buffer: [4096]u8 = undefined;
+            var fw = file.writer(io, &buffer);
+            try self.saveToWriter(&fw.interface);
+            try fw.interface.flush();
+        }
+        try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io);
     }
 
     pub fn saveToWriter(self: *const BpeTokenizer, w: *std.Io.Writer) !void {

@@ -219,15 +219,21 @@ pub const Model = struct {
         for (out) |*v| v.* /= total;
     }
 
-    /// Write weights and biases to a binary file.
+    /// Write weights and biases to a binary file atomically.
     pub fn save(self: *const Model, io: std.Io, path: []const u8) !void {
         if (self.class_count > std.math.maxInt(u32)) return error.ModelTooLarge;
-        var file = try std.Io.Dir.cwd().createFile(io, path, .{});
-        defer file.close(io);
-        var buffer: [4096]u8 = undefined;
-        var file_writer = file.writer(io, &buffer);
-        try self.writeTo(&file_writer.interface);
-        try file_writer.interface.flush();
+        var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.saving", .{path});
+        errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        {
+            var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+            defer file.close(io);
+            var buffer: [4096]u8 = undefined;
+            var file_writer = file.writer(io, &buffer);
+            try self.writeTo(&file_writer.interface);
+            try file_writer.interface.flush();
+        }
+        try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io);
     }
 
     /// Load a model from a file written by `save`.

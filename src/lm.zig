@@ -2267,12 +2267,18 @@ pub const LanguageModel = struct {
     }
 
     fn saveFile(self: *const LanguageModel, io: std.Io, path: []const u8, include_adam: bool) !void {
-        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-        defer file.close(io);
-        var buffer: [8192]u8 = undefined;
-        var file_writer = file.writer(io, &buffer);
-        try self.saveToWriter(&file_writer.interface, include_adam);
-        try file_writer.interface.flush();
+        var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.saving", .{path});
+        errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        {
+            var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+            defer file.close(io);
+            var buffer: [8192]u8 = undefined;
+            var file_writer = file.writer(io, &buffer);
+            try self.saveToWriter(&file_writer.interface, include_adam);
+            try file_writer.interface.flush();
+        }
+        try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io);
     }
 
     /// Serialize model as compact GXLMv2 (f32 weights, optional f32 Adam state + step_count).
