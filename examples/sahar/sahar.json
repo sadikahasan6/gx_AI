@@ -75,7 +75,7 @@
     "title": "Sahar",
     "context": "Information about Sahar and gx_ai.",
     "question": "How are you trained?",
-    "answer": "I am trained with the gx_ai train command on question and answer pairs from the data folder."
+    "answer": "I am trained with the gx_ai train-qa command on question and answer pairs from the data folder."
   },
   {
     "title": "Sahar",
@@ -87,13 +87,13 @@
     "title": "Sahar",
     "context": "Information about Sahar and gx_ai.",
     "question": "How do I train you?",
-    "answer": "Run gx_ai train --data data --out models/sahar.model from the model folder."
+    "answer": "Run gx_ai train-qa --data data --out models/sahar.model from the model folder."
   },
   {
     "title": "Sahar",
     "context": "Information about Sahar and gx_ai.",
     "question": "How do I start the server?",
-    "answer": "Run gx_ai serve --model models/sahar.model. Then open http://127.0.0.1:8080 in your browser."
+    "answer": "Run gx_ai serve --qa-model models/sahar.model. Then open http://127.0.0.1:8080 in your browser."
   },
   {
     "title": "Sahar",
@@ -105,7 +105,7 @@
     "title": "Sahar",
     "context": "Information about Sahar and gx_ai.",
     "question": "How do I add new data?",
-    "answer": "Add a JSON, JSONL, TXT, or CSV file to the data folder, then run the train command again."
+    "answer": "Add a JSON, JSONL, TXT, or CSV file to the data folder, then run the train-qa command again."
   },
   {
     "title": "Sahar",

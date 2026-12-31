@@ -21,6 +21,34 @@ pub const Config = struct {
     }
 };
 
+fn checkedAddUsize(a: usize, b: usize) !usize {
+    return std.math.add(usize, a, b) catch error.InvalidFile;
+}
+
+fn checkedMulUsize(a: usize, b: usize) !usize {
+    return std.math.mul(usize, a, b) catch error.InvalidFile;
+}
+
+/// Number of f32 weights stored in a saved recurrent model.
+fn payloadFloatCount(cfg: Config) !usize {
+    const vocab = cfg.vocab_size;
+    const embed = cfg.embed_dim;
+    const hidden = cfg.hidden_dim;
+    const h2 = try checkedMulUsize(hidden, hidden);
+    var total: usize = 0;
+    total = try checkedAddUsize(total, try checkedMulUsize(vocab, embed));
+    total = try checkedAddUsize(total, try checkedMulUsize(hidden, embed));
+    total = try checkedAddUsize(total, h2);
+    total = try checkedAddUsize(total, hidden);
+    if (cfg.n_layers > 1) {
+        const extra_layer = try checkedAddUsize(try checkedAddUsize(h2, h2), hidden);
+        total = try checkedAddUsize(total, try checkedMulUsize(cfg.n_layers - 1, extra_layer));
+    }
+    total = try checkedAddUsize(total, try checkedMulUsize(vocab, hidden));
+    total = try checkedAddUsize(total, vocab);
+    return total;
+}
+
 const Param = struct {
     data: []f64,
     grad: []f64,
@@ -512,6 +540,10 @@ pub const RecurrentModel = struct {
             .n_layers = std.mem.readInt(u32, data[20..24], .little),
         };
         cfg.validate() catch return error.InvalidFile;
+        const floats = payloadFloatCount(cfg) catch return error.InvalidFile;
+        const payload_bytes = std.math.mul(usize, floats, @sizeOf(f32)) catch return error.InvalidFile;
+        const expected_len = std.math.add(usize, header_len, payload_bytes) catch return error.InvalidFile;
+        if (data.len != expected_len) return error.InvalidFile;
         const step_count: usize = std.mem.readInt(u32, data[24..28], .little);
         var prng = std.Random.DefaultPrng.init(0);
         var model = try RecurrentModel.init(allocator, cfg, prng.random());
@@ -523,7 +555,7 @@ pub const RecurrentModel = struct {
         var offset: usize = header_len;
         for (ps) |p| {
             for (p.data) |*v| {
-                if (offset + 4 > data.len) return error.InvalidFile;
+                if (offset > data.len or data.len - offset < 4) return error.InvalidFile;
                 const bits = std.mem.readInt(u32, data[offset..][0..4], .little);
                 v.* = @floatCast(@as(f32, @bitCast(bits)));
                 offset += 4;
@@ -533,3 +565,118 @@ pub const RecurrentModel = struct {
         return model;
     }
 };
+
+test "RLM loader rejects truncated files and huge headers" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(7);
+    const cfg = Config{ .vocab_size = 4, .embed_dim = 4, .hidden_dim = 4, .n_layers = 1 };
+    var model = try RecurrentModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try model.saveToWriter(&out.writer);
+    const bytes = out.written();
+    var loaded = try RecurrentModel.loadFromBytes(allocator, bytes);
+    defer loaded.deinit();
+    try std.testing.expectEqual(model.step_count, loaded.step_count);
+    try std.testing.expectError(error.InvalidFile, RecurrentModel.loadFromBytes(allocator, bytes[0 .. bytes.len - 1]));
+
+    const huge = try allocator.dupe(u8, bytes);
+    defer allocator.free(huge);
+    std.mem.writeInt(u32, huge[8..12], 1_000_000, .little);
+    try std.testing.expectError(error.InvalidFile, RecurrentModel.loadFromBytes(allocator, huge));
+}
+
+test "RLM config validation and parameter count" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidConfig, (Config{ .vocab_size = 1 }).validate());
+    try std.testing.expectError(error.InvalidConfig, (Config{ .embed_dim = 0 }).validate());
+    try std.testing.expectError(error.InvalidConfig, (Config{ .hidden_dim = 0 }).validate());
+    try std.testing.expectError(error.InvalidConfig, (Config{ .n_layers = 0 }).validate());
+
+    const cfg = Config{ .vocab_size = 8, .embed_dim = 4, .hidden_dim = 8, .n_layers = 2 };
+    var prng = std.Random.DefaultPrng.init(11);
+    var model = try RecurrentModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    const expected: usize = 8 * 4 + (8 * 4 + 8 * 8 + 8) + (8 * 8 + 8 * 8 + 8) + 8 * 8 + 8;
+    try std.testing.expectEqual(expected, model.parameterCount());
+    try std.testing.expectEqual(expected, try payloadFloatCount(cfg));
+}
+
+test "RLM train step decreases loss and stays finite" {
+    const allocator = std.testing.allocator;
+    const cfg = Config{
+        .vocab_size = 8,
+        .embed_dim = 4,
+        .hidden_dim = 8,
+        .n_layers = 2,
+        .learning_rate = 0.05,
+    };
+    var prng = std.Random.DefaultPrng.init(23);
+    var model = try RecurrentModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    const seq = [_]u16{ 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2 };
+    const first = try model.trainStep(allocator, &seq);
+    try std.testing.expect(std.math.isFinite(first));
+    var last = first;
+    for (0..80) |_| last = try model.trainStep(allocator, &seq);
+    try std.testing.expect(std.math.isFinite(last));
+    try std.testing.expect(last < first);
+    try std.testing.expectEqual(@as(usize, 81), model.step_count);
+}
+
+test "RLM generate returns prompt prefix and requested length" {
+    const allocator = std.testing.allocator;
+    const cfg = Config{ .vocab_size = 16, .embed_dim = 4, .hidden_dim = 8, .n_layers = 2 };
+    var prng = std.Random.DefaultPrng.init(31);
+    var model = try RecurrentModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    const prompt = [_]u16{ 1, 2, 3 };
+    var rng_a = std.Random.DefaultPrng.init(99);
+    const a = try model.generate(allocator, &prompt, 5, 0.0, rng_a.random());
+    defer allocator.free(a);
+    try std.testing.expectEqual(prompt.len + 5, a.len);
+    try std.testing.expectEqualSlices(u16, &prompt, a[0..prompt.len]);
+    for (a) |tok| try std.testing.expect(tok < cfg.vocab_size);
+
+    var rng_b = std.Random.DefaultPrng.init(99);
+    const b = try model.generate(allocator, &prompt, 5, 0.0, rng_b.random());
+    defer allocator.free(b);
+    try std.testing.expectEqualSlices(u16, a, b);
+
+    var rng_c = std.Random.DefaultPrng.init(7);
+    const empty_out = try model.generate(allocator, &.{}, 4, 0.0, rng_c.random());
+    defer allocator.free(empty_out);
+    try std.testing.expectEqual(@as(usize, 4), empty_out.len);
+    for (empty_out) |tok| try std.testing.expect(tok < cfg.vocab_size);
+}
+
+test "RLM save and load round trip preserves generated tokens" {
+    const allocator = std.testing.allocator;
+    const cfg = Config{ .vocab_size = 8, .embed_dim = 4, .hidden_dim = 8, .n_layers = 2 };
+    var prng = std.Random.DefaultPrng.init(41);
+    var model = try RecurrentModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    model.step_count = 12;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try model.saveToWriter(&out.writer);
+
+    var loaded = try RecurrentModel.loadFromBytes(allocator, out.written());
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 12), loaded.step_count);
+    try std.testing.expectEqual(model.parameterCount(), loaded.parameterCount());
+
+    const prompt = [_]u16{ 2, 3, 4 };
+    var rng_a = std.Random.DefaultPrng.init(55);
+    const got_a = try model.generate(allocator, &prompt, 6, 0.0, rng_a.random());
+    defer allocator.free(got_a);
+    var rng_b = std.Random.DefaultPrng.init(55);
+    const got_b = try loaded.generate(allocator, &prompt, 6, 0.0, rng_b.random());
+    defer allocator.free(got_b);
+    try std.testing.expectEqualSlices(u16, got_a, got_b);
+
+    var bad: [16]u8 = @splat(0);
+    try std.testing.expectError(error.InvalidFile, RecurrentModel.loadFromBytes(allocator, &bad));
+}

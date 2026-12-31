@@ -42,7 +42,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     }
 
     var facts = std.ArrayList(qa.Fact).empty;
-    defer facts.deinit(allocator);
+    defer {
+        for (facts.items) |f| freeFact(allocator, f);
+        facts.deinit(allocator);
+    }
 
     if (data_path) |p| {
         try loadPath(allocator, io, p, &facts);
@@ -50,7 +53,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         // default: use ./data if present, else built-in facts
         std.Io.Dir.cwd().access(io, default_data_dir, .{}) catch {
             std.debug.print("No --data given and no ./{s} dir found; using built-in facts ({d}).\n", .{ default_data_dir, default_facts.len });
-            for (default_facts) |f| try facts.append(allocator, f);
+            for (default_facts) |f| _ = try addFactWithMeta(allocator, &facts, f.q, f.a, f.title, f.context);
             try dedupeFacts(allocator, &facts);
             try trainAndSave(allocator, io, facts.items, out_path);
             return;
@@ -142,7 +145,9 @@ fn loadPathStats(allocator: std.mem.Allocator, io: std.Io, path: []const u8, fac
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (formatOf(entry.name) == null) continue;
-        try names.append(allocator, try allocator.dupe(u8, entry.name));
+        const name_copy = try allocator.dupe(u8, entry.name);
+        errdefer allocator.free(name_copy);
+        try names.append(allocator, name_copy);
     }
 
     std.mem.sort([]u8, names.items, {}, struct {
@@ -180,8 +185,20 @@ fn readData(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     };
 }
 
+fn stripUtf8Bom(data: []const u8) []const u8 {
+    if (data.len >= 3 and data[0] == 0xEF and data[1] == 0xBB and data[2] == 0xBF) return data[3..];
+    return data;
+}
+
 fn addFact(allocator: std.mem.Allocator, facts: *std.ArrayList(qa.Fact), q: []const u8, a: []const u8) !bool {
     return addFactWithMeta(allocator, facts, q, a, "", "");
+}
+
+fn freeFact(allocator: std.mem.Allocator, f: qa.Fact) void {
+    allocator.free(@constCast(f.q));
+    allocator.free(@constCast(f.a));
+    if (f.title.len > 0) allocator.free(@constCast(f.title));
+    if (f.context.len > 0) allocator.free(@constCast(f.context));
 }
 
 fn addFactWithMeta(allocator: std.mem.Allocator, facts: *std.ArrayList(qa.Fact), q: []const u8, a: []const u8, title: []const u8, context: []const u8) !bool {
@@ -190,18 +207,22 @@ fn addFactWithMeta(allocator: std.mem.Allocator, facts: *std.ArrayList(qa.Fact),
     if (tq.len == 0 or ta.len == 0) return false;
     const tt = std.mem.trim(u8, title, " \t\r\n");
     const tc = std.mem.trim(u8, context, " \t\r\n");
-    try facts.append(allocator, .{
-        .q = try allocator.dupe(u8, tq),
-        .a = try allocator.dupe(u8, ta),
-        .title = if (tt.len > 0) try allocator.dupe(u8, tt) else "",
-        .context = if (tc.len > 0) try allocator.dupe(u8, tc) else "",
-    });
+    const q_copy = try allocator.dupe(u8, tq);
+    errdefer allocator.free(q_copy);
+    const a_copy = try allocator.dupe(u8, ta);
+    errdefer allocator.free(a_copy);
+    const title_copy: []const u8 = if (tt.len > 0) try allocator.dupe(u8, tt) else "";
+    errdefer if (title_copy.len > 0) allocator.free(@constCast(title_copy));
+    const context_copy: []const u8 = if (tc.len > 0) try allocator.dupe(u8, tc) else "";
+    errdefer if (context_copy.len > 0) allocator.free(@constCast(context_copy));
+    try facts.append(allocator, .{ .q = q_copy, .a = a_copy, .title = title_copy, .context = context_copy });
     return true;
 }
 
 fn loadJsonFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact), stats: *Stats) !void {
-    const data = try readData(allocator, io, path);
-    defer allocator.free(data);
+    const raw_data = try readData(allocator, io, path);
+    defer allocator.free(raw_data);
+    const data = stripUtf8Bom(raw_data);
 
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch |err| {
         std.debug.print("{s}: invalid JSON: {s}\n", .{ path, @errorName(err) });
@@ -247,8 +268,9 @@ fn loadJsonFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, fact
 }
 
 fn loadJsonlFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact), stats: *Stats) !void {
-    const data = try readData(allocator, io, path);
-    defer allocator.free(data);
+    const raw_data = try readData(allocator, io, path);
+    defer allocator.free(raw_data);
+    const data = stripUtf8Bom(raw_data);
 
     var lines = std.mem.splitScalar(u8, data, '\n');
     var line_no: usize = 0;
@@ -272,8 +294,9 @@ fn loadJsonlFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, fac
 }
 
 fn loadTxtFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact), stats: *Stats) !void {
-    const data = try readData(allocator, io, path);
-    defer allocator.free(data);
+    const raw_data = try readData(allocator, io, path);
+    defer allocator.free(raw_data);
+    const data = stripUtf8Bom(raw_data);
 
     var question: ?[]const u8 = null;
     var q_line: usize = 0;
@@ -319,6 +342,17 @@ fn loadTxtFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
             if (answer.items.len > 0) try answer.append(allocator, ' ');
             try answer.appendSlice(allocator, std.mem.trim(u8, line[2..], " \t"));
         } else if (std.mem.indexOf(u8, line, "=>")) |sep| {
+            // Close any open Q/A block before adding a standalone inline fact.
+            if (question != null) {
+                if (try addFact(allocator, facts, question.?, answer.items)) {
+                    stats.added += 1;
+                } else {
+                    std.debug.print("{s}:{d}: question without answer, skipped\n", .{ path, q_line });
+                    stats.skipped += 1;
+                }
+                question = null;
+                answer.clearRetainingCapacity();
+            }
             // one-line "question => answer"
             if (try addFact(allocator, facts, line[0..sep], line[sep + 2 ..])) {
                 stats.added += 1;
@@ -346,8 +380,9 @@ fn loadTxtFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
 }
 
 fn loadCsvFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact), stats: *Stats) !void {
-    const data = try readData(allocator, io, path);
-    defer allocator.free(data);
+    const raw_data = try readData(allocator, io, path);
+    defer allocator.free(raw_data);
+    const data = stripUtf8Bom(raw_data);
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -518,9 +553,11 @@ fn dedupeFacts(allocator: std.mem.Allocator, facts: *std.ArrayList(qa.Fact)) !vo
             out += 1;
         } else if (std.mem.eql(u8, gop.value_ptr.*, f.a)) {
             duplicates += 1;
+            freeFact(allocator, f);
         } else {
             conflicts += 1;
             std.debug.print("Warning: conflicting answers for \"{s}\" (kept answer differs).\n", .{f.q});
+            freeFact(allocator, f);
         }
     }
     facts.shrinkRetainingCapacity(out);
@@ -576,6 +613,33 @@ fn testHasFact(facts: []const qa.Fact, question: []const u8, answer: []const u8)
         if (std.mem.eql(u8, f.q, question) and std.mem.eql(u8, f.a, answer)) return true;
     }
     return false;
+}
+
+test "parsers handle BOM and close TXT blocks before inline facts" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir = dir_buf[0..dir_len];
+
+    const csv_path = try std.fs.path.join(a, &.{ dir, "bom.csv" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = csv_path, .data = "\xEF\xBB\xBFquestion,answer\nWhat is BOM?,BOM works\n" });
+    var facts: std.ArrayList(qa.Fact) = .empty;
+    try loadPath(a, io, csv_path, &facts);
+    try std.testing.expectEqual(@as(usize, 1), facts.items.len);
+    try std.testing.expect(testHasFact(facts.items, "What is BOM?", "BOM works"));
+
+    facts.clearRetainingCapacity();
+    const txt_path = try std.fs.path.join(a, &.{ dir, "inline.txt" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = txt_path, .data = "\xEF\xBB\xBFQ: First question\nA: First answer\nSecond => Second answer\n" });
+    try loadPath(a, io, txt_path, &facts);
+    try std.testing.expectEqual(@as(usize, 2), facts.items.len);
+    try std.testing.expect(testHasFact(facts.items, "First question", "First answer"));
+    try std.testing.expect(testHasFact(facts.items, "Second", "Second answer"));
 }
 
 test "parsers read JSON, JSONL, TXT, and CSV facts" {

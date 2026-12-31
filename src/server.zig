@@ -1,10 +1,17 @@
 //! Small HTTP server for the local helper, like `llama-server` from llama.cpp.
 //!
 //! Endpoints:
-//!   GET  /                      Small web chat page
-//!   GET  /health                {"status":"ok"}
-//!   GET  /v1/models             OpenAI-compatible model list
-//!   POST /v1/chat/completions   OpenAI-compatible chat answer (no streaming)
+//!   GET  /                            Small web chat page
+//!   GET  /health                      {"status":"ok"}
+//!   GET  /v1/models                   OpenAI-compatible model list
+//!   GET  /v1/history                  Web chat history
+//!   POST /v1/history/clear            Clear the current web chat
+//!   POST /v1/history/delete-message   Delete one message from the current chat
+//!   GET  /v1/sessions                 List saved chat sessions
+//!   POST /v1/sessions/new             Start a new chat session
+//!   POST /v1/sessions/open            Open a saved chat session
+//!   POST /v1/sessions/delete          Delete a saved chat session
+//!   POST /v1/chat/completions         OpenAI-compatible chat answer (no streaming)
 //!
 //! Usage:
 //!   gx_ai serve [--qa-model <path>] [--host 127.0.0.1] [--port 8080]
@@ -35,16 +42,51 @@ const LmReply = struct {
     new_tokens: usize,
 };
 
+/// Load the LM section from a combined gx_bundle. On success the returned
+/// backend owns `sections`, so zero-copy packed weights stay valid until
+/// `LmBackend.deinit`. On failure the caller keeps ownership of `sections`.
+fn loadLmBackendFromBundleSections(allocator: std.mem.Allocator, sections: *const gx_bundle.Sections) !LmBackend {
+    var lm_loaded: lm_bundle.Loaded = if (lm_bundle.loadFromBytes(allocator, sections.lm)) |loaded| loaded else |_| blk: {
+        const lm_model = try LanguageModel.loadFromBytes(allocator, sections.lm);
+        break :blk .{ .model = lm_model, .tok = null };
+    };
+    errdefer lm_loaded.deinit();
+    if (sections.tok.len > 0) {
+        if (lm_loaded.tok) |*old_tok| {
+            old_tok.deinit();
+            lm_loaded.tok = null;
+        }
+        lm_loaded.tok = try BpeTokenizer.loadFromBytes(allocator, sections.tok);
+    }
+    var ll = lm_loaded;
+    ll.moved = true;
+    const ll_tok = ll.tok;
+    ll.tok = null;
+    ll.deinit();
+    return .{
+        .model = lm_loaded.model,
+        .bpe = ll_tok,
+        .bundle_sections = sections.*,
+    };
+}
+
 const LmBackend = struct {
     model: LanguageModel,
     bpe: ?BpeTokenizer = null,
+    // Backing sections for a zero-copy LM loaded from a gx_bundle. They must
+    // stay alive until after model.deinit().
+    bundle_sections: ?gx_bundle.Sections = null,
 
-    fn deinit(self: *LmBackend) void {
+    fn deinit(self: *LmBackend, allocator: std.mem.Allocator) void {
         self.model.deinit();
         if (self.bpe) |*b| b.deinit();
+        if (self.bundle_sections) |*sections| sections.deinit(allocator);
+        self.bundle_sections = null;
     }
 
-    fn generate(self: *LmBackend, io: std.Io, allocator: std.mem.Allocator, prompt: []const u8) !LmReply {
+    fn generate(self: *LmBackend, io: std.Io, allocator: std.mem.Allocator, prompt: []const u8, max_new: usize, temperature: f64) !LmReply {
+        try lm_mutex.lock(io);
+        defer lm_mutex.unlock(io);
         const ts: u64 = @truncate(@as(u96, @bitCast(std.Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds())));
         var prng = std.Random.DefaultPrng.init(ts);
         const rng = prng.random();
@@ -53,7 +95,7 @@ const LmBackend = struct {
         else
             try ByteTokenizer.encode(allocator, prompt);
         defer allocator.free(prompt_tokens);
-        const out_tokens = try self.model.generate(allocator, prompt_tokens, 64, 0.2, rng);
+        const out_tokens = try self.model.generate(allocator, prompt_tokens, max_new, temperature, rng);
         defer allocator.free(out_tokens);
         // `model.generate` returns the kept prompt tokens, then the new tokens.
         // Decode and count only the new tokens, not the prompt.
@@ -71,7 +113,9 @@ const LmBackend = struct {
         return .{ .text = text, .new_tokens = new_tokens.len };
     }
 
-    fn countTokens(self: *const LmBackend, allocator: std.mem.Allocator, text: []const u8) !usize {
+    fn countTokens(self: *LmBackend, io: std.Io, allocator: std.mem.Allocator, text: []const u8) !usize {
+        try lm_mutex.lock(io);
+        defer lm_mutex.unlock(io);
         if (self.bpe) |*t| {
             const toks = try t.encode(allocator, text);
             defer allocator.free(toks);
@@ -87,60 +131,86 @@ const connection_lifetime_ns: i96 = 300 * 1_000_000_000;
 const reaper_interval_ns: i96 = 500 * 1_000_000;
 var active_connections = std.atomic.Value(usize).init(0);
 var history_mutex: std.Io.Mutex = .init;
+var lm_mutex: std.Io.Mutex = .init;
 
-const CacheValue = struct { answer: []u8, json: []u8 };
+const CacheValue = struct { answer: []u8, source: []u8, confidence: f64 };
 var answer_cache: std.StringHashMapUnmanaged(CacheValue) = .empty;
 var answer_cache_mutex: std.Io.Mutex = .init;
 const max_cache_entries: usize = 512;
 
-fn normalizeQuestion(buf: []u8, question: []const u8) []const u8 {
+/// Normalize a question into a newly allocated lowercase key. The whole
+/// question is kept so long questions cannot collide after a prefix.
+fn normalizeQuestionAlloc(allocator: std.mem.Allocator, question: []const u8) !?[]u8 {
     const trimmed = std.mem.trim(u8, question, " \t\r\n");
-    const n = @min(trimmed.len, buf.len);
-    for (trimmed[0..n], 0..) |c, i| buf[i] = std.ascii.toLower(c);
-    return buf[0..n];
+    if (trimmed.len == 0) return null;
+    const out = try allocator.alloc(u8, trimmed.len);
+    for (trimmed, 0..) |c, i| out[i] = std.ascii.toLower(c);
+    return out;
 }
 
-fn cacheGet(allocator: std.mem.Allocator, io: std.Io, question: []const u8) ?struct { answer: []const u8, json: []const u8 } {
-    var key_buf: [512]u8 = undefined;
-    const key = normalizeQuestion(&key_buf, question);
-    if (key.len == 0) return null;
+fn cacheGet(allocator: std.mem.Allocator, io: std.Io, question: []const u8) ?struct { answer: []const u8, source: []const u8, confidence: f64 } {
+    const key = (normalizeQuestionAlloc(allocator, question) catch return null) orelse return null;
+    defer allocator.free(key);
     answer_cache_mutex.lock(io) catch return null;
     defer answer_cache_mutex.unlock(io);
     const v = answer_cache.get(key) orelse return null;
     const answer = allocator.dupe(u8, v.answer) catch return null;
-    const json = allocator.dupe(u8, v.json) catch return null;
-    return .{ .answer = answer, .json = json };
+    const source = allocator.dupe(u8, v.source) catch {
+        allocator.free(answer);
+        return null;
+    };
+    return .{ .answer = answer, .source = source, .confidence = v.confidence };
 }
 
-fn cachePut(io: std.Io, question: []const u8, answer: []const u8, json: []const u8) void {
-    var key_buf: [512]u8 = undefined;
-    const key = normalizeQuestion(&key_buf, question);
-    if (key.len == 0 or key.len > key_buf.len) return;
-    answer_cache_mutex.lock(io) catch return;
-    defer answer_cache_mutex.unlock(io);
+fn cachePut(io: std.Io, question: []const u8, answer: []const u8, source: []const u8, confidence: f64) void {
     const gpa = std.heap.page_allocator;
+    const key = (normalizeQuestionAlloc(gpa, question) catch return) orelse return;
+    answer_cache_mutex.lock(io) catch {
+        gpa.free(key);
+        return;
+    };
+    defer answer_cache_mutex.unlock(io);
     if (answer_cache.getPtr(key)) |existing| {
-        gpa.free(existing.json);
-        existing.json = gpa.dupe(u8, json) catch return;
+        const new_answer = gpa.dupe(u8, answer) catch {
+            gpa.free(key);
+            return;
+        };
+        const new_source = gpa.dupe(u8, source) catch {
+            gpa.free(new_answer);
+            gpa.free(key);
+            return;
+        };
         gpa.free(existing.answer);
-        existing.answer = gpa.dupe(u8, answer) catch return;
+        gpa.free(existing.source);
+        existing.* = .{ .answer = new_answer, .source = new_source, .confidence = confidence };
+        gpa.free(key);
         return;
     }
-    if (answer_cache.count() >= max_cache_entries) return; // simple bounded cache
-    const owned_key = gpa.dupe(u8, key) catch return;
+    if (answer_cache.count() >= max_cache_entries) {
+        // Evict one existing entry so the cache stays bounded and still accepts new answers.
+        var it = answer_cache.iterator();
+        if (it.next()) |entry| {
+            const old_key = entry.key_ptr.*;
+            const old_value = entry.value_ptr.*;
+            _ = answer_cache.remove(old_key);
+            gpa.free(old_key);
+            gpa.free(old_value.answer);
+            gpa.free(old_value.source);
+        }
+    }
     const owned_answer = gpa.dupe(u8, answer) catch {
-        gpa.free(owned_key);
+        gpa.free(key);
         return;
     };
-    const owned_json = gpa.dupe(u8, json) catch {
+    const owned_source = gpa.dupe(u8, source) catch {
         gpa.free(owned_answer);
-        gpa.free(owned_key);
+        gpa.free(key);
         return;
     };
-    answer_cache.put(gpa, owned_key, .{ .answer = owned_answer, .json = owned_json }) catch {
-        gpa.free(owned_json);
+    answer_cache.put(gpa, key, .{ .answer = owned_answer, .source = owned_source, .confidence = confidence }) catch {
+        gpa.free(owned_source);
         gpa.free(owned_answer);
-        gpa.free(owned_key);
+        gpa.free(key);
     };
 }
 
@@ -208,6 +278,17 @@ pub const Answerer = struct {
         defer allocator.free(ranked);
         if (ranked.len == 0) return null;
         const best = ranked[0];
+        // Require a strong match: the fact question must cover the query words.
+        if (!qa.isConfidentMatch(self.facts, question, best)) return null;
+        return .{ .fact = self.facts[best.class], .confidence = clamp01(best.score) };
+    }
+
+    /// Reuse an already retrieved top-k result instead of running the model
+    /// retrieval again.
+    pub fn tryFactMatchFromRetrieval(self: *const Answerer, question: []const u8, retrieved: []qa.Model.Retrieval) ?QaMatch {
+        if (!qa.hasKnownWord(self.facts, question)) return null;
+        if (retrieved.len == 0) return null;
+        const best = retrieved[0];
         // Require a strong match: the fact question must cover the query words.
         if (!qa.isConfidentMatch(self.facts, question, best)) return null;
         return .{ .fact = self.facts[best.class], .confidence = clamp01(best.score) };
@@ -393,7 +474,8 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
 
     if (gx_bundle.load(allocator, io, selected_model_path)) |bundle| {
         var b = bundle;
-        defer b.deinit(allocator);
+        var b_live = true;
+        defer if (b_live) b.deinit(allocator);
         loaded_combined = true;
 
         if (b.qa.len > 0) {
@@ -416,22 +498,12 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
 
         if (b.lm.len > 0) {
             // The LM section may be an LM bundle (with its tokenizer inside)
-            // from `lm --save`, or a raw LM file.
-            var lm_loaded: lm_bundle.Loaded = if (lm_bundle.loadFromBytes(allocator, b.lm)) |loaded| loaded else |_| blk: {
-                const lm_model = try LanguageModel.loadFromBytes(allocator, b.lm);
-                break :blk .{ .model = lm_model, .tok = null };
-            };
-            if (b.tok.len > 0) {
-                if (lm_loaded.tok) |*old_tok| old_tok.deinit();
-                lm_loaded.tok = try BpeTokenizer.loadFromBytes(allocator, b.tok);
-            }
-            var ll = lm_loaded;
-            ll.moved = true;
-            const ll_tok = ll.tok;
-            ll.tok = null;
-            ll.deinit();
-            std.debug.print("Loaded LM from combined model ({d} params). Hybrid mode enabled.\n", .{lm_loaded.model.parameterCount()});
-            lm_backend = .{ .model = lm_loaded.model, .bpe = ll_tok };
+            // from `train-lm --save`, or a raw LM file. Keep the bundle
+            // sections alive because zero-copy packed weights point into b.lm.
+            const backend = try loadLmBackendFromBundleSections(allocator, &b);
+            b_live = false;
+            std.debug.print("Loaded LM from combined model ({d} params). Hybrid mode enabled.\n", .{backend.model.parameterCount()});
+            lm_backend = backend;
         }
     } else |_| {}
 
@@ -442,7 +514,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             const use_facts: []const qa.Fact = if (facts_from_model) b.facts else facts;
             if (b.model.class_count != use_facts.len) {
                 std.debug.print(
-                    "Model file '{s}' has {d} classes, but facts have {d}. Retrain with: gx_ai train --data {s} --out {s}\n",
+                    "Model file '{s}' has {d} classes, but facts have {d}. Retrain with: gx_ai train-qa --data {s} --out {s}\n",
                     .{ selected_model_path, b.model.class_count, use_facts.len, data_path orelse "data", selected_model_path },
                 );
                 b.deinit(allocator);
@@ -464,7 +536,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
 
     // explicit --lm-model overrides/adds LM (even if combined had one)
     if (lm_model_path) |lmp| {
-        if (lm_backend) |*old_lm| old_lm.deinit();
+        if (lm_backend) |*old_lm| old_lm.deinit(allocator);
         if (lm_bundle.load(allocator, io, lmp)) |bundle| {
             var b = bundle;
             if (lm_tok_path) |tp| {
@@ -503,7 +575,14 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             lm_backend = .{ .model = lm_model, .bpe = bpe_tok };
         }
     }
-    defer if (lm_backend) |*lm| lm.deinit();
+    // Enable the persistent KV cache for server-side LM generation so later
+    // generation steps reuse cached K/V instead of recomputing the prompt.
+    if (lm_backend) |*lm| {
+        if (!lm.model.w_out.data_freed and !lm.model.inference_locked) {
+            try lm.model.enableKvCache(.f16, lm.model.config.context_len);
+        }
+    }
+    defer if (lm_backend) |*lm| lm.deinit(allocator);
     if (lm_mixed) {
         if (lm_backend) |*lm| {
             try lm.model.enableMixedInference();
@@ -679,6 +758,16 @@ fn countApproxTokens(text: []const u8) usize {
     return if (n == 0) @min(text.len, 1) else n;
 }
 
+fn applyChatStop(input: LmReply, stop: ?[]const u8) LmReply {
+    var result = input;
+    if (stop) |s| {
+        if (std.mem.indexOf(u8, result.text, s)) |idx| {
+            result.text = result.text[0..idx];
+        }
+    }
+    return result;
+}
+
 fn truncateAtStop(allocator: std.mem.Allocator, text: []const u8) []const u8 {
     const markers = [_][]const u8{ "\nUser:", "\nQ:", "\nHuman:", "\nAssistant:", "\n###" };
     var end: usize = text.len;
@@ -710,6 +799,8 @@ fn profileTopicPathAlloc(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
 }
 
 fn saveUserName(io: std.Io, history_path: ?[]const u8, name: []const u8) void {
+    history_mutex.lock(io) catch return;
+    defer history_mutex.unlock(io);
     const dir = historyDir(history_path);
     var buf: [256]u8 = undefined;
     const path = std.fmt.bufPrint(&buf, "{s}/profile_name.txt", .{dir}) catch return;
@@ -769,6 +860,8 @@ fn memoryLineEq(a: []const u8, b: []const u8) bool {
 }
 
 fn rememberMemoryLine(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8, fact: []const u8) !bool {
+    try history_mutex.lock(io);
+    defer history_mutex.unlock(io);
     const t = normalizeMemoryLine(fact);
     if (t.len == 0 or t.len > max_memory_line_len) return false;
     const lines = try loadMemoryLines(allocator, io, history_path);
@@ -790,6 +883,8 @@ fn rememberMemoryLine(allocator: std.mem.Allocator, io: std.Io, history_path: ?[
 }
 
 fn clearMemory(io: std.Io, history_path: ?[]const u8, clear_name: bool) void {
+    history_mutex.lock(io) catch return;
+    defer history_mutex.unlock(io);
     const dir = historyDir(history_path);
     var buf: [256]u8 = undefined;
     const path = std.fmt.bufPrint(&buf, "{s}/profile_memory.txt", .{dir}) catch return;
@@ -805,6 +900,8 @@ fn clearMemory(io: std.Io, history_path: ?[]const u8, clear_name: bool) void {
 }
 
 fn saveTopic(io: std.Io, history_path: ?[]const u8, topic: []const u8) void {
+    history_mutex.lock(io) catch return;
+    defer history_mutex.unlock(io);
     const t = std.mem.trim(u8, topic, " \t\r\n.!?,");
     if (t.len == 0 or t.len > 80) return;
     const dir = historyDir(history_path);
@@ -825,9 +922,9 @@ fn loadTopic(allocator: std.mem.Allocator, io: std.Io, history_path: ?[]const u8
 
 fn isPronounFollowUp(text: []const u8) bool {
     const cues = [_][]const u8{
-        " she ", " her ", " hers ", " he ", " him ", " his ", " they ", " them ", " their ",
-        " it ", " its ", " that person", " that guy", " that woman", " that man",
-        " the killer", " the murderer", " this person", " that happened", " happened to",
+        " she ",          " her ",        " hers ",       " he ",      " him ",       " his ",     " they ",      " them ",        " their ",
+        " it ",           " its ",        " that person", " that guy", " that woman", " that man", " the killer", " the murderer", " this person",
+        " that happened", " happened to",
     };
     // pad for simple matching
     var buf: [512]u8 = undefined;
@@ -1122,9 +1219,13 @@ fn readHistoryFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !
 fn writeFile(io: std.Io, dir: []const u8, path: []const u8, bytes: []const u8) !void {
     ensureDir(io, dir);
     if (std.fs.path.dirname(path)) |d| ensureDir(io, d);
-    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-    defer file.close(io);
-    try file.writeStreamingAll(io, bytes);
+    // Write to a temporary file and replace the destination atomically, so
+    // readers never see a truncated or partially written file.
+    var atomic_file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    defer atomic_file.deinit(io);
+    try atomic_file.file.writeStreamingAll(io, bytes);
+    try atomic_file.file.sync(io);
+    try atomic_file.replace(io);
 }
 
 pub fn validSessionId(id: []const u8) bool {
@@ -1492,11 +1593,11 @@ const word_separators = " \t\r\n.,!?;:'\"()[]{}<>/\\-_|*";
 
 fn isKeyStopWord(word: []const u8) bool {
     const stops = [_][]const u8{
-        "that",   "this",  "with",  "from",  "they",  "them",   "their", "there",  "these",  "those",
-        "what",   "when",  "where", "which", "while", "have",   "does",  "will",   "would",  "could",
-        "should", "about", "because", "into", "over", "under",  "than",  "then",   "also",   "only",
-        "some",   "such",  "used",  "make",  "made",  "like",   "each",  "other",  "very",   "more",
-        "most",   "much",  "many",  "your",  "being", "been",   "here",  "just",   "same",   "both",
+        "that",   "this",   "with",    "from",  "they",  "them",  "their", "there", "these", "those",
+        "what",   "when",   "where",   "which", "while", "have",  "does",  "will",  "would", "could",
+        "should", "about",  "because", "into",  "over",  "under", "than",  "then",  "also",  "only",
+        "some",   "such",   "used",    "make",  "made",  "like",  "each",  "other", "very",  "more",
+        "most",   "much",   "many",    "your",  "being", "been",  "here",  "just",  "same",  "both",
         "after",  "before",
     };
     for (stops) |s| {
@@ -1607,13 +1708,15 @@ fn generateRephrase(
     from_ui: bool,
     question: []const u8,
     fact: qa.Fact,
+    max_new: usize,
+    temperature: f64,
 ) ?LmReply {
     const prompt = if (from_ui) blk: {
         history_mutex.lock(io) catch break :blk question;
         defer history_mutex.unlock(io);
         break :blk buildRephrasePrompt(arena, io, state.history_path, question, fact, true) catch question;
     } else buildRephrasePrompt(arena, io, state.history_path, question, fact, false) catch question;
-    return lm.generate(io, arena, prompt) catch null;
+    return lm.generate(io, arena, prompt, max_new, temperature) catch null;
 }
 
 /// Ask the LM with grounded context. Returns null when the LM fails.
@@ -1625,13 +1728,15 @@ fn generateGrounded(
     from_ui: bool,
     question: []const u8,
     facts_context: []const u8,
+    max_new: usize,
+    temperature: f64,
 ) ?LmReply {
     const prompt = if (from_ui) blk: {
         history_mutex.lock(io) catch break :blk question;
         defer history_mutex.unlock(io);
         break :blk buildLmPrompt(arena, io, state.history_path, question, facts_context, true) catch question;
     } else buildLmPrompt(arena, io, state.history_path, question, facts_context, false) catch question;
-    return lm.generate(io, arena, prompt) catch null;
+    return lm.generate(io, arena, prompt, max_new, temperature) catch null;
 }
 
 fn historyJson(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]const u8 {
@@ -1656,7 +1761,7 @@ fn historyJson(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]c
 }
 
 fn sessionsJson(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]const u8 {
-    history_mutex.lock(io) catch {};
+    try history_mutex.lock(io);
     defer history_mutex.unlock(io);
     const dir = historyDir(path);
     const id = try currentSessionId(allocator, io, dir);
@@ -1676,6 +1781,10 @@ fn sessionsJson(allocator: std.mem.Allocator, io: std.Io, path: ?[]const u8) ![]
     }
     try w.writeAll("]}");
     return out.toOwnedSlice();
+}
+
+fn isServerModelName(state: *const ServerState, requested: []const u8) bool {
+    return std.mem.eql(u8, requested, model_name) or std.mem.eql(u8, requested, state.model_name);
 }
 
 fn handleRequest(
@@ -1742,7 +1851,7 @@ fn handleRequest(
     }
 
     if (request.head.method == .GET and std.mem.eql(u8, target, "/v1/history")) {
-        history_mutex.lock(io) catch {};
+        try history_mutex.lock(io);
         defer history_mutex.unlock(io);
         const json = historyJson(arena, io, state.history_path) catch {
             try sendError(request, arena, .internal_server_error, "Could not read history.");
@@ -1796,7 +1905,7 @@ fn handleRequest(
     }
 
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/sessions/new")) {
-        history_mutex.lock(io) catch {};
+        try history_mutex.lock(io);
         defer history_mutex.unlock(io);
         const dir = historyDir(state.history_path);
         const id = makeSessionId(arena, io) catch {
@@ -1832,7 +1941,7 @@ fn handleRequest(
             try sendError(request, arena, .bad_request, "Invalid id.");
             return;
         }
-        history_mutex.lock(io) catch {};
+        try history_mutex.lock(io);
         defer history_mutex.unlock(io);
         const dir = historyDir(state.history_path);
         setCurrentSession(arena, io, dir, id) catch {};
@@ -1858,7 +1967,7 @@ fn handleRequest(
             try sendError(request, arena, .bad_request, "Invalid id.");
             return;
         }
-        history_mutex.lock(io) catch {};
+        try history_mutex.lock(io);
         defer history_mutex.unlock(io);
         const dir = historyDir(state.history_path);
         deleteSessionFromIndex(arena, io, dir, id) catch {};
@@ -1906,9 +2015,9 @@ fn handleRequest(
         // Debug metadata for the response: where the answer came from and how sure we are.
         var source: []const u8 = "fallback";
         var confidence: f64 = 0;
-        // Cached JSON holds the model label. Only use the cache when the request
-        // asks for the server model name, so a custom model cannot leak through it.
-        const cache_ok = std.mem.eql(u8, chat.model, model_name);
+        // Cache only for the configured server model (or the default model
+        // name). Custom model requests must not get a cached server answer.
+        const cache_ok = isServerModelName(state, chat.model);
 
         // Track conversation topic for follow-up questions ("she/he/they...").
         if (extractTopic(chat.question)) |topic| saveTopic(io, state.history_path, topic);
@@ -1927,16 +2036,17 @@ fn handleRequest(
             source = "skill";
             confidence = 1.0;
             // Don't cache name-related answers (name can change); arithmetic is instant anyway.
-        } else if (if (cache_ok) cacheGet(arena, io, chat.question) else null) |cached| {
-            // Instant repeat for a previously answered deterministic/QA question.
-            if (from_ui) appendHistory(state, io, chat.question, cached.answer);
-            try respond(request, .ok, "application/json", cached.json, &.{});
-            return;
+        } else if (if (cache_ok) cacheGet(arena, io, lookup_question) else null) |cached| {
+            // Reuse the answer, then rebuild the response below so latency,
+            // token counts, and the model label are fresh for this request.
+            answer = cached.answer;
+            source = cached.source;
+            confidence = cached.confidence;
         } else {
             // Single retrieval pass (classifier + lexical) for LM grounding.
             const retrieved = state.answerer.retrieve(arena, lookup_question, state.top_k) catch null;
             defer if (retrieved) |r| arena.free(r);
-            const qa_match = try state.answerer.tryFactMatch(arena, lookup_question);
+            const qa_match = if (retrieved) |r| state.answerer.tryFactMatchFromRetrieval(lookup_question, r) else null;
             if (qa_match) |match| {
                 const fact = match.fact;
                 answer = fact.a;
@@ -1948,7 +2058,8 @@ fn handleRequest(
                 // or when the LM fails or returns empty text.
                 if (state.lm) |lm| {
                     if (qa_rephrase) {
-                        if (generateRephrase(io, arena, state, lm, from_ui, lookup_question, fact)) |reply| {
+                        if (generateRephrase(io, arena, state, lm, from_ui, lookup_question, fact, chat.max_tokens, chat.temperature)) |raw_reply| {
+                            const reply = applyChatStop(raw_reply, chat.stop);
                             if (rephraseGrounded(reply.text, fact)) {
                                 answer = reply.text;
                                 lm_new_tokens = reply.new_tokens;
@@ -2006,7 +2117,8 @@ fn handleRequest(
                         try facts_ctx.appendSlice(arena, "\n");
                     }
                     var lm_used = false;
-                    if (generateGrounded(io, arena, state, lm, from_ui, lookup_question, facts_ctx.items)) |reply| {
+                    if (generateGrounded(io, arena, state, lm, from_ui, lookup_question, facts_ctx.items, chat.max_tokens, chat.temperature)) |raw_reply| {
+                        const reply = applyChatStop(raw_reply, chat.stop);
                         var grounded = false;
                         var grounded_conf: f64 = 0;
                         if (retrieved) |r| {
@@ -2064,19 +2176,19 @@ fn handleRequest(
         }
         const answer_ns = started.raw.untilNow(io, .awake).toNanoseconds();
         const prompt_tokens = if (state.lm) |lm|
-            (lm.countTokens(arena, lookup_question) catch countApproxTokens(lookup_question))
+            (lm.countTokens(io, arena, lookup_question) catch countApproxTokens(lookup_question))
         else
             countApproxTokens(chat.question);
         const completion_tokens = if (used_lm)
             lm_new_tokens
         else if (state.lm) |lm|
-            (lm.countTokens(arena, answer) catch countApproxTokens(answer))
+            (lm.countTokens(io, arena, answer) catch countApproxTokens(answer))
         else
             countApproxTokens(answer);
-        const model_label = if (used_lm) "gx_ai-lm" else if (std.mem.eql(u8, chat.model, model_name)) state.model_name else chat.model;
+        const model_label = if (used_lm) "gx_ai-lm" else if (isServerModelName(state, chat.model)) state.model_name else chat.model;
         if (from_ui) appendHistory(state, io, chat.question, answer);
         const json = try buildChatResponseDebug(arena, model_label, state.mode, state.lm_params, answer, prompt_tokens, completion_tokens, answer_ns, state.trinary_text_output, .{ .source = source, .confidence = confidence });
-        if (cacheable and cache_ok) cachePut(io, chat.question, answer, json);
+        if (cacheable and cache_ok) cachePut(io, lookup_question, answer, source, confidence);
         try respond(request, .ok, "application/json", json, &.{});
         return;
     }
@@ -2217,6 +2329,9 @@ const ChatRequest = struct {
     question: []const u8,
     model: []const u8,
     stream: bool = false,
+    max_tokens: usize = 64,
+    temperature: f64 = 0.2,
+    stop: ?[]const u8 = null,
 };
 
 /// Read one OpenAI-style chat request and return the last user message text.
@@ -2232,6 +2347,33 @@ pub fn parseChatRequest(arena: std.mem.Allocator, body: []const u8) !ChatRequest
     var stream = false;
     if (root.object.get("stream")) |sv| {
         if (sv == .bool) stream = sv.bool;
+    }
+    var max_tokens: usize = 64;
+    if (root.object.get("max_tokens")) |v| {
+        if (v == .integer) {
+            const n = v.integer;
+            if (n < 0 or n > 512) return error.InvalidRequest;
+            max_tokens = @intCast(n);
+        }
+    }
+    var temperature: f64 = 0.2;
+    if (root.object.get("temperature")) |v| {
+        if (v == .float) {
+            const t = v.float;
+            if (!std.math.isFinite(t) or t < 0 or t > 2) return error.InvalidRequest;
+            temperature = t;
+        } else if (v == .integer) {
+            const n = v.integer;
+            if (n < 0 or n > 2) return error.InvalidRequest;
+            temperature = @floatFromInt(n);
+        }
+    }
+    var stop: ?[]const u8 = null;
+    if (root.object.get("stop")) |v| {
+        if (v == .string) {
+            if (v.string.len == 0 or v.string.len > 128) return error.InvalidRequest;
+            stop = v.string;
+        }
     }
 
     const messages = root.object.get("messages") orelse return error.InvalidRequest;
@@ -2264,7 +2406,7 @@ pub fn parseChatRequest(arena: std.mem.Allocator, body: []const u8) !ChatRequest
 
     const question = content orelse return error.InvalidRequest;
     if (std.mem.trim(u8, question, " \t\r\n").len == 0) return error.InvalidRequest;
-    return .{ .question = question, .model = model, .stream = stream };
+    return .{ .question = question, .model = model, .stream = stream, .max_tokens = max_tokens, .temperature = temperature, .stop = stop };
 }
 
 pub fn buildChatResponse(
@@ -2491,7 +2633,7 @@ const serve_usage =
     \\  POST /v1/sessions/delete         Delete a session
     \\
     \\Examples:
-    \\  gx_ai train --out asset/gx_ai-local.model
+    \\  gx_ai train-qa --out asset/gx_ai-local.model
     \\  gx_ai serve --qa-model asset/gx_ai-local.model --port 8080
     \\
 ;
@@ -3746,6 +3888,41 @@ const chat_page =
     \\</body>
     \\</html>
 ;
+test "applyChatStop truncates at stop marker" {
+    const r = applyChatStop(.{ .text = "Hello END world", .new_tokens = 3 }, "END");
+    try std.testing.expectEqualStrings("Hello ", r.text);
+    const r2 = applyChatStop(.{ .text = "no stop here", .new_tokens = 1 }, "END");
+    try std.testing.expectEqualStrings("no stop here", r2.text);
+    const r3 = applyChatStop(.{ .text = "abc", .new_tokens = 1 }, null);
+    try std.testing.expectEqualStrings("abc", r3.text);
+}
+
+test "tryFactMatchFromRetrieval handles empty retrieval and valid retrieval" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const test_facts = [_]qa.Fact{
+        .{ .q = "Why is the sky blue", .a = "Air scatters blue light more than red light." },
+    };
+    var answerer = try Answerer.init(a, &test_facts);
+    defer answerer.deinit(a);
+
+    const empty_match = answerer.tryFactMatchFromRetrieval("Why is the sky blue", &.{});
+    try std.testing.expect(empty_match == null);
+
+    var retrieved = [_]qa.Model.Retrieval{.{
+        .class = 0,
+        .score = 1.0,
+        .prob = 1.0,
+        .lexical = 1.0,
+    }};
+    const m = answerer.tryFactMatchFromRetrieval("Why is the sky blue", &retrieved);
+    try std.testing.expect(m != null);
+    if (m) |match| {
+        try std.testing.expectEqualStrings("Air scatters blue light more than red light.", match.fact.a);
+    }
+}
+
 test "chat request parses messages and model" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -3764,6 +3941,26 @@ test "chat request parses messages and model" {
     );
     try std.testing.expectEqualStrings("What is DNA?", parts.question);
     try std.testing.expectEqualStrings(model_name, parts.model);
+
+    const opts = try parseChatRequest(
+        arena,
+        "{\"max_tokens\":5,\"temperature\":0.7,\"stop\":\"END\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}",
+    );
+    try std.testing.expectEqual(@as(usize, 5), opts.max_tokens);
+    try std.testing.expectApproxEqAbs(0.7, opts.temperature, 1e-9);
+    try std.testing.expectEqualStrings("END", opts.stop.?);
+
+    const zero = try parseChatRequest(
+        arena,
+        "{\"max_tokens\":0,\"temperature\":\"0.5\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}",
+    );
+    try std.testing.expectEqual(@as(usize, 0), zero.max_tokens);
+    try std.testing.expectApproxEqAbs(0.2, zero.temperature, 1e-9);
+
+    try std.testing.expectError(error.InvalidRequest, parseChatRequest(
+        arena,
+        "{\"max_tokens\":513,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}",
+    ));
 
     try std.testing.expectError(error.InvalidJson, parseChatRequest(arena, "not json"));
     try std.testing.expectError(error.InvalidRequest, parseChatRequest(arena, "{\"messages\":[]}"));
@@ -4049,6 +4246,64 @@ fn testGetHistoryBody(
     return resp[sep + 4 ..];
 }
 
+fn clearAnswerCacheForTest(io: std.Io) void {
+    answer_cache_mutex.lock(io) catch return;
+    defer answer_cache_mutex.unlock(io);
+    const gpa = std.heap.page_allocator;
+    var it = answer_cache.iterator();
+    while (it.next()) |entry| {
+        gpa.free(entry.key_ptr.*);
+        gpa.free(entry.value_ptr.answer);
+        gpa.free(entry.value_ptr.source);
+    }
+    answer_cache.clearRetainingCapacity();
+}
+
+test "answer cache keeps full keys, evicts old entries, and checks configured model" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const state = ServerState{ .answerer = undefined, .model_name = "configured-model" };
+    try std.testing.expect(isServerModelName(&state, model_name));
+    try std.testing.expect(isServerModelName(&state, "configured-model"));
+    try std.testing.expect(!isServerModelName(&state, "custom-leak-model"));
+
+    clearAnswerCacheForTest(io);
+    defer clearAnswerCacheForTest(io);
+
+    const prefix = try a.alloc(u8, 600);
+    defer a.free(prefix);
+    @memset(prefix, 'a');
+    const q1 = try std.fmt.allocPrint(a, "{s} one", .{prefix});
+    defer a.free(q1);
+    const q2 = try std.fmt.allocPrint(a, "{s} two", .{prefix});
+    defer a.free(q2);
+    cachePut(io, q1, "first", "qa", 0.5);
+    cachePut(io, q2, "second", "doc", 0.75);
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const hit1 = cacheGet(arena, io, q1) orelse return error.TestUnexpectedResult;
+    const hit2 = cacheGet(arena, io, q2) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("first", hit1.answer);
+    try std.testing.expectEqualStrings("qa", hit1.source);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), hit1.confidence, 1e-9);
+    try std.testing.expectEqualStrings("second", hit2.answer);
+    try std.testing.expectEqualStrings("doc", hit2.source);
+
+    clearAnswerCacheForTest(io);
+    for (0..max_cache_entries) |i| {
+        var buf: [64]u8 = undefined;
+        const q = std.fmt.bufPrint(&buf, "evict question {d}", .{i}) catch return error.TestUnexpectedResult;
+        cachePut(io, q, "answer", "qa", 1.0);
+    }
+    cachePut(io, "overflow question", "new answer", "doc", 0.9);
+    const hit = cacheGet(arena, io, "overflow question") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("new answer", hit.answer);
+    answer_cache_mutex.lock(io) catch return error.TestUnexpectedResult;
+    defer answer_cache_mutex.unlock(io);
+    try std.testing.expectEqual(max_cache_entries, answer_cache.count());
+}
+
 test "server request handling: bearer auth, cross-origin POST, and X-GX-UI history" {
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -4280,6 +4535,49 @@ test "rephrase check requires shared key words and no new numbers" {
     try std.testing.expect(!rephraseGrounded("Gravity is the answer.", gravity));
 }
 
+test "combined gx_bundle LM keeps backing sections alive" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const lm_mod = @import("lm.zig");
+    var prng = std.Random.DefaultPrng.init(123);
+    const cfg = lm_mod.Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const path = try std.fmt.allocPrint(allocator, "{s}/mixed-bundle.model", .{dir_buf[0..dir_len]});
+    defer allocator.free(path);
+    try lm_bundle.saveMixed(allocator, io, path, &model, null);
+
+    const lm_bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024));
+    var sections = gx_bundle.Sections{ .lm = lm_bytes };
+    var transferred = false;
+    defer if (!transferred) sections.deinit(allocator);
+
+    var backend = try loadLmBackendFromBundleSections(allocator, &sections);
+    transferred = true;
+    defer backend.deinit(allocator);
+    try std.testing.expect(backend.bundle_sections != null);
+    try std.testing.expectEqual(lm_bytes.len, backend.bundle_sections.?.lm.len);
+
+    // Zero-copy packed weights point into the retained LM section.
+    const tokens = [_]u16{ 1, 2, 3 };
+    const logits = try backend.model.nextLogits(allocator, &tokens);
+    defer allocator.free(logits);
+    try std.testing.expectEqual(cfg.vocab_size, logits.len);
+    for (logits) |v| try std.testing.expect(std.math.isFinite(v));
+}
+
 test "hybrid server rephrases QA answers with the LM and keeps the exact fallback" {
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -4309,7 +4607,7 @@ test "hybrid server rephrases QA answers with the LM and keeps the exact fallbac
         .mlp_dim = 16,
     };
     var lm_backend = LmBackend{ .model = try LanguageModel.init(a, lm_cfg, prng.random()) };
-    defer lm_backend.deinit();
+    defer lm_backend.deinit(a);
 
     const hybrid_state = ServerState{ .answerer = &answerer, .lm = &lm_backend, .history_path = hist_path, .model_name = model_name, .top_k = 3 };
     const qa_only_state = ServerState{ .answerer = &answerer, .history_path = hist_path, .model_name = model_name, .top_k = 3 };

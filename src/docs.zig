@@ -43,7 +43,14 @@ pub fn loadPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Sto
     }
     loadPathInner(allocator, io, path, &list) catch |err| {
         // Missing docs dir is not fatal.
-        if (err == error.FileNotFound or err == error.NotDir) return Store.empty();
+        if (err == error.FileNotFound or err == error.NotDir) {
+            for (list.items) |c| {
+                allocator.free(c.source);
+                allocator.free(c.text);
+            }
+            list.deinit(allocator);
+            return Store.empty();
+        }
         return err;
     };
     return .{ .chunks = try list.toOwnedSlice(allocator) };
@@ -65,7 +72,9 @@ fn loadPathInner(allocator: std.mem.Allocator, io: std.Io, path: []const u8, out
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!isDocFile(entry.name)) continue;
-        try names.append(allocator, try allocator.dupe(u8, entry.name));
+        const name_copy = try allocator.dupe(u8, entry.name);
+        errdefer allocator.free(name_copy);
+        try names.append(allocator, name_copy);
     }
     std.mem.sort([]u8, names.items, {}, struct {
         fn lessThan(_: void, a: []u8, b: []u8) bool {
@@ -84,29 +93,32 @@ fn isDocFile(name: []const u8) bool {
     return std.mem.eql(u8, ext, ".txt") or std.mem.eql(u8, ext, ".md") or std.mem.eql(u8, ext, ".markdown");
 }
 
+fn stripUtf8Bom(data: []const u8) []const u8 {
+    if (data.len >= 3 and data[0] == 0xEF and data[1] == 0xBB and data[2] == 0xBF) return data[3..];
+    return data;
+}
+
 fn loadFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, out: *std.ArrayList(Chunk)) !void {
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024)) catch return;
-    defer allocator.free(data);
-    try splitChunks(allocator, path, data, out);
+    const raw_data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024)) catch return;
+    defer allocator.free(raw_data);
+    try splitChunks(allocator, path, stripUtf8Bom(raw_data), out);
 }
 
 fn splitChunks(allocator: std.mem.Allocator, source: []const u8, data: []const u8, out: *std.ArrayList(Chunk)) !void {
     var start: usize = 0;
     var i: usize = 0;
-    while (i <= data.len) {
-        const at_end = i == data.len;
-        const is_sep = at_end or (data[i] == '\n' and (i + 1 == data.len or data[i + 1] == '\n'));
-        if (!is_sep) {
-            i += 1;
-            continue;
+    while (i < data.len) {
+        const line_start = i;
+        while (i < data.len and data[i] != '\n') i += 1;
+        const line_end = i;
+        const is_blank = std.mem.trim(u8, data[line_start..line_end], " \t\r").len == 0;
+        if (i < data.len) i += 1;
+        if (is_blank) {
+            try pushChunk(allocator, source, data[start..line_start], out);
+            start = i;
         }
-        const raw = data[start..i];
-        try pushChunk(allocator, source, raw, out);
-        // skip blank lines
-        i += 1;
-        while (i < data.len and data[i] == '\n') i += 1;
-        start = i;
     }
+    if (start < data.len) try pushChunk(allocator, source, data[start..data.len], out);
 }
 
 fn pushChunk(allocator: std.mem.Allocator, source: []const u8, raw: []const u8, out: *std.ArrayList(Chunk)) !void {
@@ -118,12 +130,14 @@ fn pushChunk(allocator: std.mem.Allocator, source: []const u8, raw: []const u8, 
         var end: usize = 1200;
         while (end > 0 and text[end] != ' ' and text[end] != '\n') end -= 1;
         if (end < 200) end = 1200;
+        while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
         text = std.mem.trim(u8, text[0..end], " \t\r\n");
     }
-    try out.append(allocator, .{
-        .source = try allocator.dupe(u8, source),
-        .text = try allocator.dupe(u8, text),
-    });
+    const source_copy = try allocator.dupe(u8, source);
+    errdefer allocator.free(source_copy);
+    const text_copy = try allocator.dupe(u8, text);
+    errdefer allocator.free(text_copy);
+    try out.append(allocator, .{ .source = source_copy, .text = text_copy });
 }
 
 pub fn retrieve(allocator: std.mem.Allocator, store: *const Store, question: []const u8, top_k: usize) ![]Hit {
@@ -203,6 +217,24 @@ pub fn formatContext(allocator: std.mem.Allocator, hits: []const Hit) ![]const u
         try out.appendSlice(allocator, "\n");
     }
     return out.toOwnedSlice(allocator);
+}
+
+test "docs splitChunks splits CRLF paragraphs and skips a UTF-8 BOM" {
+    const alloc = std.testing.allocator;
+    var list: std.ArrayList(Chunk) = .empty;
+    defer {
+        for (list.items) |c| {
+            alloc.free(c.source);
+            alloc.free(c.text);
+        }
+        list.deinit(alloc);
+    }
+    const raw = "\xEF\xBB\xBFFirst paragraph has enough words to keep.\r\n\r\nSecond paragraph also has enough words.\r\n";
+    try splitChunks(alloc, "notes.txt", stripUtf8Bom(raw), &list);
+    try std.testing.expectEqual(@as(usize, 2), list.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, list.items[0].text, "First") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list.items[0].text, "Second") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list.items[1].text, "Second") != null);
 }
 
 test "docs retrieve finds relevant chunk" {

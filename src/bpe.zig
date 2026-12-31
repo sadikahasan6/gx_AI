@@ -2,12 +2,19 @@ const std = @import("std");
 
 /// Very small byte-pair encoding tokenizer.
 /// Starts from 256 byte tokens, then learns merge rules from text.
+pub const BpeTrie = struct {
+    edges: std.AutoHashMap(u64, u32),
+    terminal: std.AutoHashMap(u32, u32),
+};
+
 pub const BpeTokenizer = struct {
     allocator: std.mem.Allocator,
     // merge pair -> new token id
     merges: std.ArrayList(Merge),
     // token id -> bytes
     vocab: std.ArrayList([]u8),
+    // Lazily built trie of all token byte strings.
+    trie: ?BpeTrie = null,
 
     pub const Merge = struct { a: u32, b: u32 };
 
@@ -20,7 +27,10 @@ pub const BpeTokenizer = struct {
         for (0..256) |i| {
             const b = try allocator.alloc(u8, 1);
             b[0] = @intCast(i);
-            try vocab.append(allocator, b);
+            vocab.append(allocator, b) catch |err| {
+                allocator.free(b);
+                return err;
+            };
         }
         return .{ .allocator = allocator, .merges = .empty, .vocab = vocab };
     }
@@ -29,6 +39,40 @@ pub const BpeTokenizer = struct {
         for (self.vocab.items) |b| self.allocator.free(b);
         self.vocab.deinit(self.allocator);
         self.merges.deinit(self.allocator);
+        if (self.trie) |*t| {
+            t.edges.deinit();
+            t.terminal.deinit();
+            self.trie = null;
+        }
+    }
+
+    fn buildTrie(self: *BpeTokenizer) !void {
+        if (self.trie != null) return;
+        var edges = std.AutoHashMap(u64, u32).init(self.allocator);
+        var terminal = std.AutoHashMap(u32, u32).init(self.allocator);
+        errdefer {
+            edges.deinit();
+            terminal.deinit();
+        }
+        var node_count: u32 = 1;
+        for (self.vocab.items, 0..) |token_bytes, token_id| {
+            if (token_bytes.len == 0) continue;
+            var node: u32 = 0;
+            for (token_bytes) |byte| {
+                const key = (@as(u64, node) << 8) | byte;
+                if (edges.get(key)) |next| {
+                    node = next;
+                } else {
+                    const next = node_count;
+                    node_count += 1;
+                    try edges.put(key, next);
+                    node = next;
+                }
+            }
+            const id: u32 = @intCast(token_id);
+            if (!terminal.contains(node)) try terminal.put(node, id);
+        }
+        self.trie = .{ .edges = edges, .terminal = terminal };
     }
 
     pub fn vocabSize(self: *const BpeTokenizer) usize {
@@ -46,8 +90,19 @@ pub const BpeTokenizer = struct {
     /// sampled evenly across the input so BPE training stays bounded in RAM
     /// and time (encoding still covers the full corpus).
     pub const max_train_bytes: usize = 2 * 1024 * 1024;
+    /// Cap on one reconstructed token string and on the total vocabulary
+    /// bytes while loading. This stops tiny merge files from expanding into
+    /// huge token strings or exhausting memory.
+    pub const max_merged_token_bytes: usize = 1024;
+    pub const max_vocab_bytes: usize = 16 * 1024 * 1024;
 
     pub fn train(self: *BpeTokenizer, text: []const u8, max_vocab: usize) !void {
+        // A later training run changes the vocabulary, so drop any cached trie.
+        if (self.trie) |*t| {
+            t.edges.deinit();
+            t.terminal.deinit();
+            self.trie = null;
+        }
         if (max_vocab <= 256 or text.len < 2) return;
         // Use a freeing allocator for intermediates; callers may pass an arena.
         const alloc = std.heap.smp_allocator;
@@ -89,6 +144,9 @@ pub const BpeTokenizer = struct {
             gop.value_ptr.* += 1;
         }
 
+        var vocab_bytes: usize = 0;
+        for (self.vocab.items) |token_bytes| vocab_bytes += token_bytes.len;
+
         while (self.vocab.items.len < max_vocab and n >= 2) {
             // Pick the pair with the highest count (ties broken arbitrarily).
             var best: ?BpeTokenizer.Merge = null;
@@ -102,10 +160,22 @@ pub const BpeTokenizer = struct {
             }
             const pair = best orelse break;
 
+            const merged_len = std.math.add(usize, self.vocab.items[pair.a].len, self.vocab.items[pair.b].len) catch break;
+            const next_total = std.math.add(usize, vocab_bytes, merged_len) catch break;
+            if (merged_len > max_merged_token_bytes or next_total > max_vocab_bytes) break;
             const new_id: u32 = @intCast(self.vocab.items.len);
-            try self.merges.append(self.allocator, .{ .a = pair.a, .b = pair.b });
             const merged = try std.mem.concat(self.allocator, u8, &.{ self.vocab.items[pair.a], self.vocab.items[pair.b] });
-            try self.vocab.append(self.allocator, merged);
+            const old_merges_len = self.merges.items.len;
+            self.merges.append(self.allocator, .{ .a = pair.a, .b = pair.b }) catch |err| {
+                self.allocator.free(merged);
+                return err;
+            };
+            self.vocab.append(self.allocator, merged) catch |err| {
+                self.merges.shrinkRetainingCapacity(old_merges_len);
+                self.allocator.free(merged);
+                return err;
+            };
+            vocab_bytes = next_total;
 
             // Apply the merge in place, updating neighbor pair counts.
             var write: usize = 0;
@@ -156,31 +226,11 @@ pub const BpeTokenizer = struct {
     /// This is O(text length * max token length) and needs memory proportional
     /// to the output instead of one full pass per merge rule, so it scales to
     /// large corpora while round-tripping exactly through `decode`.
-    pub fn encode(self: *const BpeTokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u16 {
-        // Build a trie of vocabulary bytes: edge key = (node << 8) | byte.
-        var edges = std.AutoHashMap(u64, u32).init(allocator);
-        defer edges.deinit();
-        var terminal = std.AutoHashMap(u32, u32).init(allocator);
-        defer terminal.deinit();
-        var node_count: u32 = 1; // 0 is the root
-        for (self.vocab.items, 0..) |token_bytes, token_id| {
-            if (token_bytes.len == 0) continue;
-            var node: u32 = 0;
-            for (token_bytes) |byte| {
-                const key = (@as(u64, node) << 8) | byte;
-                if (edges.get(key)) |next| {
-                    node = next;
-                } else {
-                    const next = node_count;
-                    node_count += 1;
-                    try edges.put(key, next);
-                    node = next;
-                }
-            }
-            const id: u32 = @intCast(token_id);
-            if (!terminal.contains(node)) try terminal.put(node, id);
-        }
-
+    pub fn encode(self: *BpeTokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u16 {
+        // Build the trie once per tokenizer; encoding repeatedly must not
+        // rebuild it for every request.
+        try self.buildTrie();
+        const trie = self.trie.?;
         var out = std.ArrayList(u16).empty;
         errdefer out.deinit(allocator);
         var pos: usize = 0;
@@ -191,8 +241,8 @@ pub const BpeTokenizer = struct {
             var j = pos;
             while (j < text.len) : (j += 1) {
                 const key = (@as(u64, node) << 8) | text[j];
-                node = edges.get(key) orelse break;
-                if (terminal.get(node)) |tid| {
+                node = trie.edges.get(key) orelse break;
+                if (trie.terminal.get(node)) |tid| {
                     best_len = j - pos + 1;
                     best_id = tid;
                 }
@@ -207,7 +257,6 @@ pub const BpeTokenizer = struct {
         }
         return out.toOwnedSlice(allocator);
     }
-
     pub fn decode(self: *const BpeTokenizer, allocator: std.mem.Allocator, tokens: []const u16) ![]u8 {
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(allocator);
@@ -250,6 +299,8 @@ pub const BpeTokenizer = struct {
         var tok = try BpeTokenizer.init(allocator);
         errdefer tok.deinit();
         var off: usize = 12;
+        var vocab_bytes: usize = 0;
+        for (tok.vocab.items) |token_bytes| vocab_bytes += token_bytes.len;
         for (0..count) |_| {
             const end = std.math.add(usize, off, 8) catch return error.InvalidFile;
             if (end > data.len) return error.InvalidFile;
@@ -257,9 +308,21 @@ pub const BpeTokenizer = struct {
             const b = std.mem.readInt(u32, data[off + 4 ..][0..4], .little);
             off = end;
             if (a >= tok.vocab.items.len or b >= tok.vocab.items.len) return error.InvalidFile;
+            const merged_len = std.math.add(usize, tok.vocab.items[a].len, tok.vocab.items[b].len) catch return error.InvalidFile;
+            if (merged_len > max_merged_token_bytes) return error.InvalidFile;
+            vocab_bytes = std.math.add(usize, vocab_bytes, merged_len) catch return error.InvalidFile;
+            if (vocab_bytes > max_vocab_bytes) return error.InvalidFile;
             const merged = try std.mem.concat(allocator, u8, &.{ tok.vocab.items[a], tok.vocab.items[b] });
-            try tok.vocab.append(allocator, merged);
-            try tok.merges.append(allocator, .{ .a = a, .b = b });
+            const old_merges_len = tok.merges.items.len;
+            tok.merges.append(allocator, .{ .a = a, .b = b }) catch |err| {
+                allocator.free(merged);
+                return err;
+            };
+            tok.vocab.append(allocator, merged) catch |err| {
+                tok.merges.shrinkRetainingCapacity(old_merges_len);
+                allocator.free(merged);
+                return err;
+            };
         }
         if (off != data.len) return error.InvalidFile;
         return tok;
@@ -282,6 +345,13 @@ test "bpe train encode decode and serialization round trip" {
     const enc = try tok.encode(allocator, "banana");
     defer allocator.free(enc);
     try std.testing.expect(enc.len < "banana".len);
+    const enc_again = try tok.encode(allocator, "banana");
+    defer allocator.free(enc_again);
+    try std.testing.expectEqualSlices(u16, enc, enc_again);
+    try std.testing.expect(tok.trie != null);
+    // Training again must drop the cached trie.
+    try tok.train("other words here", 300);
+    try std.testing.expect(tok.trie == null);
 
     const dec = try tok.decode(allocator, enc);
     defer allocator.free(dec);
@@ -321,3 +391,19 @@ test "bpe encode scales to long text and round-trips" {
     try std.testing.expectEqualStrings(big, dec);
 }
 
+test "bpe loader caps merged token bytes" {
+    const allocator = std.testing.allocator;
+    // Each merge doubles the previous token: 2, 4, 8, ... 2048 bytes.
+    const merge_count = 11;
+    var buf: [12 + merge_count * 8]u8 = undefined;
+    @memcpy(buf[0..8], "GXBPEv1\x00");
+    std.mem.writeInt(u32, buf[8..12], @intCast(merge_count), .little);
+    var off: usize = 12;
+    for (0..merge_count) |i| {
+        const a: u32 = if (i == 0) 0 else @intCast(255 + i);
+        std.mem.writeInt(u32, buf[off..][0..4], a, .little);
+        std.mem.writeInt(u32, buf[off + 4 ..][0..4], a, .little);
+        off += 8;
+    }
+    try std.testing.expectError(error.InvalidFile, BpeTokenizer.loadFromBytes(allocator, &buf));
+}

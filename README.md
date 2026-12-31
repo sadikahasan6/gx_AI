@@ -2,7 +2,7 @@
 
 G(x) AI is a small local AI server in Zig (CLI + web) with zero external dependencies.
 
-It uses compact binary `.model` files (sparse `gx_ai-qa-v4` for QA retrieval, `GXLMv2` `f32` for the optional transformer LM).
+It uses compact binary `.model` files (sparse `gx_ai-qa-v5` for QA retrieval, `GXLMv2` `f32` for the optional transformer LM).
 
 ## Build
 
@@ -20,21 +20,21 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/gx_ai train-qa --data data --out asset/gx_ai-local.model
 
 # Run server (CLI + web UI)
-./zig-out/bin/gx_ai serve --host 127.0.0.1 --port 8080 --model asset/gx_ai-local.model
+./zig-out/bin/gx_ai serve --host 127.0.0.1 --port 8080 --qa-model asset/gx_ai-local.model
 ```
 
-If `--model` is not given, `serve` tries `asset/gx_ai-local.model` by default. If the file is missing, it trains in memory.
+If `--qa-model` is not given, `serve` tries `asset/gx_ai-local.model` by default. If the file is missing, it trains in memory.
 
 ## Commands
 
 - `gx_ai init [name]` — create `.env`, sample `data/<name>.json`, and `models/`
 - `gx_ai train-qa [--data <file-or-dir>] [--out <model.model>]` — train QA model from `.json`, `.jsonl`, `.txt`, or `.csv`
-- `gx_ai serve [--host IP] [--port PORT] [--qa-model PATH] [--data DIR] [--lm-model PATH] [--lm-tok PATH] [--lm-octal] [--lm-float] [--lm-trinary] [--history PATH]` — start HTTP server & web chat UI
-- `gx_ai train-lm [options]` — train/run the scratch transformer LM (supports `--corpus`, `--bpe`, `--byte`, `--vocab`, `--steps`, `--accum`, `--threads`, `--schedule`, `--warmup`, `--save`, `--load`, `--compact`, `--mixed-compact`, `--octal`, `--octal-train`, `--float`, `--trinary`, `--trinary-train`, `--binary`, `--binary-train`, `--mixed`, `--mixed-train`, `--save-every`, `--val`, `--eval-every`, `--eval-batches`, `--prompt`, `--gen`, `--temp`, `--context`, `--embed`, `--heads`, `--layers`, `--mlp`)
+- `gx_ai serve [--host IP] [--port PORT] [--qa-model PATH] [--data DIR] [--docs DIR] [--lm-model PATH] [--lm-tok PATH] [--lm-octal] [--lm-float] [--lm-trinary] [--lm-mixed] [--trinary-text] [--history PATH]` — start HTTP server & web chat UI
+- `gx_ai train-lm [options]` — train/run the scratch transformer LM (supports `--corpus`, `--bpe`, `--byte`, `--vocab`, `--steps`, `--accum`, `--threads`, `--schedule`, `--warmup`, `--save`, `--load`, `--tok`, `--compact`, `--mixed-compact`, `--octal`, `--octal-train`, `--float`, `--trinary`, `--trinary-train`, `--binary`, `--binary-train`, `--mixed`, `--mixed-train`, `--save-every`, `--val`, `--eval-every`, `--eval-batches`, `--prompt`, `--gen`, `--temp`, `--context`, `--embed`, `--heads`, `--layers`, `--mlp`, `--lr`, `--grad-clip`, `--no-kv-cache`, `--export-ternary`, `--budget-mb`)
   - New models default to BPE tokenization (`--byte` forces raw 256-byte tokens), learning rate `0.003`, and gradient accumulation `8`.
   - Resuming without `--lr` continues from the checkpoint's saved learning rate (no warmup restart or LR jump); `--lr` explicitly resets it.
   - `--val <path>` prints deterministic held-out loss before training, every `--eval-every` steps, and at the end.
-- `gx_ai rlm [options]` — train/run the constant-state recurrent LM prototype (supports `--corpus`, `--save`, `--load`, `--prompt`, `--steps`, `--gen`, `--temp`, `--embed`, `--hidden`, `--layers`, `--lr`)
+- `gx_ai rlm [options]` — train/run the constant-state recurrent LM prototype (supports `--corpus`, `--save`/`--out`, `--load`, `--prompt`, `--steps`, `--gen`, `--temp`, `--embed`, `--hidden`, `--layers`, `--lr`)
 - `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model>` — merge QA, LM, and optional BPE tokenizer into one bundle
 - `gx_ai qa-merge --out <merged.model> <chunk1.model> <chunk2.model> ...` — merge QA model chunks into one QA model (facts and classifier rows are combined; duplicate questions are kept once)
 - `gx_ai eval [--qa-model PATH] [--set PATH] [--verbose] [--json] [--min-qa PCT] [--min-fallback PCT]` — run the golden QA eval set (`eval/golden.json` by default) and report QA accuracy, safe-fallback rate, and regressions. Default model: `asset/gx_ai-local.model`. `--min-qa` / `--min-fallback` make the command exit with code 1 when a rate is below the given percent.
@@ -53,9 +53,15 @@ If `--model` is not given, `serve` tries `asset/gx_ai-local.model` by default. I
 - `--accum <n>` — gradient accumulation (effective larger batch)
 - `--eval-every <n>` — print validation loss every N steps (needs `--val`)
 - `--save-every <n>` — checkpoint every N steps
-- `--save <path>` / `--load <path>` — save or resume model
+- `--save <path>` / `--load <path>` — save or resume model (`--out`, `-o`, and `--bundle` are aliases for `--save`)
+- `--lr <x>` — learning rate (default `0.003`)
+- `--grad-clip <x>` — gradient clipping norm (`0` disables)
+- `--tok <path>` — save/load a separate BPE tokenizer file
 - `--prompt <text>` / `--gen <n>` — generate N tokens from prompt
 - `--temp <x>` — sampling temperature
+- `--no-kv-cache` — disable the persistent KV cache during generation
+- `--compact` / `--mixed-compact` — save inference-only or packed mixed weights
+- `--export-ternary <path>` / `--budget-mb <n>` — export ternary weights or limit compact size
 - `--threads <n>` — CPU threads (`0` = auto)
 
 ## `.env` Configuration
@@ -70,6 +76,7 @@ If `--model` is not given, `serve` tries `asset/gx_ai-local.model` by default. I
 - `GX_LM_FLOAT` — set to `1`, `true`, `yes`, or `on` to use the float LM path instead of the octal base (default off). The server flag is `--lm-float`.
 - `GX_LM_TRINARY` — set to `1`, `true`, `yes`, or `on` to run LM dense layers with ternary weights and int8 activations on the vectorized row-major int8 path (default off). The server flag is `--lm-trinary`; it takes precedence over octal.
 - `GX_LM_MIXED` — set to `1`, `true`, `yes`, or `on` to run LM dense layers with mixed inference (octal attention/output, trinary MLP). The server flag is `--lm-mixed`.
+- `GX_TRINARY_TEXT` — set to `1`, `true`, `yes`, or `on` to add `trinary_content` beside `content`. The server flag is `--trinary-text`; `--lm-trinary` turns it on too.
 - `GX_DOCS_DIR` — doc memory dir with `.txt`/`.md` files for grounded retrieval (default `docs`)
 - `GX_HISTORY_PATH` — chat history file/directory (default `history/chat.json`)
 - `GX_TOP_K` — retrieved facts context count (default `3`)
@@ -86,7 +93,7 @@ Hybrid mode uses the QA model and an optional LM together.
 - If the LM fails or returns empty text, the exact QA answer is returned.
 - Rephrased LM replies are not cached. Cached repeats return the exact QA answer.
 - Name/personal memory, simple arithmetic, and strong doc matches answer directly without the LM. The web chat stores remembered facts in the history dir (`profile_name.txt`, `profile_memory.txt`, `profile_topic.txt`) and injects them into LM prompts; follow-up pronoun questions are rewritten with the last conversation topic before QA/LM lookup.
-- Octal base (default): `gx_ai lm` trains and runs the LM dense layers with 8-level octal weights (`-4..3`, per-row max/4 scale) by default. `gx_ai serve` enables octal inference for a loaded LM by default via `--lm-octal` / `GX_LM_OCTAL`. Use `--float` with `gx_ai lm`, or `--lm-float` / `GX_LM_FLOAT=1` with `gx_ai serve`, to use the float path instead.
+- Octal base (default): `gx_ai train-lm` trains and runs the LM dense layers with 8-level octal weights (`-4..3`, per-row max/4 scale) by default. `gx_ai serve` enables octal inference for a loaded LM by default via `--lm-octal` / `GX_LM_OCTAL`. Use `--float` with `gx_ai train-lm`, or `--lm-float` / `GX_LM_FLOAT=1` with `gx_ai serve`, to use the float path instead.
 - Octal-aware training: `gx_ai train-lm --corpus notes.txt --octal-train ...` trains dense weights as 8-level octal values in the forward pass with straight-through gradients, while Adam updates full-precision master weights.
 - Binary and mixed modes: `--binary` / `--binary-train` use 2-level sign weights with a per-row mean-abs scale. `--mixed` / `--mixed-train` use trinary MLP weights inside octal attention and output layers.
 - Trinary opt-in: `gx_ai train-lm --load <model> --trinary ...` or `gx_ai serve --lm-trinary` (or `GX_LM_TRINARY=1` in `.env`) quantizes weight rows to trits and layer input rows to int8, then runs dense layers with a vectorized row-major int8 cache. Trinary takes precedence over the default octal path.
@@ -98,7 +105,7 @@ Hybrid mode uses the QA model and an optional LM together.
 - `GET /` — web chat page
 - `GET /health` — health check
 - `GET /v1/models` — OpenAI-compatible model list
-- `POST /v1/chat/completions` — OpenAI-compatible chat completion. Each response includes a `debug` object: `source` (`skill`, `qa`, `doc`, `lm`, or `fallback`), `confidence` (0..1), `latency_ms`, and `tokens_per_second`. `gx_ai eval --verbose` prints the same debug fields for each case, and `gx_ai lm` prints a debug line after generation.
+- `POST /v1/chat/completions` — OpenAI-compatible chat completion. Each response includes a `debug` object: `source` (`skill`, `qa`, `doc`, `lm`, or `fallback`), `confidence` (0..1), `latency_ms`, and `tokens_per_second`. `gx_ai eval --verbose` prints the same debug fields for each case, and `gx_ai train-lm` prints a debug line after generation.
 - `GET /v1/history`, `POST /v1/history/clear`, `POST /v1/history/delete-message` — chat history API
 - `GET /v1/sessions`, `POST /v1/sessions/new`, `POST /v1/sessions/open`, `POST /v1/sessions/delete` — session management API
 
@@ -116,9 +123,9 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 zig build test
 ```
 
-## LM Benchmark (0.0.8)
+## Historical LM Benchmark (0.0.8)
 
-Measured on an Intel i5-3230M, CPU only, Zig 0.17.1, ReleaseFast, zero deps.
+Measured on gx_ai 0.0.8, Intel i5-3230M, CPU only, Zig 0.17.1, ReleaseFast, zero deps.
 
 Model: 831,404 params (vocab 3500 BPE, embed 96, 2 layers, 4 heads, mlp 192, mixed octal/trinary).
 

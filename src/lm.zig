@@ -148,6 +148,7 @@ const Param = struct {
         if (self.trit) |*t| t.deinit(allocator);
         if (self.oct) |*o| o.deinit(allocator);
         if (self.bin) |*b| b.deinit(allocator);
+        if (self.packed_trit) |*t| t.deinit(allocator);
         if (self.quant) |q| allocator.free(q);
     }
 
@@ -180,8 +181,9 @@ const Param = struct {
     fn refreshQuant(self: *Param, allocator: std.mem.Allocator, in_dim: usize, out_dim: usize) !void {
         if (self.data.len != in_dim * out_dim) return error.InvalidConfig;
         if (self.quant == null or self.quant.?.len != self.data.len) {
+            const new_quant = try allocator.alloc(f64, self.data.len);
             if (self.quant) |q| allocator.free(q);
-            self.quant = try allocator.alloc(f64, self.data.len);
+            self.quant = new_quant;
         }
         const dst = self.quant.?;
         for (0..out_dim) |o| {
@@ -208,8 +210,9 @@ const Param = struct {
     fn refreshQuantOctal(self: *Param, allocator: std.mem.Allocator, in_dim: usize, out_dim: usize) !void {
         if (self.data.len != in_dim * out_dim) return error.InvalidConfig;
         if (self.quant == null or self.quant.?.len != self.data.len) {
+            const new_quant = try allocator.alloc(f64, self.data.len);
             if (self.quant) |q| allocator.free(q);
-            self.quant = try allocator.alloc(f64, self.data.len);
+            self.quant = new_quant;
         }
         const dst = self.quant.?;
         for (0..out_dim) |o| {
@@ -232,8 +235,9 @@ const Param = struct {
     fn refreshQuantBinary(self: *Param, allocator: std.mem.Allocator, in_dim: usize, out_dim: usize) !void {
         if (self.data.len != in_dim * out_dim) return error.InvalidConfig;
         if (self.quant == null or self.quant.?.len != self.data.len) {
+            const new_quant = try allocator.alloc(f64, self.data.len);
             if (self.quant) |q| allocator.free(q);
-            self.quant = try allocator.alloc(f64, self.data.len);
+            self.quant = new_quant;
         }
         const dst = self.quant.?;
         for (0..out_dim) |o| {
@@ -314,6 +318,7 @@ const Param = struct {
         self.ternary_scale = max_abs;
         const packed_len = (self.data.len + 3) / 4;
         const codes = try allocator.alloc(u8, packed_len);
+        errdefer allocator.free(codes);
         @memset(codes, 0);
         var i: usize = 0;
         var bi: usize = 0;
@@ -329,9 +334,9 @@ const Param = struct {
             codes[bi] = byte;
             bi += 1;
         }
-        self.ternary_codes = codes;
         // Also build unpacked i8 view for faster integer accumulation.
         const i8buf = try allocator.alloc(i8, self.data.len);
+        errdefer allocator.free(i8buf);
         for (self.data, 0..) |_, idx| {
             const byte = codes[idx / 4];
             const code: u8 = (byte >> @intCast((idx % 4) * 2)) & 3;
@@ -341,6 +346,7 @@ const Param = struct {
                 else => 0,
             };
         }
+        self.ternary_codes = codes;
         self.ternary_i8 = i8buf;
     }
 
@@ -362,6 +368,8 @@ const Param = struct {
     }
 
     fn adamStep(self: *Param, cfg: Config, step: usize) void {
+        // Never write to read-only (mmap zero-copy) or freed weights.
+        if (self.data_freed or !self.data_owned or self.data.len == 0) return;
         const step_f: f64 = @floatFromInt(step);
         const bc1 = 1.0 - std.math.pow(f64, cfg.beta1, step_f);
         const bc2 = 1.0 - std.math.pow(f64, cfg.beta2, step_f);
@@ -465,9 +473,21 @@ pub const KvCache = struct {
 
     pub fn init(allocator: std.mem.Allocator, mode: KvQuant, n_layers: usize, capacity: usize, dim: usize) !KvCache {
         const layers = try allocator.alloc(LayerKv, n_layers);
-        errdefer allocator.free(layers);
+        var built: usize = 0;
+        errdefer {
+            for (layers[0..built]) |*l| {
+                if (l.k_f16) |b| allocator.free(b);
+                if (l.v_f16) |b| allocator.free(b);
+                if (l.k_i8) |b| allocator.free(b);
+                if (l.v_i8) |b| allocator.free(b);
+                if (l.k_scale) |b| allocator.free(b);
+                if (l.v_scale) |b| allocator.free(b);
+            }
+            allocator.free(layers);
+        }
         for (layers) |*l| {
             l.* = .{ .capacity = capacity, .dim = dim };
+            built += 1;
             try allocLayerKv(allocator, l, mode, capacity, dim);
         }
         return .{ .allocator = allocator, .mode = mode, .capacity = capacity, .dim = dim, .n_layers = n_layers, .layers = layers };
@@ -641,6 +661,13 @@ const Layer = struct {
         if (vq.kind != vk.kind or vq.kind != vv.kind) return false;
         if (vq.cols != dim or vk.cols != dim or vv.cols != dim) return false;
         if (vq.rows != dim or vk.rows != dim or vv.rows != dim) return false;
+        // Reuse the combined QKV cache when it is still valid. Rebuilding it
+        // for every forward call would copy the packed Q/K/V rows (and free
+        // the previous copy) on every layer pass, which is a large serving
+        // slowdown for long contexts.
+        if (self.qkv_cache) |c| {
+            if (c.dim == dim and c.kind == vq.kind) return true;
+        }
         self.clearQkvCache(allocator);
         const combined_i8 = try allocator.alloc(i8, 3 * dim * dim);
         errdefer allocator.free(combined_i8);
@@ -1011,26 +1038,44 @@ pub const LanguageModel = struct {
         }
     }
 
+    /// Copy a read-only weight slice (for example V1 weights zero-copied from
+    /// a read-only mmap) into an owned heap buffer so training can update it.
+    fn copyParamIfReadOnly(self: *LanguageModel, p: *Param) !void {
+        if (p.data_owned or p.data_freed) return;
+        const copy = try self.allocator.alloc(f64, p.data.len);
+        @memcpy(copy, p.data);
+        p.data = copy;
+        p.data_owned = true;
+    }
+
     /// Reconstruct f64 weight data from a freed/packed inference-only model
-    /// so training can resume. No-op if the model is not freed.
+    /// or a read-only zero-copy model so training can resume.
     pub fn inflateForTraining(self: *LanguageModel) !void {
-        if (!self.w_out.data_freed) {
-            self.inference_locked = false;
-            return;
-        }
         const cfg = self.config;
         const dim = cfg.embed_dim;
         const mlp = cfg.mlp_dim;
         const vocab = cfg.vocab_size;
 
-        try self.inflateParam(&self.w_out, dim, vocab);
+        if (self.w_out.data_freed) {
+            try self.inflateParam(&self.w_out, dim, vocab);
+            for (self.layers) |*layer| {
+                try self.inflateParam(&layer.params[P.wq], dim, dim);
+                try self.inflateParam(&layer.params[P.wk], dim, dim);
+                try self.inflateParam(&layer.params[P.wv], dim, dim);
+                try self.inflateParam(&layer.params[P.wo], dim, dim);
+                try self.inflateParam(&layer.params[P.w1], dim, mlp);
+                try self.inflateParam(&layer.params[P.w2], mlp, dim);
+            }
+        }
+        // V1 weights can come from a read-only mmap (data_owned == false).
+        try self.copyParamIfReadOnly(&self.tok_emb);
+        try self.copyParamIfReadOnly(&self.pos_emb);
+        try self.copyParamIfReadOnly(&self.lnf_gamma);
+        try self.copyParamIfReadOnly(&self.lnf_beta);
+        try self.copyParamIfReadOnly(&self.w_out);
+        try self.copyParamIfReadOnly(&self.b_out);
         for (self.layers) |*layer| {
-            try self.inflateParam(&layer.params[P.wq], dim, dim);
-            try self.inflateParam(&layer.params[P.wk], dim, dim);
-            try self.inflateParam(&layer.params[P.wv], dim, dim);
-            try self.inflateParam(&layer.params[P.wo], dim, dim);
-            try self.inflateParam(&layer.params[P.w1], dim, mlp);
-            try self.inflateParam(&layer.params[P.w2], mlp, dim);
+            for (&layer.params) |*p| try self.copyParamIfReadOnly(p);
         }
         self.inference_locked = false;
         self.disableKvCache();
@@ -1040,6 +1085,7 @@ pub const LanguageModel = struct {
         if (!p.data_freed) return;
         const numel = in_dim * out_dim;
         const data = try self.allocator.alloc(f64, numel);
+        errdefer self.allocator.free(data);
         @memset(data, 0.0);
 
         if (p.packed_trit) |pt| {
@@ -1091,9 +1137,18 @@ pub const LanguageModel = struct {
 
         // Free inference caches.
         p.clearInferenceCaches(self.allocator);
-        if (p.ternary_i8) |t| { self.allocator.free(t); p.ternary_i8 = null; }
-        if (p.quant) |q| { self.allocator.free(q); p.quant = null; }
-        if (p.packed_trit) |*t| { t.deinit(self.allocator); p.packed_trit = null; }
+        if (p.ternary_i8) |t| {
+            self.allocator.free(t);
+            p.ternary_i8 = null;
+        }
+        if (p.quant) |q| {
+            self.allocator.free(q);
+            p.quant = null;
+        }
+        if (p.packed_trit) |*t| {
+            t.deinit(self.allocator);
+            p.packed_trit = null;
+        }
 
         if (p.data_owned and p.data.len > 0) self.allocator.free(p.data);
         p.data = data;
@@ -1109,6 +1164,8 @@ pub const LanguageModel = struct {
         if (mode == .none) return;
         if (self.kv_cache) |*c| c.deinit();
         self.kv_cache = null;
+        if (self.kv_cached_tokens) |t| self.allocator.free(t);
+        self.kv_cached_tokens = null;
         const cap = if (capacity == 0) self.config.context_len else capacity;
         self.kv_quant = mode;
         self.kv_cache = try KvCache.init(self.allocator, mode, self.layers.len, cap, self.config.embed_dim);
@@ -1286,6 +1343,11 @@ pub const LanguageModel = struct {
             try self.refreshQatParamAs(&layer.params[P.w1], dim, cfg.mlp_dim, mlp_format);
             try self.refreshQatParamAs(&layer.params[P.w2], cfg.mlp_dim, dim, mlp_format);
         }
+        // The refresh replaced the quantized weight storage, so any combined
+        // QKV cache built from the old storage is stale.
+        for (self.layers) |*layer| {
+            layer.clearQkvCache(self.allocator);
+        }
         self.qat_cache_dirty = false;
     }
 
@@ -1389,8 +1451,10 @@ pub const LanguageModel = struct {
 
     /// Forward + backward for one sample, accumulating gradients (no update).
     pub fn accumulateStep(self: *LanguageModel, inputs: []const u16, targets: []const u16) !f64 {
-        // Freed (mmap-packed) models are inference-only; never read freed weights.
-        if (self.w_out.data_freed or self.w_out.data.len == 0) return error.InferenceOnlyModel;
+        // Freed (mmap-packed) or read-only zero-copy models are inference-only;
+        // never read freed weights or write into read-only mmap memory.
+        if (self.w_out.data_freed or !self.w_out.data_owned or self.w_out.data.len == 0)
+            return error.InferenceOnlyModel;
         if (inputs.len == 0 or inputs.len != targets.len or inputs.len > self.config.context_len)
             return error.InvalidSequence;
 
@@ -1491,7 +1555,10 @@ pub const LanguageModel = struct {
             if (tokens.len >= c.len and c.len > 0) {
                 var ok = true;
                 for (0..c.len) |i| {
-                    if (tokens[i] != c[i]) { ok = false; break; }
+                    if (tokens[i] != c[i]) {
+                        ok = false;
+                        break;
+                    }
                 }
                 if (ok) prefix_ok = true;
             }
@@ -1505,9 +1572,11 @@ pub const LanguageModel = struct {
             const fwd = try self.forward(arena_state.allocator(), tokens, true);
             const vocab = self.config.vocab_size;
             const result = try allocator.alloc(f64, vocab);
+            errdefer allocator.free(result);
             @memcpy(result, fwd.logits[0..vocab]);
-            // Record cached tokens.
-            const dup = try allocator.alloc(u16, tokens.len);
+            // Record cached tokens with the model allocator so every free uses
+            // the same allocator, even when the caller passed a different one.
+            const dup = try self.allocator.alloc(u16, tokens.len);
             @memcpy(dup, tokens);
             self.kv_cached_tokens = dup;
             return result;
@@ -1522,28 +1591,52 @@ pub const LanguageModel = struct {
             const logits = try self.forwardStep(arena_state.allocator(), new_token, pos);
             const vocab = self.config.vocab_size;
             const result = try allocator.alloc(f64, vocab);
+            errdefer allocator.free(result);
             @memcpy(result, logits[0..vocab]);
             // Append to cached tokens.
-            const new_cached = try allocator.alloc(u16, tokens.len);
+            const new_cached = try self.allocator.alloc(u16, tokens.len);
             @memcpy(new_cached[0..cached_len], self.kv_cached_tokens.?);
             new_cached[cached_len] = new_token;
-            if (self.kv_cached_tokens) |t| allocator.free(t);
+            if (self.kv_cached_tokens) |t| self.allocator.free(t);
             self.kv_cached_tokens = new_cached;
             return result;
         }
 
-        // tokens.len > cached_len+1 but prefix matches: prefill the suffix gap
-        // is not supported incrementally; reset and prefill the whole window.
-        self.clearKvCache();
+        // Same sequence as the cached prefix: recompute via a full prefill.
+        if (tokens.len == cached_len) {
+            self.clearKvCache();
+            var arena_state = std.heap.ArenaAllocator.init(allocator);
+            defer arena_state.deinit();
+            const fwd = try self.forward(arena_state.allocator(), tokens, true);
+            const vocab = self.config.vocab_size;
+            const result = try allocator.alloc(f64, vocab);
+            errdefer allocator.free(result);
+            @memcpy(result, fwd.logits[0..vocab]);
+            const dup = try self.allocator.alloc(u16, tokens.len);
+            @memcpy(dup, tokens);
+            self.kv_cached_tokens = dup;
+            return result;
+        }
+
+        // tokens.len > cached_len+1 but the cached prefix matches: process
+        // only the missing suffix with single-token steps. This reuses the
+        // existing KV entries instead of prefilling the whole window again.
+        if (tokens.len > self.config.context_len) return error.InvalidSequence;
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
-        const fwd = try self.forward(arena_state.allocator(), tokens, true);
         const vocab = self.config.vocab_size;
         const result = try allocator.alloc(f64, vocab);
-        @memcpy(result, fwd.logits[0..vocab]);
-        const dup = try allocator.alloc(u16, tokens.len);
-        @memcpy(dup, tokens);
-        self.kv_cached_tokens = dup;
+        errdefer allocator.free(result);
+        for (cached_len..tokens.len) |pos| {
+            const logits = try self.forwardStep(arena_state.allocator(), tokens[pos], pos);
+            @memcpy(result[0..vocab], logits[0..vocab]);
+        }
+        // Extend the cached token prefix to the full requested sequence.
+        const new_cached = try self.allocator.alloc(u16, tokens.len);
+        @memcpy(new_cached[0..cached_len], self.kv_cached_tokens.?);
+        @memcpy(new_cached[cached_len..], tokens[cached_len..]);
+        if (self.kv_cached_tokens) |t| self.allocator.free(t);
+        self.kv_cached_tokens = new_cached;
         return result;
     }
 
@@ -1728,13 +1821,16 @@ pub const LanguageModel = struct {
     }
 
     fn readTernaryParamOut(data: []const u8, offset: *usize, out: []f64) !void {
-        if (offset.* + 4 > data.len) return error.InvalidFile;
+        const rem = remainingBytes(data, offset.*) orelse return error.InvalidFile;
+        if (rem < 4) return error.InvalidFile;
         const out_dim: usize = std.mem.readInt(u32, data[offset.*..][0..4], .little);
         offset.* += 4;
         if (out_dim == 0 or out.len % out_dim != 0) return error.InvalidFile;
-        if (offset.* + out_dim * @sizeOf(f32) > data.len) return error.InvalidFile;
+        const scale_bytes = std.math.mul(usize, out_dim, @sizeOf(f32)) catch return error.InvalidFile;
+        const rem_scales = remainingBytes(data, offset.*) orelse return error.InvalidFile;
+        if (rem_scales < scale_bytes) return error.InvalidFile;
         const scales_start = offset.*;
-        offset.* += out_dim * @sizeOf(f32);
+        offset.* += scale_bytes;
         var i: usize = 0;
         while (i < out.len) {
             if (offset.* >= data.len) return error.InvalidFile;
@@ -1798,17 +1894,22 @@ pub const LanguageModel = struct {
     }
 
     fn readOctalParamOut(data: []const u8, offset: *usize, out: []f64) !void {
-        if (offset.* + 4 > data.len) return error.InvalidFile;
+        const rem = remainingBytes(data, offset.*) orelse return error.InvalidFile;
+        if (rem < 4) return error.InvalidFile;
         const out_dim: usize = std.mem.readInt(u32, data[offset.*..][0..4], .little);
         offset.* += 4;
         if (out_dim == 0 or out.len % out_dim != 0) return error.InvalidFile;
-        if (offset.* + out_dim * @sizeOf(f32) > data.len) return error.InvalidFile;
+        const scale_bytes = std.math.mul(usize, out_dim, @sizeOf(f32)) catch return error.InvalidFile;
+        const rem_scales = remainingBytes(data, offset.*) orelse return error.InvalidFile;
+        if (rem_scales < scale_bytes) return error.InvalidFile;
         const scales_start = offset.*;
-        offset.* += out_dim * @sizeOf(f32);
+        offset.* += scale_bytes;
         const bits_start = offset.*;
         // advance offset to end of packed bits (ceil(out.len*3/8))
-        const packed_bytes = (out.len * 3 + 7) / 8;
-        if (offset.* + packed_bytes > data.len) return error.InvalidFile;
+        const total_bits = std.math.mul(usize, out.len, 3) catch return error.InvalidFile;
+        const packed_bytes = (std.math.add(usize, total_bits, 7) catch return error.InvalidFile) / 8;
+        const rem_bits = remainingBytes(data, offset.*) orelse return error.InvalidFile;
+        if (rem_bits < packed_bytes) return error.InvalidFile;
         // bit reader
         var bitpos: usize = 0;
         for (0..out.len) |i| {
@@ -1840,14 +1941,19 @@ pub const LanguageModel = struct {
     }
 
     fn readF32Param(data: []const u8, offset: *usize, out: []f64) !void {
+        const need = std.math.mul(usize, out.len, @sizeOf(f32)) catch return error.InvalidFile;
+        const rem = remainingBytes(data, offset.*) orelse return error.InvalidFile;
+        if (rem < need) return error.InvalidFile;
         for (out) |*v| v.* = readF32(data, offset);
     }
 
     fn readTernaryParamT2(data: []const u8, offset: *usize, out: []f64) !void {
-        const n_blocks = (out.len + ternary_block - 1) / ternary_block;
-        if (offset.* + n_blocks * @sizeOf(f32) > data.len) return error.InvalidFile;
+        const n_blocks = out.len / ternary_block + @as(usize, if (out.len % ternary_block != 0) 1 else 0);
+        const scale_bytes = std.math.mul(usize, n_blocks, @sizeOf(f32)) catch return error.InvalidFile;
+        const rem_scales = remainingBytes(data, offset.*) orelse return error.InvalidFile;
+        if (rem_scales < scale_bytes) return error.InvalidFile;
         const scales_start = offset.*;
-        offset.* += n_blocks * @sizeOf(f32);
+        offset.* += scale_bytes;
         var i: usize = 0;
         while (i < out.len) {
             if (offset.* >= data.len) return error.InvalidFile;
@@ -1870,7 +1976,8 @@ pub const LanguageModel = struct {
     }
 
     fn readTernaryParam(data: []const u8, offset: *usize, out: []f64) !void {
-        if (offset.* + @sizeOf(f32) > data.len) return error.InvalidFile;
+        const rem = remainingBytes(data, offset.*) orelse return error.InvalidFile;
+        if (rem < @sizeOf(f32)) return error.InvalidFile;
         const scale: f64 = readF32(data, offset);
         var i: usize = 0;
         while (i < out.len) {
@@ -2141,7 +2248,7 @@ pub const LanguageModel = struct {
         std.mem.writeInt(u32, header[28..32], @intCast(self.config.mlp_dim), .little);
         const step_u32: u32 = std.math.cast(u32, self.step_count) orelse std.math.maxInt(u32);
         std.mem.writeInt(u32, header[32..36], step_u32, .little);
-        const packed_prec: u32 = @intFromEnum(if (mixed) PrecisionMode.mixed else PrecisionMode.trinary);
+        const packed_prec: u32 = @backingInt(if (mixed) PrecisionMode.mixed else PrecisionMode.trinary);
         std.mem.writeInt(u32, header[36..40], packed_prec << flag_precision_shift, .little);
         try writer.writeAll(&header);
 
@@ -2190,7 +2297,7 @@ pub const LanguageModel = struct {
         const step_u32: u32 = std.math.cast(u32, self.step_count) orelse std.math.maxInt(u32);
         std.mem.writeInt(u32, header[32..36], step_u32, .little);
         const flags: u32 = (if (include_adam) flag_has_adam else 0) | (if (include_adam) flag_has_lr else 0) |
-            (@as(u32, @intFromEnum(self.precision_mode)) << flag_precision_shift);
+            (@as(u32, @backingInt(self.precision_mode)) << flag_precision_shift);
         std.mem.writeInt(u32, header[36..40], flags, .little);
         try writer.writeAll(&header);
 
@@ -2298,6 +2405,26 @@ pub const LanguageModel = struct {
         const flags: u32 = if (is_v2 or is_t3) std.mem.readInt(u32, data[36..40], .little) else 0;
         const has_adam = is_v2 and (flags & flag_has_adam) != 0;
         const has_lr = is_v2 and (flags & flag_has_lr) != 0;
+        const is_packed = is_t1 or is_t2 or is_t3;
+        const value_count = paramCountForConfig(cfg) catch return error.InvalidFile;
+
+        // Validate the payload size before allocating the model so malformed
+        // headers cannot trigger huge allocations.
+        if (is_packed) {
+            const payload_len = data.len - header_len;
+            // Every packed weight uses at least 2 bits (4 weights per byte).
+            const max_weights = std.math.mul(usize, payload_len, 4) catch return error.InvalidFile;
+            if (value_count > max_weights) return error.InvalidFile;
+        } else {
+            const scalar_size: usize = if (is_v2) @sizeOf(f32) else @sizeOf(f64);
+            const mult: usize = if (has_adam) 3 else 1;
+            const total_values = std.math.mul(usize, value_count, mult) catch return error.InvalidFile;
+            const value_bytes = std.math.mul(usize, total_values, scalar_size) catch return error.InvalidFile;
+            const lr_bytes: usize = if (has_lr) @sizeOf(f64) else 0;
+            const payload_bytes = std.math.add(usize, value_bytes, lr_bytes) catch return error.InvalidFile;
+            const expected_len = std.math.add(usize, header_len, payload_bytes) catch return error.InvalidFile;
+            if (data.len != expected_len) return error.InvalidFile;
+        }
 
         var prng = std.Random.DefaultPrng.init(0);
         var model = try LanguageModel.init(allocator, cfg, prng.random());
@@ -2321,18 +2448,29 @@ pub const LanguageModel = struct {
         if (is_t3) {
             for (params) |p| {
                 if (offset >= data.len) return error.InvalidFile;
-                const kind: ParamStorage = @fromBackingInt(@intCast(data[offset]));
+                const kind: ParamStorage = switch (data[offset]) {
+                    0 => .f32_full,
+                    1 => .ternary_out,
+                    2 => .octal_out,
+                    else => return error.InvalidFile,
+                };
                 offset += 1;
                 const start = offset;
                 switch (kind) {
                     .f32_full => try readF32Param(data, &offset, p.data),
                     .ternary_out => {
                         try readTernaryParamOut(data, &offset, p.data);
-                        if (backing != null) { p.packed_kind = .ternary_out; p.packed_bytes = data[start..offset]; }
+                        if (backing != null) {
+                            p.packed_kind = .ternary_out;
+                            p.packed_bytes = data[start..offset];
+                        }
                     },
                     .octal_out => {
                         try readOctalParamOut(data, &offset, p.data);
-                        if (backing != null) { p.packed_kind = .octal_out; p.packed_bytes = data[start..offset]; }
+                        if (backing != null) {
+                            p.packed_kind = .octal_out;
+                            p.packed_bytes = data[start..offset];
+                        }
                     },
                 }
                 if (kind == .octal_out) saw_octal = true;
@@ -2346,7 +2484,10 @@ pub const LanguageModel = struct {
             for (params) |p| {
                 const start = offset;
                 try readTernaryParamT2(data, &offset, p.data);
-                if (backing != null) { p.packed_kind = .ternary_block; p.packed_bytes = data[start..offset]; }
+                if (backing != null) {
+                    p.packed_kind = .ternary_block;
+                    p.packed_bytes = data[start..offset];
+                }
             }
             if (offset != data.len) return error.InvalidFile;
             if (backing == null) try model.buildTernaryCaches();
@@ -2354,20 +2495,14 @@ pub const LanguageModel = struct {
             for (params) |p| {
                 const start = offset;
                 try readTernaryParam(data, &offset, p.data);
-                if (backing != null) { p.packed_kind = .ternary_single; p.packed_bytes = data[start..offset]; }
+                if (backing != null) {
+                    p.packed_kind = .ternary_single;
+                    p.packed_bytes = data[start..offset];
+                }
             }
             if (offset != data.len) return error.InvalidFile;
             if (backing == null) try model.buildTernaryCaches();
         } else {
-            const value_count = paramCountForConfig(cfg) catch return error.InvalidFile;
-            const scalar_size: usize = if (is_v2) @sizeOf(f32) else @sizeOf(f64);
-            const mult: usize = if (has_adam) 3 else 1;
-            const total_values = std.math.mul(usize, value_count, mult) catch return error.InvalidFile;
-            const value_bytes = std.math.mul(usize, total_values, scalar_size) catch return error.InvalidFile;
-            const lr_bytes: usize = if (has_lr) @sizeOf(f64) else 0;
-            const payload_bytes = std.math.add(usize, value_bytes, lr_bytes) catch return error.InvalidFile;
-            const expected_len = std.math.add(usize, header_len, payload_bytes) catch return error.InvalidFile;
-            if (data.len != expected_len) return error.InvalidFile;
             if (is_v2) {
                 for (params) |p| {
                     for (p.data) |*value| value.* = readF32(data, &offset);
@@ -2472,6 +2607,13 @@ pub const LanguageModel = struct {
             for (0..dim) |d| {
                 x[t * dim + d] = self.tok_emb.data[token * dim + d] + self.pos_emb.data[t * dim + d];
             }
+        }
+
+        // A full forward overwrites the KV cache, so the old cached token
+        // list is no longer valid.
+        if (self.kv_cached_tokens) |t| {
+            self.allocator.free(t);
+            self.kv_cached_tokens = null;
         }
 
         // Grow quantized KV cache if needed, then reset length counters for this pass.
@@ -2967,6 +3109,11 @@ fn writeF32(writer: *std.Io.Writer, value: f32) !void {
     try writer.writeAll(&bytes);
 }
 
+fn remainingBytes(data: []const u8, offset: usize) ?usize {
+    if (offset > data.len) return null;
+    return data.len - offset;
+}
+
 fn readF32(data: []const u8, offset: *usize) f64 {
     const bits = std.mem.readInt(u32, data[offset.*..][0..@sizeOf(f32)], .little);
     offset.* += @sizeOf(f32);
@@ -3293,21 +3440,16 @@ fn linearForwardPacked(w: *const Param, x_row: []const f64, out_row: []f64, b: ?
                 if (xi == 0.0) continue;
                 for (0..out_dim) |o| {
                     const idx = i * out_dim + o;
-                    const bitpos0 = idx * 3;
-                    var code: u8 = 0;
-                    var rem: u8 = 3;
-                    var cur_bit = bitpos0;
-                    while (rem > 0) {
-                        const byte_idx = codes_start + cur_bit / 8;
-                        const bit_in_byte = cur_bit % 8;
-                        const avail: u8 = @intCast(8 - bit_in_byte);
-                        const take = @min(avail, rem);
-                        const mask = (@as(u8, 1) << @intCast(take)) - 1;
-                        const bits = (pb[byte_idx] >> @intCast(bit_in_byte)) & mask;
-                        code |= bits << @intCast(3 - rem);
-                        cur_bit += take;
-                        rem -= @intCast(take);
-                    }
+                    // Three codes are packed consecutively, so each weight
+                    // spans at most two bytes. A byte-by-byte bit loop is
+                    // much slower than one 16-bit read for every weight.
+                    const bitpos = idx * 3;
+                    const byte_idx = codes_start + bitpos / 8;
+                    const bit_in_byte: u8 = @intCast(bitpos % 8);
+                    const next_byte: u8 = if (byte_idx + 1 < pb.len) pb[byte_idx + 1] else 0;
+                    const word: u16 = pb[byte_idx] | (@as(u16, next_byte) << 8);
+                    const shift_amount: u3 = @intCast(bit_in_byte);
+                    const code: u8 = @intCast((word >> shift_amount) & 7);
                     const scale_bits = std.mem.readInt(u32, pb[scales_start + o * 4 ..][0..4], .little);
                     const scale: f64 = @floatCast(@as(f32, @bitCast(scale_bits)));
                     const q: i8 = @as(i8, @intCast(code)) - 4;
@@ -3408,9 +3550,15 @@ fn fusedQKVInt8(
             k[t * dim + d] = out_qkv[dim + d];
             v[t * dim + d] = out_qkv[2 * dim + d];
         }
-        if (bq) |bb| for (0..dim) |d| { q[t * dim + d] += bb[d]; };
-        if (bk) |bb| for (0..dim) |d| { k[t * dim + d] += bb[d]; };
-        if (bv) |bb| for (0..dim) |d| { v[t * dim + d] += bb[d]; };
+        if (bq) |bb| for (0..dim) |d| {
+            q[t * dim + d] += bb[d];
+        };
+        if (bk) |bb| for (0..dim) |d| {
+            k[t * dim + d] += bb[d];
+        };
+        if (bv) |bb| for (0..dim) |d| {
+            v[t * dim + d] += bb[d];
+        };
     }
     return true;
 }
@@ -3996,7 +4144,7 @@ fn attentionBackward(
                 axpy(dv_row, p, dctx_row);
             }
 
-            const dot = dotF64(probs[h_base + t * t_count ..][0..t + 1], dp_row[0 .. t + 1]);
+            const dot = dotF64(probs[h_base + t * t_count ..][0 .. t + 1], dp_row[0 .. t + 1]);
             for (0..t + 1) |u| {
                 const p = probs[h_base + t * t_count + u];
                 ds_row[u] = p * (dp_row[u] - dot) * inv_sqrt;
@@ -4202,11 +4350,61 @@ test "save and load language model" {
     try std.testing.expectError(error.InvalidFile, LanguageModel.load(allocator, io, short_path));
 }
 
+test "v1 mmap read-only weights reject direct training and inflate safely" {
+    const allocator = std.testing.allocator;
+    const cfg = Config{
+        .vocab_size = 4,
+        .context_len = 4,
+        .embed_dim = 4,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 8,
+    };
+    const value_count = try paramCountForConfig(cfg);
+    const byte_len = save_header_len_v1 + value_count * @sizeOf(f64);
+    // Aligned storage so the loader takes the zero-copy V1 path.
+    const storage = try allocator.alloc(f64, (byte_len + @sizeOf(f64) - 1) / @sizeOf(f64));
+    defer allocator.free(storage);
+    const buf = std.mem.sliceAsBytes(storage)[0..byte_len];
+    @memset(buf, 0);
+    @memcpy(buf[0..save_tag_v1.len], save_tag_v1);
+    std.mem.writeInt(u32, buf[8..][0..4], @intCast(cfg.vocab_size), .little);
+    std.mem.writeInt(u32, buf[12..][0..4], @intCast(cfg.context_len), .little);
+    std.mem.writeInt(u32, buf[16..][0..4], @intCast(cfg.embed_dim), .little);
+    std.mem.writeInt(u32, buf[20..][0..4], @intCast(cfg.n_heads), .little);
+    std.mem.writeInt(u32, buf[24..][0..4], @intCast(cfg.n_layers), .little);
+    std.mem.writeInt(u32, buf[28..][0..4], @intCast(cfg.mlp_dim), .little);
+    var off: usize = save_header_len_v1;
+    for (0..value_count) |i| {
+        const v: f64 = (@as(f64, @floatFromInt(i % 7)) - 3.0) * 0.05;
+        std.mem.writeInt(u64, buf[off..][0..8], @bitCast(v), .little);
+        off += @sizeOf(f64);
+    }
+    try std.testing.expectEqual(byte_len, off);
+
+    const before = try allocator.dupe(u8, buf);
+    defer allocator.free(before);
+    var model = try LanguageModel.loadFromBytesBacked(allocator, buf, buf, true);
+    defer model.deinit();
+    try std.testing.expect(!model.w_out.data_owned);
+
+    const seq = [_]u16{1};
+    const tgt = [_]u16{2};
+    try std.testing.expectError(error.InferenceOnlyModel, model.trainStep(&seq, &tgt));
+
+    try model.inflateForTraining();
+    try std.testing.expect(model.w_out.data_owned);
+    const loss = try model.trainStep(&seq, &tgt);
+    try std.testing.expect(std.math.isFinite(loss));
+    // Training must update owned copies, never the read-only backing bytes.
+    try std.testing.expectEqualSlices(u8, before, buf);
+}
+
 test "trinary training quantization matches inference thresholds" {
     const allocator = std.testing.allocator;
     // Matrix is [in][out] = 2x3; each output column gets its own max/3 cutoff.
     var data = [_]f64{
-        1.0, 0.2, -0.5,
+        1.0,  0.2,  -0.5,
         -0.1, -0.9, 0.5,
     };
     var p = Param{ .data = &data, .grad = &.{}, .m = &.{}, .v = &.{} };
@@ -4214,7 +4412,7 @@ test "trinary training quantization matches inference thresholds" {
     defer p.clearQuant(allocator);
     const q = p.quant.?;
     const want = [_]f64{
-        1.0, 0.0, -0.5,
+        1.0, 0.0,  -0.5,
         0.0, -0.9, 0.5,
     };
     for (want, q) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-12);
@@ -4298,6 +4496,126 @@ test "packed-trit inference is opt-in and returns to float when disabled" {
     try std.testing.expectApproxEqAbs(float_before, float_after, 1e-12);
 }
 
+test "qkv cache is reused across forward passes" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(77);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 6,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    try model.enableOctalInference();
+    try model.enableKvCache(.f16, cfg.context_len);
+
+    const seq = [_]u16{ 1, 2, 3 };
+    const first_logits = try model.nextLogitsCached(allocator, &seq);
+    defer allocator.free(first_logits);
+    const layer = &model.layers[0];
+    const first = layer.qkv_cache orelse return error.MissingQkvCache;
+    // A repeated call with the same sequence exercises another forward pass
+    // but must not rebuild (and free) the combined QKV cache.
+    const repeat_logits = try model.nextLogitsCached(allocator, &seq);
+    defer allocator.free(repeat_logits);
+    if (layer.qkv_cache) |c| {
+        try std.testing.expectEqual(first.i8.ptr, c.i8.ptr);
+        try std.testing.expectEqual(first.scales.ptr, c.scales.ptr);
+    } else return error.MissingQkvCache;
+}
+
+test "kv cache reuses a cached prefix for a longer sequence" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(78);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 6,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    try model.enableKvCache(.f16, cfg.context_len);
+
+    const short = [_]u16{ 1, 2, 3 };
+    const short_logits = try model.nextLogitsCached(allocator, &short);
+    defer allocator.free(short_logits);
+    const long = [_]u16{ 1, 2, 3, 4, 5 };
+    const long_logits = try model.nextLogitsCached(allocator, &long);
+    defer allocator.free(long_logits);
+
+    // Full prefill of the same sequence is the reference.
+    model.clearKvCache();
+    const full = try model.nextLogitsCached(allocator, &long);
+    defer allocator.free(full);
+    // The suffix-reuse call must match a full prefill of the same sequence.
+    for (full, long_logits) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-9);
+}
+
+test "kv cache same-length sequence recomputes and changed sequence resets cache" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(79);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 6,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    try model.enableKvCache(.f16, cfg.context_len);
+
+    const seq = [_]u16{ 1, 2, 3 };
+    const first_logits = try model.nextLogitsCached(allocator, &seq);
+    defer allocator.free(first_logits);
+
+    // Same sequence again: tokens.len == cached_len, so it must recompute.
+    const again_logits = try model.nextLogitsCached(allocator, &seq);
+    defer allocator.free(again_logits);
+    for (first_logits, again_logits) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-9);
+
+    // Changed sequence of the same length: prefix mismatch -> prefill.
+    const changed = [_]u16{ 1, 2, 4 };
+    const changed_logits = try model.nextLogitsCached(allocator, &changed);
+    defer allocator.free(changed_logits);
+    const cached_now = model.kv_cached_tokens orelse return error.MissingCachedTokens;
+    try std.testing.expectEqualSlices(u16, &changed, cached_now);
+}
+
+test "qkv cache is cleared when QAT weights are refreshed" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(80);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 6,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    try model.enableOctalInference();
+    try model.enableKvCache(.f16, cfg.context_len);
+
+    const seq = [_]u16{ 1, 2, 3 };
+    const logits = try model.nextLogitsCached(allocator, &seq);
+    defer allocator.free(logits);
+    const layer = &model.layers[0];
+    try std.testing.expect(layer.qkv_cache != null);
+
+    model.qat_cache_dirty = true;
+    try model.refreshTrinaryTrainingWeights();
+    try std.testing.expect(layer.qkv_cache == null);
+}
+
 test "kv cache f16/int8 round-trip dequantizes" {
     const allocator = std.testing.allocator;
     const dim: usize = 8;
@@ -4311,7 +4629,10 @@ test "kv cache f16/int8 round-trip dequantizes" {
         defer allocator.free(k);
         const v = try allocator.alloc(f64, dim);
         defer allocator.free(v);
-        for (0..dim) |d| { k[d] = @as(f64, @floatFromInt(d)) * 0.25 - 1.0; v[d] = @as(f64, @floatFromInt(d)) * -0.1 + 0.5; }
+        for (0..dim) |d| {
+            k[d] = @as(f64, @floatFromInt(d)) * 0.25 - 1.0;
+            v[d] = @as(f64, @floatFromInt(d)) * -0.1 + 0.5;
+        }
         c.store(1, 2, k, v);
         const ko = try allocator.alloc(f64, dim);
         defer allocator.free(ko);
@@ -4332,7 +4653,10 @@ test "kv cache f16/int8 round-trip dequantizes" {
         defer allocator.free(k);
         const v = try allocator.alloc(f64, dim);
         defer allocator.free(v);
-        for (0..dim) |d| { k[d] = @as(f64, @floatFromInt(d)) * 0.25 - 1.0; v[d] = @as(f64, @floatFromInt(d)) * -0.1 + 0.5; }
+        for (0..dim) |d| {
+            k[d] = @as(f64, @floatFromInt(d)) * 0.25 - 1.0;
+            v[d] = @as(f64, @floatFromInt(d)) * -0.1 + 0.5;
+        }
         c.store(0, 1, k, v);
         const ko = try allocator.alloc(f64, dim);
         defer allocator.free(ko);
@@ -4345,6 +4669,83 @@ test "kv cache f16/int8 round-trip dequantizes" {
             try std.testing.expectApproxEqAbs(v[d], vo[d], 0.15);
         }
     }
+}
+
+test "kv cache cached tokens use the model allocator" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(44);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 6,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    try model.enableKvCache(.f16, cfg.context_len);
+
+    var caller_arena = std.heap.ArenaAllocator.init(allocator);
+    defer caller_arena.deinit();
+    const caller_alloc = caller_arena.allocator();
+
+    const toks1 = [_]u16{ 1, 2, 3 };
+    const l1 = try model.nextLogitsCached(caller_alloc, &toks1);
+    try std.testing.expectEqual(cfg.vocab_size, l1.len);
+    try std.testing.expect(model.kv_cached_tokens != null);
+
+    const toks2 = [_]u16{ 1, 2, 3, 4 };
+    const l2 = try model.nextLogitsCached(caller_alloc, &toks2);
+    try std.testing.expectEqual(cfg.vocab_size, l2.len);
+    try std.testing.expect(model.kv_cached_tokens != null);
+
+    // Disabling frees the cached token list. This fails if it was allocated
+    // with the caller allocator instead of the model allocator.
+    model.disableKvCache();
+    try std.testing.expect(model.kv_cached_tokens == null);
+    try std.testing.expect(model.kv_cache == null);
+}
+
+test "forward clears stale kv cached tokens" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(55);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 6,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    try model.enableKvCache(.f16, cfg.context_len);
+
+    const toks1 = [_]u16{ 1, 2, 3 };
+    const l1 = try model.nextLogitsCached(allocator, &toks1);
+    defer allocator.free(l1);
+    try std.testing.expect(model.kv_cached_tokens != null);
+
+    // A normal forward overwrites the KV cache and must drop cached tokens.
+    const toks2 = [_]u16{ 2, 3 };
+    const l2 = try model.nextLogits(allocator, &toks2);
+    defer allocator.free(l2);
+    try std.testing.expect(model.kv_cached_tokens == null);
+
+    const l3 = try model.nextLogitsCached(allocator, &toks1);
+    defer allocator.free(l3);
+    try std.testing.expect(model.kv_cached_tokens != null);
+
+    const tgt = [_]u16{ 3, 4 };
+    const loss = try model.evaluate(allocator, &toks2, &tgt);
+    try std.testing.expect(std.math.isFinite(loss));
+    try std.testing.expect(model.kv_cached_tokens == null);
+
+    // Re-prefilling after the invalidation matches the original logits.
+    const again = try model.nextLogitsCached(allocator, &toks1);
+    defer allocator.free(again);
+    for (l1, again) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-9);
 }
 
 test "kv cache incremental matches full path" {
@@ -4454,7 +4855,7 @@ test "octal training quantization matches inference thresholds" {
     const allocator = std.testing.allocator;
     // Matrix is [in][out] = 2x3; each output column gets its own max/4 scale.
     var data = [_]f64{
-        1.0, 0.2, -0.5,
+        1.0,  0.2,  -0.5,
         -0.1, -0.9, 0.5,
     };
     var p = Param{ .data = &data, .grad = &.{}, .m = &.{}, .v = &.{} };
@@ -4463,7 +4864,7 @@ test "octal training quantization matches inference thresholds" {
     const q = p.quant.?;
     const want = [_]f64{
         0.75, 0.225, -0.5,
-        0.0, -0.9, 0.375,
+        0.0,  -0.9,  0.375,
     };
     for (want, q) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-12);
 }
@@ -4523,7 +4924,7 @@ test "binary training quantization matches inference thresholds" {
     const allocator = std.testing.allocator;
     // Matrix is [in][out] = 2x3; each output column gets its own mean-abs scale.
     var data = [_]f64{
-        1.0, 0.2, -0.5,
+        1.0,  0.2,  -0.5,
         -0.1, -0.9, 0.5,
     };
     var p = Param{ .data = &data, .grad = &.{}, .m = &.{}, .v = &.{} };
@@ -4531,7 +4932,7 @@ test "binary training quantization matches inference thresholds" {
     defer p.clearQuant(allocator);
     const q = p.quant.?;
     const want = [_]f64{
-        0.55, 0.55, -0.5,
+        0.55,  0.55,  -0.5,
         -0.55, -0.55, 0.5,
     };
     for (want, q) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-12);
@@ -4909,9 +5310,9 @@ test "fused QKV int8 matches separate linearForward" {
         const bv = layer.data(P.bv);
 
         // fused
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         const qf = try allocator.alloc(f64, 4 * dim);
         defer allocator.free(qf);
         const kf = try allocator.alloc(f64, 4 * dim);
@@ -5019,4 +5420,34 @@ test "tiled dense matmul and backward match scalar reference" {
     for (dx, dx_ref) |a, e| try std.testing.expectApproxEqAbs(e, a, 1e-9);
     for (dw, dw_ref) |a, e| try std.testing.expectApproxEqAbs(e, a, 1e-9);
     for (db, db_ref) |a, e| try std.testing.expectApproxEqAbs(e, a, 1e-9);
+}
+
+test "LM loader rejects truncated packed models and huge headers" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(123);
+    const cfg = Config{
+        .vocab_size = 8,
+        .context_len = 4,
+        .embed_dim = 8,
+        .n_heads = 2,
+        .n_layers = 1,
+        .mlp_dim = 16,
+    };
+    var model = try LanguageModel.init(allocator, cfg, prng.random());
+    defer model.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try model.saveMixedToWriter(&out.writer);
+    const bytes = out.written();
+    try std.testing.expectError(error.InvalidFile, LanguageModel.loadFromBytes(allocator, bytes[0 .. bytes.len - 1]));
+
+    var bad: [save_header_len_t3]u8 = @splat(0);
+    @memcpy(bad[0..save_tag_t3.len], save_tag_t3);
+    std.mem.writeInt(u32, bad[8..12], 1_000_000, .little);
+    std.mem.writeInt(u32, bad[12..16], 4, .little);
+    std.mem.writeInt(u32, bad[16..20], 1_000_000, .little);
+    std.mem.writeInt(u32, bad[20..24], 1, .little);
+    std.mem.writeInt(u32, bad[24..28], 1, .little);
+    std.mem.writeInt(u32, bad[28..32], 1_000_000, .little);
+    try std.testing.expectError(error.InvalidFile, LanguageModel.loadFromBytes(allocator, &bad));
 }

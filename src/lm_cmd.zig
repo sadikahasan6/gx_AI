@@ -235,9 +235,9 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
     }
 
     const should_train = opts.load_path == null or opts.corpus_path != null;
-    if (should_train and model.w_out.data_freed) {
+    if (should_train and (model.w_out.data_freed or !model.w_out.data_owned)) {
         try model.inflateForTraining();
-        std.debug.print("Inflated packed model into trainable float weights.\n", .{});
+        std.debug.print("Expanded read-only/packed model into trainable float weights.\n", .{});
     }
     const explicit_train = opts.binary_train or opts.trinary_train or opts.mixed_train or opts.octal_train or opts.float;
     const saved_precision = model.precision_mode;

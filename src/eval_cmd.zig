@@ -123,7 +123,10 @@ pub fn parseCases(allocator: std.mem.Allocator, data: []const u8) ![]Case {
     if (parsed.value != .array) return error.InvalidEvalSet;
 
     var cases: std.ArrayList(Case) = .empty;
-    errdefer cases.deinit(allocator);
+    errdefer {
+        for (cases.items) |c| freeCaseFields(allocator, c);
+        cases.deinit(allocator);
+    }
     for (parsed.value.array.items, 0..) |item, idx| {
         if (item != .object) return error.InvalidEvalSet;
         const obj = item.object;
@@ -132,12 +135,17 @@ pub fn parseCases(allocator: std.mem.Allocator, data: []const u8) ![]Case {
         const category = parseCategory(category_raw) orelse return error.InvalidEvalSet;
 
         var keywords: std.ArrayList([]const u8) = .empty;
-        errdefer keywords.deinit(allocator);
+        errdefer {
+            for (keywords.items) |k| allocator.free(k);
+            keywords.deinit(allocator);
+        }
         if (obj.get("keywords")) |kw| {
             if (kw != .array) return error.InvalidEvalSet;
             for (kw.array.items) |k| {
                 if (k != .string or k.string.len == 0) return error.InvalidEvalSet;
-                try keywords.append(allocator, try allocator.dupe(u8, k.string));
+                const kdup = try allocator.dupe(u8, k.string);
+                errdefer allocator.free(kdup);
+                try keywords.append(allocator, kdup);
             }
         }
 
@@ -148,26 +156,38 @@ pub fn parseCases(allocator: std.mem.Allocator, data: []const u8) ![]Case {
         } else if (keywords.items.len > 0) .answer else .fallback;
 
         const id = if (stringField(obj, "id")) |s| try allocator.dupe(u8, s) else try std.fmt.allocPrint(allocator, "case-{d}", .{idx + 1});
+        errdefer allocator.free(id);
+        const question = try allocator.dupe(u8, question_raw);
+        errdefer allocator.free(question);
+        const expected = try allocator.dupe(u8, stringField(obj, "expected") orelse "");
+        errdefer allocator.free(expected);
+        const keyword_slice = try keywords.toOwnedSlice(allocator);
+        errdefer {
+            for (keyword_slice) |k| allocator.free(k);
+            allocator.free(keyword_slice);
+        }
         try cases.append(allocator, .{
             .id = id,
             .category = category,
-            .question = try allocator.dupe(u8, question_raw),
-            .expected = try allocator.dupe(u8, stringField(obj, "expected") orelse ""),
-            .keywords = try keywords.toOwnedSlice(allocator),
+            .question = question,
+            .expected = expected,
+            .keywords = keyword_slice,
             .expect = expect,
         });
     }
     return cases.toOwnedSlice(allocator);
 }
 
+fn freeCaseFields(allocator: std.mem.Allocator, c: Case) void {
+    allocator.free(c.id);
+    allocator.free(c.question);
+    allocator.free(c.expected);
+    for (c.keywords) |k| allocator.free(k);
+    allocator.free(c.keywords);
+}
+
 fn freeCases(allocator: std.mem.Allocator, cases: []Case) void {
-    for (cases) |c| {
-        allocator.free(c.id);
-        allocator.free(c.question);
-        allocator.free(c.expected);
-        for (c.keywords) |k| allocator.free(k);
-        allocator.free(c.keywords);
-    }
+    for (cases) |c| freeCaseFields(allocator, c);
     allocator.free(cases);
 }
 
@@ -244,7 +264,8 @@ fn countApproxTokens(text: []const u8) usize {
 
 /// Run all cases against one QA model. Answers stay valid until `allocator` is freed.
 pub fn evaluate(allocator: std.mem.Allocator, io: std.Io, answerer: *const server.Answerer, cases: []const Case) ![]CaseResult {
-    var results = try allocator.alloc(CaseResult, cases.len);
+    const results = try allocator.alloc(CaseResult, cases.len);
+    errdefer allocator.free(results);
     var work = std.heap.ArenaAllocator.init(allocator);
     defer work.deinit();
     for (cases, 0..) |c, i| {
@@ -313,6 +334,7 @@ fn printReport(
     as_json: bool,
 ) !void {
     var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
     const w = &out.writer;
 
     if (verbose) {
@@ -381,6 +403,9 @@ fn writeJsonString(w: anytype, text: []const u8) !void {
             '"' => try w.writeAll("\\\""),
             '\\' => try w.writeAll("\\\\"),
             '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0...0x08, 0x0b, 0x0c, 0x0e...0x1f => try w.print("\\u00{x:0>2}", .{byte}),
             else => try w.writeByte(byte),
         }
     }
@@ -428,10 +453,12 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         std.debug.print("Could not read eval set {s}: {s}\n", .{ set_path, @errorName(err) });
         return error.InvalidArgument;
     };
+    defer allocator.free(set_bytes);
     const cases = parseCases(allocator, set_bytes) catch |err| {
         std.debug.print("Could not parse eval set {s}: {s}\n", .{ set_path, @errorName(err) });
         return error.InvalidArgument;
     };
+    defer freeCases(allocator, cases);
     if (cases.len == 0) {
         std.debug.print("Eval set {s} has no cases.\n", .{set_path});
         return error.InvalidArgument;
@@ -445,6 +472,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     const answerer = server.Answerer.fromModel(bundle.model, bundle.facts);
 
     const results = try evaluate(allocator, io, &answerer, cases);
+    defer allocator.free(results);
     const summary = summarize(cases, results);
     try printReport(allocator, io, model_path, set_path, cases, results, &summary, verbose, as_json);
 
@@ -477,11 +505,21 @@ fn parsePercent(text: []const u8, flag: []const u8) !f64 {
         std.debug.print("Invalid percent for {s}: {s}\n", .{ flag, text });
         return error.InvalidArgument;
     };
-    if (v < 0 or v > 100) {
+    if (!std.math.isFinite(v) or v < 0 or v > 100) {
         std.debug.print("Percent for {s} must be 0..100: {s}\n", .{ flag, text });
         return error.InvalidArgument;
     }
     return v;
+}
+
+test "eval JSON strings escape control characters" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeJsonString(&out.writer, "a\"b\\c\nd\re\tf\x01");
+    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\re\\tf\\u0001\"", out.written());
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("a\"b\\c\nd\re\tf\x01", parsed.value.string);
 }
 
 test "golden eval set is valid and covers all categories" {

@@ -62,7 +62,7 @@ if (Test-Path $ModelSrc) {
     Copy-Item $ModelSrc $ModelDst -Force
     Write-Host "Installed model to $ModelDst"
 } else {
-    & (Join-Path $InstallDir "$AppName.exe") train --out $ModelDst
+    & (Join-Path $InstallDir "$AppName.exe") train-qa --out $ModelDst
 }
 
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -71,4 +71,4 @@ if ($UserPath -notlike "*$InstallDir*") {
     Write-Host "Added $InstallDir to PATH (restart terminal)."
 }
 
-Write-Host "gx_ai is ready. Run: gx_ai serve --model $ModelDst --port 8080"
+Write-Host "gx_ai is ready. Run: gx_ai serve --qa-model $ModelDst --port 8080"

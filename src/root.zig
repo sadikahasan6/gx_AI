@@ -1,5 +1,5 @@
 //! gx_ai library root.
-//! Server-only product: local QA model + web/CLI server.
+//! Local QA model, web/CLI server, and experimental LM tools.
 
 pub const qa = @import("qa.zig");
 pub const facts = @import("facts.zig");
@@ -37,6 +37,7 @@ test {
     _ = @import("docs.zig");
     _ = @import("lp.zig");
     _ = @import("rlm.zig");
+    _ = @import("rlm_cmd.zig");
     _ = @import("trinary.zig");
     _ = @import("trit_text.zig");
     _ = @import("eval_cmd.zig");

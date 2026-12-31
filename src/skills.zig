@@ -195,15 +195,25 @@ fn isValidExpression(span: []const u8) bool {
 
 const ParseError = error{ UnexpectedEnd, UnclosedParen, ExpectedNumber, InvalidNumber, DivisionByZero };
 
+const max_parse_depth = 128;
+
 const Parser = struct {
     s: []const u8,
     i: usize = 0,
+    depth: usize = 0,
+
+    fn enterDepth(self: *Parser) ParseError!void {
+        if (self.depth >= max_parse_depth) return error.InvalidNumber;
+        self.depth += 1;
+    }
 
     fn skipSpaces(self: *Parser) void {
         while (self.i < self.s.len and self.s[self.i] == ' ') self.i += 1;
     }
 
     fn parseExpr(self: *Parser) ParseError!f64 {
+        try self.enterDepth();
+        defer self.depth -= 1;
         var value = try self.parseTerm();
         while (true) {
             self.skipSpaces();
@@ -237,6 +247,8 @@ const Parser = struct {
     }
 
     fn parsePower(self: *Parser) ParseError!f64 {
+        try self.enterDepth();
+        defer self.depth -= 1;
         const base = try self.parseUnary();
         self.skipSpaces();
         if (self.i < self.s.len and self.s[self.i] == '^') {
@@ -248,6 +260,8 @@ const Parser = struct {
     }
 
     fn parseUnary(self: *Parser) ParseError!f64 {
+        try self.enterDepth();
+        defer self.depth -= 1;
         self.skipSpaces();
         if (self.i >= self.s.len) return error.UnexpectedEnd;
         if (self.s[self.i] == '-') {
@@ -409,7 +423,15 @@ const UnitSpan = struct { info: UnitInfo, end: usize };
 
 fn readUnitToken(text: []const u8, start: usize) ?UnitSpan {
     var i = start;
-    if (i < text.len and text[i] == '°') i += 1;
+    // U+00B0 DEGREE SIGN is two bytes in UTF-8. U+2103 DEGREE CELSIUS is
+    // a single symbol for degrees Celsius.
+    if (i + 2 <= text.len and text[i] == 0xC2 and text[i + 1] == 0xB0) {
+        i += 2;
+        while (i < text.len and text[i] == ' ') i += 1;
+    } else if (i + 3 <= text.len and text[i] == 0xE2 and text[i + 1] == 0x84 and text[i + 2] == 0x83) {
+        const info = lookupUnit("c") orelse return null;
+        return .{ .info = info, .end = i + 3 };
+    }
     const unit_start = i;
     while (i < text.len) {
         const c = text[i];
@@ -420,11 +442,26 @@ fn readUnitToken(text: []const u8, start: usize) ?UnitSpan {
     return .{ .info = info, .end = i };
 }
 
+fn canStartNumber(text: []const u8, i: usize) bool {
+    if (i >= text.len) return false;
+    if (i > 0) {
+        const prev = text[i - 1];
+        if (std.ascii.isAlphanumeric(prev) or prev == '.' or prev == '-' or prev == '+') return false;
+    }
+    const c = text[i];
+    if (std.ascii.isDigit(c)) return true;
+    if ((c == '-' or c == '+') and i + 1 < text.len) {
+        const next = text[i + 1];
+        return std.ascii.isDigit(next) or next == '.';
+    }
+    return false;
+}
+
 /// Convert "<number> <unit> to <unit>" phrases, e.g. "100 c to f".
 fn conversionAnswer(allocator: std.mem.Allocator, text: []const u8) !?[]const u8 {
     var scan: usize = 0;
     while (scan < text.len) {
-        if (!std.ascii.isDigit(text[scan]) or (scan > 0 and std.ascii.isAlphabetic(text[scan - 1]))) {
+        if (!canStartNumber(text, scan)) {
             scan += 1;
             continue;
         }
@@ -474,7 +511,7 @@ fn conversionAnswer(allocator: std.mem.Allocator, text: []const u8) !?[]const u8
 fn percentOfAnswer(allocator: std.mem.Allocator, text: []const u8) !?[]const u8 {
     var scan: usize = 0;
     while (scan < text.len) {
-        if (!std.ascii.isDigit(text[scan]) or (scan > 0 and std.ascii.isAlphabetic(text[scan - 1]))) {
+        if (!canStartNumber(text, scan)) {
             scan += 1;
             continue;
         }
@@ -548,21 +585,37 @@ fn findTargetBase(text: []const u8) ?BaseTarget {
 }
 
 fn parseIntToken(tok: []const u8) ?i64 {
-    if (tok.len == 0 or tok.len > 18) return null;
-    if (tok.len > 2 and tok[0] == '0' and tok[1] == 'x') return std.fmt.parseInt(i64, tok[2..], 16) catch null;
-    if (tok.len > 2 and tok[0] == '0' and tok[1] == 'b') return std.fmt.parseInt(i64, tok[2..], 2) catch null;
-    if (tok.len > 2 and tok[0] == '0' and tok[1] == 'o') return std.fmt.parseInt(i64, tok[2..], 8) catch null;
-    for (tok) |c| {
-        if (!std.ascii.isDigit(c)) return null;
+    if (tok.len == 0) return null;
+    var s = tok;
+    var negative = false;
+    if (s[0] == '-' or s[0] == '+') {
+        negative = s[0] == '-';
+        s = s[1..];
     }
-    return std.fmt.parseInt(i64, tok, 10) catch null;
+    if (s.len == 0 or s.len > 18) return null;
+    var value: u64 = undefined;
+    if (s.len > 2 and s[0] == '0' and s[1] == 'x') {
+        value = std.fmt.parseInt(u64, s[2..], 16) catch return null;
+    } else if (s.len > 2 and s[0] == '0' and s[1] == 'b') {
+        value = std.fmt.parseInt(u64, s[2..], 2) catch return null;
+    } else if (s.len > 2 and s[0] == '0' and s[1] == 'o') {
+        value = std.fmt.parseInt(u64, s[2..], 8) catch return null;
+    } else {
+        for (s) |c| {
+            if (!std.ascii.isDigit(c)) return null;
+        }
+        value = std.fmt.parseInt(u64, s, 10) catch return null;
+    }
+    if (value > std.math.maxInt(i64)) return null;
+    const signed: i64 = @intCast(value);
+    return if (negative) -signed else signed;
 }
 
 /// Convert an integer to another base, e.g. "convert 255 to hex", "0xff to decimal".
 fn baseAnswer(allocator: std.mem.Allocator, text: []const u8) !?[]const u8 {
     const target = findTargetBase(text) orelse return null;
     const prefix = text[0..target.pos];
-    var it = std.mem.tokenizeAny(u8, prefix, " \t\r\n.,!?;:'\"()[]{}<>|=+-*/");
+    var it = std.mem.tokenizeAny(u8, prefix, " \t\r\n.,!?;:'\"()[]{}<>|=*/");
     var src_tok: []const u8 = "";
     var value: ?i64 = null;
     while (it.next()) |tok| {
@@ -573,13 +626,14 @@ fn baseAnswer(allocator: std.mem.Allocator, text: []const u8) !?[]const u8 {
         }
     }
     const v = value orelse return null;
-    if (v < 0) return null;
-    const uv: u64 = @intCast(v);
+    const negative = v < 0;
+    const mag: u64 = @intCast(if (negative) -v else v);
+    const sign: []const u8 = if (negative) "-" else "";
     const formatted = switch (target.base) {
-        16 => try std.fmt.allocPrint(allocator, "0x{X}", .{uv}),
-        2 => try std.fmt.allocPrint(allocator, "0b{b}", .{uv}),
-        8 => try std.fmt.allocPrint(allocator, "0o{o}", .{uv}),
-        else => try std.fmt.allocPrint(allocator, "{d}", .{uv}),
+        16 => try std.fmt.allocPrint(allocator, "{s}0x{X}", .{ sign, mag }),
+        2 => try std.fmt.allocPrint(allocator, "{s}0b{b}", .{ sign, mag }),
+        8 => try std.fmt.allocPrint(allocator, "{s}0o{o}", .{ sign, mag }),
+        else => try std.fmt.allocPrint(allocator, "{s}{d}", .{ sign, mag }),
     };
     defer allocator.free(formatted);
     return try std.fmt.allocPrint(allocator, "{s} = {s} ({s})", .{ src_tok, formatted, target.name });
@@ -588,15 +642,15 @@ fn baseAnswer(allocator: std.mem.Allocator, text: []const u8) !?[]const u8 {
 fn firstIntIn(text: []const u8) ?i64 {
     var i: usize = 0;
     while (i < text.len) {
-        if (std.ascii.isDigit(text[i]) and (i == 0 or !std.ascii.isAlphabetic(text[i - 1]))) {
-            var j = i;
-            while (j < text.len and std.ascii.isDigit(text[j])) j += 1;
-            if (j < text.len and text[j] == '.') {
-                i = j + 1;
-                continue;
+        if (canStartNumber(text, i)) {
+            if (parseNumberAt(text, i)) |num| {
+                if (std.mem.indexOfScalar(u8, text[num.start..num.end], '.') != null) {
+                    i = num.end;
+                    continue;
+                }
+                if (num.end - num.start > 16) return null;
+                return std.fmt.parseInt(i64, text[num.start..num.end], 10) catch null;
             }
-            if (j - i > 15) return null;
-            return std.fmt.parseInt(i64, text[i..j], 10) catch null;
         }
         i += 1;
     }
@@ -626,6 +680,7 @@ fn primeAnswer(allocator: std.mem.Allocator, text: []const u8) !?[]const u8 {
         if (num < 2 or num > 1_000_000_000_000) return null;
         var n = num;
         var buf: std.Io.Writer.Allocating = .init(allocator);
+        defer buf.deinit();
         const w = &buf.writer;
         var first = true;
         var d: i64 = 2;
@@ -1033,6 +1088,9 @@ test "unit conversion skills" {
         .{ .q = "convert 100 c to f", .want = "100 °C = 212 °F" },
         .{ .q = "32 f to c", .want = "32 °F = 0 °C" },
         .{ .q = "0 c to k", .want = "0 °C = 273.15 K" },
+        .{ .q = "-40 °C to °F", .want = "-40 °C = -40 °F" },
+        .{ .q = "100°C to °F", .want = "100 °C = 212 °F" },
+        .{ .q = "0°c to k", .want = "0 °C = 273.15 K" },
         .{ .q = "5 km to miles", .want = "5 km = 3.106856 mi" },
         .{ .q = "12 in to cm", .want = "12 in = 30.48 cm" },
         .{ .q = "2 kg to lb", .want = "2 kg = 4.409245 lb" },
@@ -1067,6 +1125,16 @@ test "percentage skills" {
         defer alloc.free(a);
         try std.testing.expectEqualStrings("50 is 25% of 200", a);
     }
+    {
+        const a = (try answer(alloc, std.testing.io, "what is -15% of 200")).?;
+        defer alloc.free(a);
+        try std.testing.expectEqualStrings("-15% of 200 = -30", a);
+    }
+    {
+        const a = (try answer(alloc, std.testing.io, "15% of -200")).?;
+        defer alloc.free(a);
+        try std.testing.expectEqualStrings("15% of -200 = -30", a);
+    }
 }
 
 test "number base, prime, and square root skills" {
@@ -1090,6 +1158,11 @@ test "number base, prime, and square root skills" {
         const a = (try answer(alloc, std.testing.io, "15 to octal")).?;
         defer alloc.free(a);
         try std.testing.expectEqualStrings("15 = 0o17 (octal)", a);
+    }
+    {
+        const a = (try answer(alloc, std.testing.io, "convert -255 to hex")).?;
+        defer alloc.free(a);
+        try std.testing.expectEqualStrings("-255 = -0xFF (hexadecimal)", a);
     }
     {
         const a = (try answer(alloc, std.testing.io, "is 97 prime")).?;

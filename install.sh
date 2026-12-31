@@ -113,7 +113,7 @@ if [ -f "$INSTALL_DIR/gx_ai-local.model" ]; then
   ok "Installed model to $MODEL_DIR/gx_ai-local.model"
 else
   info "Training default model"
-  "$INSTALL_DIR/$APP_NAME" train --out "$MODEL_DIR/gx_ai-local.model"
+  "$INSTALL_DIR/$APP_NAME" train-qa --out "$MODEL_DIR/gx_ai-local.model"
   ok "Saved model to $MODEL_DIR/gx_ai-local.model"
 fi
 
@@ -137,5 +137,5 @@ if [ -n "$SHELL_PROFILE" ]; then
 fi
 
 printf "\n%b\n" "${GREEN}${BOLD}gx_ai is ready.${RESET}"
-printf "%b\n" "Run: ${BOLD}gx_ai serve --model $MODEL_DIR/gx_ai-local.model --port 8080${RESET}"
+printf "%b\n" "Run: ${BOLD}gx_ai serve --qa-model $MODEL_DIR/gx_ai-local.model --port 8080${RESET}"
 printf "%b\n" "${DIM}Open a new terminal if PATH was just updated.${RESET}"

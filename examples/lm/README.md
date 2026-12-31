@@ -2,7 +2,7 @@
 
 This folder shows how to train the small scratch transformer LM in `gx_ai`.
 
-`gx_ai lm` is a zero-dependency Zig language model trainer/runtime with BPE tokenization, checkpoints, validation loss, and CPU-friendly dense kernels.
+`gx_ai train-lm` is a zero-dependency Zig language model trainer/runtime with BPE tokenization, checkpoints, validation loss, and CPU-friendly dense kernels.
 
 ## Files
 
@@ -19,7 +19,7 @@ zig build -Doptimize=ReleaseFast
 Train a tiny demo model:
 
 ```sh
-./zig-out/bin/gx_ai lm \
+./zig-out/bin/gx_ai train-lm \
   --corpus examples/lm/sample_corpus.txt \
   --val examples/lm/sample_corpus.txt \
   --float \
@@ -48,13 +48,13 @@ What to look for:
 Load the checkpoint and generate text:
 
 ```sh
-./zig-out/bin/gx_ai lm --load /tmp/gx_lm_demo.model --gen 64
+./zig-out/bin/gx_ai train-lm --load /tmp/gx_lm_demo.model --gen 64
 ```
 
 Resume training from the same checkpoint:
 
 ```sh
-./zig-out/bin/gx_ai lm \
+./zig-out/bin/gx_ai train-lm \
   --load /tmp/gx_lm_demo.model \
   --corpus examples/lm/sample_corpus.txt \
   --val examples/lm/sample_corpus.txt \
@@ -67,7 +67,7 @@ Resume training from the same checkpoint:
 For a real model, use a larger text corpus (for example Wikipedia/plain-text shards) and a held-out validation file:
 
 ```sh
-./zig-out/bin/gx_ai lm \
+./zig-out/bin/gx_ai train-lm \
   --corpus gx_models/data/wiki_chunks \
   --val gx_models/data/wiki_val/heldout.txt \
   --float \

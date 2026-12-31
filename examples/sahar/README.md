@@ -19,7 +19,7 @@ zig build -Doptimize=ReleaseFast
 Train the model:
 
 ```sh
-./zig-out/bin/gx_ai train --data examples/sahar/sahar.json --out asset/sahar.model
+./zig-out/bin/gx_ai train-qa --data examples/sahar/sahar.json --out asset/sahar.model
 ```
 
 This reads the JSON facts and writes `asset/sahar.model`.
@@ -29,7 +29,7 @@ This reads the JSON facts and writes `asset/sahar.model`.
 Start the local server with the trained model:
 
 ```sh
-./zig-out/bin/gx_ai serve --host 127.0.0.1 --port 8080 --model asset/sahar.model
+./zig-out/bin/gx_ai serve --host 127.0.0.1 --port 8080 --qa-model asset/sahar.model
 ```
 
 Then open the web UI:

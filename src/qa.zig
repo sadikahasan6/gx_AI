@@ -1,4 +1,4 @@
-//! Local question-answer model used by the `gx_ai train` and `gx_ai serve` commands.
+//! Local question-answer model used by the `gx_ai train-qa` and `gx_ai serve` commands.
 //!
 //! The model learns which hand-written fact answers which question with plain
 //! gradient descent written in Zig.
@@ -22,6 +22,10 @@ pub const min_confidence: f64 = 0.25;
 const save_tag = "gx_ai-qa-v1";
 const save_header_len = 20;
 const max_model_file_bytes = 1024 * 1024 * 1024;
+/// Largest QA class count accepted by loaders and Model.init.
+/// Each class holds `feature_count` f64 weights, so an unchecked header
+/// class count can force very large allocations from a small file.
+pub const max_class_count: usize = 4096;
 
 pub const Model = struct {
     class_count: usize,
@@ -29,7 +33,9 @@ pub const Model = struct {
     bias: []f64,
 
     pub fn init(allocator: std.mem.Allocator, class_count: usize) !Model {
+        if (class_count > max_class_count) return error.ModelTooLarge;
         const weights = try allocator.alloc([feature_count]f64, class_count);
+        errdefer allocator.free(weights);
         for (weights) |*row| @memset(row, 0.0);
         const bias = try allocator.alloc(f64, class_count);
         @memset(bias, 0.0);
@@ -396,7 +402,8 @@ pub fn loadBundleFromBytes(allocator: std.mem.Allocator, data: []const u8) !Mode
 
     const class_count: usize = std.mem.readInt(u32, data[12..16], .little);
     const stored_features = std.mem.readInt(u32, data[16..20], .little);
-    if (stored_features != feature_count or class_count == 0) return error.InvalidFile;
+    if (stored_features != feature_count or class_count == 0 or class_count > max_class_count)
+        return error.InvalidFile;
 
     var offset: usize = save_header_len;
 
@@ -569,13 +576,18 @@ pub fn mergeBundles(allocator: std.mem.Allocator, io: std.Io, inputs: []const []
     }
     if (merged_facts.items.len == 0) return error.NoFacts;
 
+    const merged_weights = try rows.toOwnedSlice(allocator);
+    const merged_bias = biases.toOwnedSlice(allocator) catch |err| {
+        allocator.free(merged_weights);
+        return err;
+    };
+    defer allocator.free(merged_weights);
+    defer allocator.free(merged_bias);
     const merged = Model{
         .class_count = merged_facts.items.len,
-        .weights = try rows.toOwnedSlice(allocator),
-        .bias = try biases.toOwnedSlice(allocator),
+        .weights = merged_weights,
+        .bias = merged_bias,
     };
-    defer allocator.free(merged.weights);
-    defer allocator.free(merged.bias);
 
     if (estimatedBundleBytes(&merged, merged_facts.items) > max_model_file_bytes) {
         std.debug.print("Warning: merged model is larger than 1 GB. `gx_ai serve` cannot load files over 1 GB.\n", .{});
@@ -664,6 +676,7 @@ pub fn runMergeCmd(init: std.process.Init, allocator: std.mem.Allocator, args: [
 }
 
 fn readWeightsFrom(allocator: std.mem.Allocator, data: []const u8, class_count: usize, has_facts: bool, weights_f64: bool) !Model {
+    if (class_count == 0 or class_count > max_class_count) return error.InvalidFile;
     const value_count = std.math.mul(usize, class_count, feature_count + 1) catch return error.InvalidFile;
     const scalar_size: usize = if (weights_f64) @sizeOf(f64) else @sizeOf(f32);
     const value_bytes = std.math.mul(usize, value_count, scalar_size) catch return error.InvalidFile;
@@ -688,7 +701,8 @@ fn readFrom(allocator: std.mem.Allocator, data: []const u8) !Model {
     if (!std.mem.eql(u8, data[0..save_tag.len], save_tag)) return error.InvalidFile;
     const class_count: usize = std.mem.readInt(u32, data[12..16], .little);
     const stored_features = std.mem.readInt(u32, data[16..20], .little);
-    if (stored_features != feature_count or class_count == 0) return error.InvalidFile;
+    if (stored_features != feature_count or class_count == 0 or class_count > max_class_count)
+        return error.InvalidFile;
     return readWeightsFrom(allocator, data, class_count, false, true);
 }
 
@@ -706,6 +720,7 @@ pub fn runArgs(init: std.process.Init, allocator: std.mem.Allocator, args: []con
 
     var show_training = false;
     var question: std.ArrayList(u8) = .empty;
+    defer question.deinit(allocator);
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--train")) {
             show_training = true;
@@ -716,6 +731,10 @@ pub fn runArgs(init: std.process.Init, allocator: std.mem.Allocator, args: []con
     }
 
     var model = try Model.init(allocator, facts.len);
+    defer {
+        allocator.free(model.weights);
+        allocator.free(model.bias);
+    }
     try model.train(allocator, facts);
 
     const stdout = std.Io.File.stdout();
@@ -1334,4 +1353,16 @@ test "qa merge combines model chunks and skips duplicate questions" {
     try std.testing.expectEqualStrings("About 300,000 kilometers per second.", merged.facts[hits_light[0].class].a);
 
     try std.testing.expectError(error.NoInput, mergeBundles(allocator, io, &.{}, path_out));
+}
+
+test "qa loader and model cap class_count" {
+    const allocator = std.testing.allocator;
+    var header: [save_header_len]u8 = @splat(0);
+    @memcpy(header[0..11], "gx_ai-qa-v5");
+    std.mem.writeInt(u32, header[12..16], @intCast(max_class_count + 1), .little);
+    std.mem.writeInt(u32, header[16..20], @intCast(feature_count), .little);
+    try std.testing.expectError(error.InvalidFile, loadBundleFromBytes(allocator, &header));
+    @memcpy(header[0..save_tag.len], save_tag);
+    try std.testing.expectError(error.InvalidFile, readFrom(allocator, &header));
+    try std.testing.expectError(error.ModelTooLarge, Model.init(allocator, max_class_count + 1));
 }

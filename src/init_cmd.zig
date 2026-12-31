@@ -120,6 +120,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\- `GX_MODEL_NAME` — name shown in the UI and API
         \\- `GX_DATA_DIR` — data file or folder
         \\- `GX_LM_MODEL`, `GX_LM_TOK` — optional LM model and tokenizer for hybrid mode
+        \\- `GX_LM_OCTAL`, `GX_LM_FLOAT`, `GX_LM_TRINARY`, `GX_LM_MIXED`, `GX_TRINARY_TEXT` — optional LM precision and Trit Text modes
         \\- `GX_DOCS_DIR` — doc memory folder with `.txt`/`.md` files for grounded answers (default `docs`)
         \\- `GX_HISTORY_PATH` — chat history file (default `history/chat.json`)
         \\- `GX_TOP_K` — facts used per answer (default `3`)
@@ -151,9 +152,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\  - `--host <ip>` `--port <n>`
         \\  - `--qa-model <path>` trained QA/combined model
         \\  - `--data <dir>` training data dir
+        \\  - `--docs <dir>` doc memory dir
         \\  - `--lm-model <path>` optional LM model
         \\  - `--lm-tok <path>` optional BPE tokenizer
-        \\  - `--lm-octal` / `--lm-float` / `--lm-trinary` / `--lm-mixed`
+        \\  - `--lm-octal` / `--lm-float` / `--lm-trinary` / `--lm-mixed` / `--trinary-text`
         \\  - `--history <path>` chat history
         \\- `gx_ai train-lm [options]` — train/run transformer LM
         \\  - `--corpus <path>` training text (`.txt/.md` file or dir)
@@ -170,8 +172,11 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\  - `--threads <n>` CPU threads (`0` = auto)
         \\  - `--eval-every <n>` validation loss interval
         \\  - `--save-every <n>` checkpoint interval
-        \\  - `--save <path>` / `--load <path>` model save/load
+        \\  - `--save <path>` / `--load <path>` / `--tok <path>` model and tokenizer save/load
         \\  - `--prompt <text>` / `--gen <n>` / `--temp <x>` generation
+        \\  - `--no-kv-cache` disable persistent KV cache during generation
+        \\  - `--grad-clip <x>` gradient clipping norm
+        \\  - `--compact` / `--mixed-compact` inference-only or packed mixed save
         \\  - `--bpe` / `--byte` tokenizer mode
         \\  - `--octal-train` / `--trinary-train` / `--binary-train` / `--mixed-train` / `--float`
         \\- `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model>`

@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
-    // `zig build serve -- --host 127.0.0.1 --port 8080 --model asset/gx_ai-local.model`
+    // `zig build serve -- --host 127.0.0.1 --port 8080 --qa-model asset/gx_ai-local.model`
     const serve_step = b.step("serve", "Run local web server (CLI + web)");
     const serve_cmd = b.addRunArtifact(exe);
     serve_cmd.step.dependOn(b.getInstallStep());
@@ -47,7 +47,7 @@ pub fn build(b: *std.Build) void {
     const train_step = b.step("train", "Train the local QA model and save it as a separate .model file");
     const train_cmd = b.addRunArtifact(exe);
     train_cmd.step.dependOn(b.getInstallStep());
-    train_cmd.addArg("train");
+    train_cmd.addArg("train-qa");
     train_cmd.addPassthruArgs();
     train_step.dependOn(&train_cmd.step);
 
