@@ -38,7 +38,7 @@ If `--qa-model` is not given, `serve` tries `asset/gx_ai-local.model` by default
 - `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model> [--log <path>]` — merge QA, LM, and optional BPE tokenizer into one bundle
 - `gx_ai qa-merge --out <merged.model> [--log <path>] <chunk1.model> <chunk2.model> ...` — merge QA model chunks into one QA model (facts and classifier rows are combined; duplicate questions are kept once)
 - `gx_ai eval [--qa-model PATH] [--set PATH] [--verbose] [--json] [--min-qa PCT] [--min-fallback PCT] [--log <path>]` — run the golden QA eval set (`eval/golden.json` by default) and report QA accuracy, safe-fallback rate, and regressions. Default model: `asset/gx_ai-local.model`. `--min-qa` / `--min-fallback` make the command exit with code 1 when a rate is below the given percent.
-- All commands that log to the terminal prefix each line with the UTC date and time (`YYYY-MM-DD HH:MM:SS`). Add `--log <path>` to write the same lines to a file.
+- All commands that log to the terminal prefix each line with the UTC date and time (`YYYY-MM-DD HH:MM:SS`). `--log <path>` appends the same lines to a file; it rotates at 10 MB and keeps one backup at `<path>.1` (for example `gx.log.1`).
 - `gx_ai version` / `gx_ai upgrade` — print version (from `build.zig.zon`) or upgrade
 
 ### LM flags (quick reference)
@@ -55,7 +55,7 @@ If `--qa-model` is not given, `serve` tries `asset/gx_ai-local.model` by default
 - `--eval-every <n>` — print validation loss every N steps (needs `--val`)
 - `--save-every <n>` — checkpoint every N steps
 - `--save <path>` / `--load <path>` — save or resume model (`--out`, `-o`, and `--bundle` are aliases for `--save`)
-- `--log <path>` — write terminal log lines to this file
+- `--log <path>` — append terminal log lines to this file (rotates at 10 MB, keeps one `.1` backup)
 - `--lr <x>` — learning rate (default `0.003`)
 - `--grad-clip <x>` — gradient clipping norm (`0` disables)
 - `--tok <path>` — save/load a separate BPE tokenizer file

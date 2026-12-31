@@ -19,6 +19,7 @@
 //!   zig build train -- --out gx_ai-local.model
 
 const std = @import("std");
+const builtin = @import("builtin");
 const log = @import("log.zig");
 const qa = @import("qa.zig");
 const ByteTokenizer = @import("tokenizer.zig").ByteTokenizer;
@@ -226,6 +227,54 @@ threadlocal var request_logged: bool = false;
 threadlocal var request_method: std.http.Method = .GET;
 threadlocal var request_path_buf: [2048]u8 = undefined;
 threadlocal var request_path_len: usize = 0;
+
+var stop_requested = std.atomic.Value(bool).init(false);
+var signal_listener_handle = std.atomic.Value(usize).init(0);
+var listener_closed_by_signal = std.atomic.Value(bool).init(false);
+
+fn posixStopSignalHandler(_: std.posix.SIG) callconv(.c) void {
+    stop_requested.store(true, .release);
+    const raw = signal_listener_handle.load(.acquire);
+    if (raw == 0) return;
+    const fd: std.posix.fd_t = @intCast(raw);
+    _ = std.posix.system.shutdown(fd, std.posix.SHUT.RDWR);
+}
+
+fn windowsConsoleCtrlHandler(event: u32) callconv(.winapi) std.os.windows.BOOL {
+    // Ctrl+C, Ctrl+Break, close, logoff, and shutdown events.
+    if (event <= 2 or event == 5 or event == 6) {
+        stop_requested.store(true, .release);
+        const raw = signal_listener_handle.load(.acquire);
+        if (raw != 0) {
+            listener_closed_by_signal.store(true, .release);
+            std.os.windows.CloseHandle(@ptrFromInt(raw));
+        }
+        return std.os.windows.BOOL.TRUE;
+    }
+    return std.os.windows.BOOL.FALSE;
+}
+
+extern "kernel32" fn SetConsoleCtrlHandler(
+    handler: ?*const fn (u32) callconv(.winapi) std.os.windows.BOOL,
+    add: std.os.windows.BOOL,
+) callconv(.winapi) std.os.windows.BOOL;
+
+fn installStopHandlers(listener: *std.Io.net.Server) void {
+    if (builtin.os.tag == .windows) {
+        signal_listener_handle.store(@intFromPtr(listener.socket.handle), .release);
+        _ = SetConsoleCtrlHandler(&windowsConsoleCtrlHandler, std.os.windows.BOOL.TRUE);
+    } else {
+        const fd: std.posix.fd_t = listener.socket.handle;
+        signal_listener_handle.store(@intCast(fd), .release);
+        const act: std.posix.Sigaction = .{
+            .handler = .{ .handler = posixStopSignalHandler },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.INT, &act, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+    }
+}
 
 fn clamp01(value: f64) f64 {
     return @min(@max(value, 0.0), 1.0);
@@ -648,7 +697,9 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         return err;
     };
     var listener = try address.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
+    var listener_owned = true;
+    defer if (listener_owned) listener.deinit(io);
+    installStopHandlers(&listener);
 
     log.print("gx_ai server listening on http://{s}:{d}\n", .{ host, port });
     log.print("Endpoints: GET /, GET /health, GET /v1/models, GET /v1/history, GET /v1/sessions, POST /v1/chat/completions\n", .{});
@@ -660,8 +711,9 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         log.print("Warning: idle connection reaper did not start.\n", .{});
     }
 
-    while (true) {
+    while (!stop_requested.load(.acquire)) {
         const stream = listener.accept(io) catch |err| {
+            if (stop_requested.load(.acquire)) break;
             log.print("Accept failed: {s}\n", .{@errorName(err)});
             continue;
         };
@@ -680,6 +732,31 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             continue;
         };
         thread.detach();
+    }
+    log.print("Shutting down server.\n", .{});
+    if (!listener_closed_by_signal.load(.acquire)) listener.deinit(io);
+    listener_owned = false;
+
+    // Give active requests time to finish, then close leftover idle connections.
+    var waited: usize = 0;
+    while (active_connections.load(.acquire) > 0 and waited < 50) : (waited += 1) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+    }
+    if (active_connections.load(.acquire) > 0) {
+        shutdownActiveConnections(io);
+        waited = 0;
+        while (active_connections.load(.acquire) > 0 and waited < 50) : (waited += 1) {
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch break;
+        }
+    }
+    log.print("Server stopped.\n", .{});
+}
+
+fn shutdownActiveConnections(io: std.Io) void {
+    connection_mutex.lock(io) catch return;
+    defer connection_mutex.unlock(io);
+    for (&connection_slots) |*slot| {
+        if (slot.*) |*entry| entry.stream.shutdown(io, .both) catch {};
     }
 }
 

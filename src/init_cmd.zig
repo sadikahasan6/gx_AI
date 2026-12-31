@@ -151,7 +151,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\- `gx_ai train-qa --data <file-or-dir> --out <model.model> [--log <path>]` — train QA model (`.json/.jsonl/.txt/.csv`)
         \\- `gx_ai serve [options]` — start local HTTP server + web UI
         \\  - `--host <ip>` `--port <n>`
-        \\  - `--log <path>` write terminal log lines to a file (terminal log includes UTC date and time)
+        \\  - `--log <path>` append terminal log lines to a file (UTC date and time; rotates at 10 MB, keeps one `.1` backup)
         \\  - `--qa-model <path>` trained QA/combined model
         \\  - `--data <dir>` training data dir
         \\  - `--docs <dir>` doc memory dir
@@ -175,7 +175,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\  - `--eval-every <n>` validation loss interval
         \\  - `--save-every <n>` checkpoint interval
         \\  - `--save <path>` / `--load <path>` / `--tok <path>` model and tokenizer save/load
-        \\  - `--log <path>` write terminal log lines to a file
+        \\  - `--log <path>` append terminal log lines to a file (rotates at 10 MB, keeps one `.1` backup)
         \\  - `--prompt <text>` / `--gen <n>` / `--temp <x>` generation
         \\  - `--no-kv-cache` disable persistent KV cache during generation
         \\  - `--grad-clip <x>` gradient clipping norm
