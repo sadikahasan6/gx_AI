@@ -5,6 +5,7 @@
 //! compared with later runs. This command is not part of `zig build test`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const log = @import("log.zig");
 const qa = @import("qa.zig");
 const gx_bundle = @import("gx_bundle.zig");
@@ -24,6 +25,7 @@ const Metrics = struct {
 
 const BenchmarkResult = struct {
     metrics: Metrics,
+    runs: usize,
     qa_cases: usize,
     lm_tokens: usize,
     serve_requests: usize,
@@ -52,9 +54,11 @@ const bench_usage =
     \\  --lm-model <path>       Optional LM bundle/model (default: small built-in LM)
     \\  --lm-tokens <n>         New tokens to generate (default: 32)
     \\  --serve-requests <n>    Measured serve requests (default: 8)
+    \\  --runs <n>              Measurement runs per metric; median is reported (default: 5)
     \\  --baseline <path>       Saved baseline JSON (default: bench/baseline.json)
     \\  --save-baseline         Save current results to the baseline file
     \\  --max-regression <pct>  Allowed slowdown or speed drop in percent (default: 25)
+    \\  --json                  Print machine-readable JSON result
     \\  --log <path>            Append terminal log lines to this file
     \\  --help, -h              Show this help
     \\
@@ -244,13 +248,23 @@ fn saveBaseline(allocator: std.mem.Allocator, io: std.Io, path: []const u8, m: M
     if (std.fs.path.dirname(path)) |dir| {
         std.Io.Dir.cwd().createDirPath(io, dir) catch {};
     }
+    const commit = gitCommit(allocator, io);
+    defer if (commit) |c| allocator.free(c);
+    const platform = platformString(allocator) catch null;
+    defer if (platform) |p| allocator.free(p);
+    const commit_str = commit orelse "unknown";
+    const platform_str = platform orelse "unknown";
+
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     const w = &out.writer;
     try w.writeAll("{\n");
     try w.print("  \"qa_latency_ms\": {d:.6},\n", .{m.qa_latency_ms});
     try w.print("  \"lm_tokens_per_second\": {d:.3},\n", .{m.lm_tokens_per_second});
-    try w.print("  \"serve_latency_ms\": {d:.6}\n", .{m.serve_latency_ms});
+    try w.print("  \"serve_latency_ms\": {d:.6},\n", .{m.serve_latency_ms});
+    try w.print("  \"commit\": \"{s}\",\n", .{commit_str});
+    try w.print("  \"platform\": \"{s}\",\n", .{platform_str});
+    try w.print("  \"build_mode\": \"{s}\"\n", .{@tagName(builtin.mode)});
     try w.writeAll("}\n");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
 }
@@ -285,13 +299,47 @@ fn checkMetric(label: []const u8, unit: []const u8, current: f64, baseline: f64,
     };
 }
 
+fn printJsonResult(allocator: std.mem.Allocator, io: std.Io, result: *const BenchmarkResult, checks: ?[3]MetricCheck) !void {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    const commit = gitCommit(allocator, io);
+    defer if (commit) |c| allocator.free(c);
+    const platform = platformString(allocator) catch null;
+    defer if (platform) |p| allocator.free(p);
+    try w.writeAll("{\n");
+    try w.print("  \"qa_latency_ms\": {d:.6},\n", .{result.metrics.qa_latency_ms});
+    try w.print("  \"lm_tokens_per_second\": {d:.3},\n", .{result.metrics.lm_tokens_per_second});
+    try w.print("  \"serve_latency_ms\": {d:.6},\n", .{result.metrics.serve_latency_ms});
+    try w.print("  \"runs\": {d},\n", .{result.runs});
+    try w.print("  \"qa_cases\": {d},\n", .{result.qa_cases});
+    try w.print("  \"lm_tokens\": {d},\n", .{result.lm_tokens});
+    try w.print("  \"serve_requests\": {d},\n", .{result.serve_requests});
+    try w.print("  \"commit\": \"{s}\",\n", .{commit orelse "unknown"});
+    try w.print("  \"platform\": \"{s}\",\n", .{platform orelse "unknown"});
+    try w.print("  \"build_mode\": \"{s}\"", .{@tagName(builtin.mode)});
+    if (checks) |c| {
+        try w.writeAll(",\n  \"regressions\": [\n");
+        for (c, 0..) |m, idx| {
+            try w.print("    {{\"label\":\"{s}\",\"delta_pct\":{d:.3},\"regressed\":{s}}}{s}\n", .{
+                m.label, m.delta_pct, if (m.regressed) "true" else "false", if (idx + 1 < c.len) "," else "",
+            });
+        }
+        try w.writeAll("  ]\n");
+    } else {
+        try w.writeAll("\n");
+    }
+    try w.writeAll("}\n");
+    try std.Io.File.stdout().writeStreamingAll(io, out.written());
+}
+
 fn printReport(allocator: std.mem.Allocator, io: std.Io, result: *const BenchmarkResult, checks: ?[3]MetricCheck) !void {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     const w = &out.writer;
     try w.writeAll("gx_ai benchmark\n");
-    try w.print("QA cases: {d}   LM tokens: {d}   Serve requests: {d}\n\n", .{
-        result.qa_cases, result.lm_tokens, result.serve_requests,
+    try w.print("Runs: {d} (median)   QA cases: {d}   LM tokens: {d}   Serve requests: {d}\n\n", .{
+        result.runs, result.qa_cases, result.lm_tokens, result.serve_requests,
     });
     if (checks) |c| {
         for (c) |m| {
@@ -309,6 +357,44 @@ fn printReport(allocator: std.mem.Allocator, io: std.Io, result: *const Benchmar
     try std.Io.File.stdout().writeStreamingAll(io, out.written());
 }
 
+fn median(values: []f64) f64 {
+    if (values.len == 0) return 0.0;
+    std.mem.sort(f64, values, {}, struct {
+        fn less(_: void, a: f64, b: f64) bool {
+            return a < b;
+        }
+    }.less);
+    const mid = values.len / 2;
+    if (values.len % 2 == 1) return values[mid];
+    return (values[mid - 1] + values[mid]) / 2.0;
+}
+
+fn gitCommit(allocator: std.mem.Allocator, io: std.Io) ?[]u8 {
+    const result = std.process.run(allocator, io, .{ .argv = &.{ "git", "rev-parse", "HEAD" } }) catch return null;
+    defer allocator.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code != 0) {
+            allocator.free(result.stdout);
+            return null;
+        },
+        else => {
+            allocator.free(result.stdout);
+            return null;
+        },
+    }
+    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
+    const out = allocator.dupe(u8, trimmed) catch {
+        allocator.free(result.stdout);
+        return null;
+    };
+    allocator.free(result.stdout);
+    return out;
+}
+
+fn platformString(allocator: std.mem.Allocator) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}-{s}", .{ @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) });
+}
+
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
     const io = init.io;
     var qa_model_path: []const u8 = server.default_model_path;
@@ -316,9 +402,11 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var lm_model_path: ?[]const u8 = null;
     var lm_tokens: usize = 32;
     var serve_requests: usize = 8;
+    var runs: usize = 5;
     var baseline_path: []const u8 = "bench/baseline.json";
     var save_baseline = false;
     var max_regression: f64 = 25.0;
+    var json_output = false;
     var log_path: ?[]const u8 = null;
 
     var i: usize = 0;
@@ -340,12 +428,16 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             lm_tokens = try parsePositiveUsize(try nextValue(args, &i, inline_val, flag), flag);
         } else if (std.mem.eql(u8, flag, "--serve-requests")) {
             serve_requests = try parsePositiveUsize(try nextValue(args, &i, inline_val, flag), flag);
+        } else if (std.mem.eql(u8, flag, "--runs")) {
+            runs = try parsePositiveUsize(try nextValue(args, &i, inline_val, flag), flag);
         } else if (std.mem.eql(u8, flag, "--baseline")) {
             baseline_path = try nextValue(args, &i, inline_val, flag);
         } else if (std.mem.eql(u8, flag, "--save-baseline")) {
             save_baseline = true;
         } else if (std.mem.eql(u8, flag, "--max-regression")) {
             max_regression = try parseNonNegativeFloat(try nextValue(args, &i, inline_val, flag), flag);
+        } else if (std.mem.eql(u8, flag, "--json")) {
+            json_output = true;
         } else if (std.mem.eql(u8, flag, "--log")) {
             log_path = try nextValue(args, &i, inline_val, flag);
         } else {
@@ -371,35 +463,60 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         return error.InvalidArgument;
     }
 
-    const qa_bench = try benchmarkQa(allocator, io, qa_model_path, cases);
-    const lm_bench = try benchmarkLm(allocator, io, lm_model_path, lm_tokens);
-
     const questions = try allocator.alloc([]const u8, cases.len);
     defer allocator.free(questions);
     for (cases, 0..) |c, idx| questions[idx] = c.question;
 
-    // One warm-up request, then the measured requests. The questions rotate so
-    // repeated runs do not just hit the server answer cache.
-    const serve_bench = try server.benchmarkServeLatency(
-        allocator,
-        io,
-        qa_model_path,
-        null,
-        questions,
-        1,
-        serve_requests,
-    );
-    const serve_latency_ms = (@as(f64, @floatFromInt(serve_bench.latency_ns_total)) / @as(f64, @floatFromInt(serve_bench.requests))) / 1_000_000.0;
+    const qa_samples = try allocator.alloc(f64, runs);
+    defer allocator.free(qa_samples);
+    const lm_samples = try allocator.alloc(f64, runs);
+    defer allocator.free(lm_samples);
+    const serve_samples = try allocator.alloc(f64, runs);
+    defer allocator.free(serve_samples);
+
+    var qa_cases: usize = cases.len;
+    var lm_tokens_measured: usize = 0;
+    var serve_requests_measured: usize = serve_requests;
+
+    var r: usize = 0;
+    while (r < runs) : (r += 1) {
+        const qa_bench = try benchmarkQa(allocator, io, qa_model_path, cases);
+        qa_samples[r] = qa_bench.latency_ms;
+        qa_cases = qa_bench.cases;
+
+        const lm_bench = try benchmarkLm(allocator, io, lm_model_path, lm_tokens);
+        lm_samples[r] = lm_bench.tokens_per_second;
+        lm_tokens_measured = lm_bench.tokens;
+
+        // One warm-up request, then the measured requests. The questions rotate
+        // so repeated runs do not just hit the server answer cache.
+        const serve_bench = try server.benchmarkServeLatency(
+            allocator,
+            io,
+            qa_model_path,
+            null,
+            questions,
+            1,
+            serve_requests,
+        );
+        serve_samples[r] = (@as(f64, @floatFromInt(serve_bench.latency_ns_total)) / @as(f64, @floatFromInt(serve_bench.requests))) / 1_000_000.0;
+        serve_requests_measured = serve_bench.requests;
+    }
+
+    const qa_median = median(qa_samples);
+    const lm_median = median(lm_samples);
+    const serve_median = median(serve_samples);
 
     const result = BenchmarkResult{
         .metrics = .{
-            .qa_latency_ms = qa_bench.latency_ms,
-            .lm_tokens_per_second = lm_bench.tokens_per_second,
-            .serve_latency_ms = serve_latency_ms,
+            .qa_latency_ms = qa_median,
+            .lm_tokens_per_second = lm_median,
+            .serve_latency_ms = serve_median,
         },
-        .qa_cases = qa_bench.cases,
-        .lm_tokens = lm_bench.tokens,
-        .serve_requests = serve_bench.requests,
+        .runs = runs,
+        .qa_cases = qa_cases,
+        .lm_tokens = lm_tokens_measured,
+        .serve_requests = serve_requests_measured,
     };
 
     const old_baseline = loadBaseline(allocator, io, baseline_path) catch |err| {
@@ -416,7 +533,11 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         };
     }
 
-    try printReport(allocator, io, &result, checks);
+    if (json_output) {
+        try printJsonResult(allocator, io, &result, checks);
+    } else {
+        try printReport(allocator, io, &result, checks);
+    }
     if (save_baseline) {
         try saveBaseline(allocator, io, baseline_path, result.metrics);
         try std.Io.File.stdout().writeStreamingAll(io, "Saved baseline.\n");

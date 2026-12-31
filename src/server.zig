@@ -133,6 +133,81 @@ const max_concurrent_connections: usize = 64;
 const connection_lifetime_ns: i96 = 300 * 1_000_000_000;
 const reaper_interval_ns: i96 = 500 * 1_000_000;
 var active_connections = std.atomic.Value(usize).init(0);
+
+const rate_limit_window_ns: i96 = 60 * std.time.ns_per_s;
+const rate_limit_max: u32 = 120;
+const RateEntry = struct {
+    key: u64 = 0,
+    window_start_ns: i96 = 0,
+    count: u32 = 0,
+    used: bool = false,
+};
+var rate_mutex: std.Io.Mutex = .init;
+var rate_entries: [64]RateEntry = @splat(.{});
+
+fn rateLimitKey(addr: std.Io.net.IpAddress) u64 {
+    var h: u64 = 1469598103934665603;
+    switch (addr) {
+        .ip4 => |a| {
+            h ^= 4;
+            for (a.bytes) |b| {
+                h ^= b;
+                h *%= 1099511628211;
+            }
+        },
+        .ip6 => |a| {
+            h ^= 6;
+            for (a.bytes) |b| {
+                h ^= b;
+                h *%= 1099511628211;
+            }
+        },
+    }
+    return h;
+}
+
+fn allowRequest(io: std.Io, addr: std.Io.net.IpAddress) bool {
+    if (isLoopbackAddress(addr)) return true;
+    const key = rateLimitKey(addr);
+    const now = std.Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds();
+    rate_mutex.lock(io) catch return true;
+    defer rate_mutex.unlock(io);
+
+    // Find existing or oldest/empty slot.
+    var slot: usize = 0;
+    var oldest: usize = 0;
+    var oldest_age: i96 = -1;
+    var found = false;
+    for (&rate_entries, 0..) |*e, idx| {
+        if (e.used and e.key == key) {
+            slot = idx;
+            found = true;
+            break;
+        }
+        if (!e.used) {
+            if (!found) {
+                slot = idx;
+                oldest = idx;
+                found = true;
+            }
+        } else {
+            const age = now - e.window_start_ns;
+            if (age > oldest_age) {
+                oldest_age = age;
+                oldest = idx;
+            }
+        }
+    }
+    if (!found) slot = oldest;
+    var e = &rate_entries[slot];
+    if (!e.used or e.key != key or now - e.window_start_ns >= rate_limit_window_ns) {
+        e.* = .{ .key = key, .window_start_ns = now, .count = 1, .used = true };
+        return true;
+    }
+    if (e.count >= rate_limit_max) return false;
+    e.count += 1;
+    return true;
+}
 var history_mutex: std.Io.Mutex = .init;
 var lm_mutex: std.Io.Mutex = .init;
 
@@ -297,7 +372,7 @@ fn nsToMs(ns: u64) f64 {
 }
 
 fn recordMetric(io: std.Io, path: []const u8, status: std.http.Status, elapsed_ns: i96) void {
-    const status_code: u16 = @intFromEnum(status);
+    const status_code: u16 = @backingInt(status);
     const path_idx = metricPathIndex(path);
     const status_idx = metricStatusIndex(status_code);
     const elapsed: u64 = if (elapsed_ns > 0) @intCast(@min(elapsed_ns, @as(i96, std.math.maxInt(u64)))) else 0;
@@ -319,6 +394,7 @@ fn metricsText(arena: std.mem.Allocator, io: std.Io) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     try w.print("gx_ai_requests_total {d}\n", .{snap.requests_total});
+    try w.print("gx_ai_active_connections {d}\n", .{active_connections.load(.acquire)});
     try w.print("gx_ai_request_latency_ms_total {d:.3}\n", .{nsToMs(snap.latency_ns_total)});
     for (snap.status_counts, 0..) |count, idx| {
         if (count == 0) continue;
@@ -940,6 +1016,9 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     log.print("gx_ai server listening on http://{s}:{d}\n", .{ host, port });
     log.print("Endpoints: GET /, GET /health, GET /metrics, GET /v1/models, GET /v1/history, GET /v1/sessions, POST /v1/chat/completions\n", .{});
     log.print("Press Ctrl+C to stop.\n", .{});
+    if (!isLoopbackAddress(address) and api_token == null) {
+        log.print("Warning: server is bound to {s}:{d} without GX_API_TOKEN; set GX_API_TOKEN to require auth.\n", .{ host, port });
+    }
 
     if (std.Thread.spawn(.{}, idleConnectionReaper, .{io})) |reaper| {
         reaper.detach();
@@ -953,6 +1032,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             log.print("Accept failed: {s}\n", .{@errorName(err)});
             continue;
         };
+        if (!allowRequest(io, stream.socket.address)) {
+            stream.close(io);
+            continue;
+        }
         if (active_connections.fetchAdd(1, .acq_rel) >= max_concurrent_connections) {
             _ = active_connections.fetchSub(1, .acq_rel);
             stream.close(io);
@@ -2638,7 +2721,7 @@ fn logRequest(io: std.Io, method: []const u8, path: []const u8, status: std.http
     const now_ns = std.Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds();
     const elapsed_ns: i96 = if (request_started_ns > 0 and now_ns >= request_started_ns) now_ns - request_started_ns else 0;
     const latency_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
-    log.print("{s} {s} {d} {d:.2}ms\n", .{ method, path, @intFromEnum(status), latency_ms });
+    log.print("{s} {s} {d} {d:.2}ms\n", .{ method, path, @backingInt(status), latency_ms });
     recordMetric(io, path, status, elapsed_ns);
     request_logged = true;
 }

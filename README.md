@@ -38,7 +38,8 @@ If `--qa-model` is not given, `serve` tries `asset/gx_ai-local.model` by default
 - `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model> [--log <path>]` — merge QA, LM, and optional BPE tokenizer into one bundle
 - `gx_ai qa-merge --out <merged.model> [--log <path>] <chunk1.model> <chunk2.model> ...` — merge QA model chunks into one QA model (facts and classifier rows are combined; duplicate questions are kept once)
 - `gx_ai eval [--qa-model PATH] [--set PATH] [--verbose] [--json] [--min-qa PCT] [--min-fallback PCT] [--log <path>]` — run the golden QA eval set (`eval/golden.json` by default) and report QA accuracy, safe-fallback rate, and regressions. Default model: `asset/gx_ai-local.model`. `--min-qa` / `--min-fallback` make the command exit with code 1 when a rate is below the given percent.
-- `gx_ai bench [--qa-model PATH] [--set PATH] [--lm-model PATH] [--lm-tokens N] [--serve-requests N] [--baseline PATH] [--save-baseline] [--max-regression PCT] [--log <path>]` — run the opt-in benchmark for QA answer latency, LM tokens per second, and serve request latency; compare with the saved baseline JSON (default `bench/baseline.json`). Use `--save-baseline` to create or update the baseline. A slowdown or speed drop beyond `--max-regression` (default 25%) exits with code 1. This command is separate from `zig build test`.
+- `gx_ai bench [--qa-model PATH] [--set PATH] [--lm-model PATH] [--lm-tokens N] [--serve-requests N] [--runs N] [--baseline PATH] [--save-baseline] [--max-regression PCT] [--json] [--log <path>]` — run the opt-in benchmark for QA answer latency, LM tokens per second, and serve request latency; each metric is measured `--runs` times (default 5) and the median is reported and compared with the saved baseline JSON (default `bench/baseline.json`). Use `--save-baseline` to create or update the baseline. A slowdown or speed drop beyond `--max-regression` (default 25%) exits with code 1. This command is separate from `zig build test`.
+- `gx_ai doctor [--qa-model PATH] [--data PATH] [--docs PATH] [--lm-model PATH] [--host IP] [--port N] [--history PATH] [--log <path>]` — read-only setup check (model/data/docs presence, model load, path writability, non-local bind without `GX_API_TOKEN`, port availability).
 - All commands that log to the terminal prefix each line with the UTC date and time (`YYYY-MM-DD HH:MM:SS`). `--log <path>` appends the same lines to a file; it rotates at 10 MB and keeps one backup at `<path>.1` (for example `gx.log.1`).
 - `gx_ai version` / `gx_ai upgrade` — print version (from `build.zig.zon`) or upgrade
 
@@ -139,7 +140,7 @@ zig build bench -- --save-baseline
 zig build bench
 ```
 
-The benchmark measures average QA answer latency on the golden set, LM generation speed in tokens per second (using a small built-in deterministic LM unless `--lm-model` is given), and average localhost serve request latency for `POST /v1/chat/completions`. The default baseline file is `bench/baseline.json`.
+The benchmark measures QA answer latency on the golden set, LM generation speed in tokens per second (using a small built-in deterministic LM unless `--lm-model` is given), and localhost serve request latency for `POST /v1/chat/completions`. Each metric runs `--runs` times (default 5) and the median is reported. The default baseline file is `bench/baseline.json`.
 
 ## Historical LM Benchmark (0.0.8)
 

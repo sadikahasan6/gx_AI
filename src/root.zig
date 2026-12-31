@@ -22,6 +22,7 @@ pub const trinary = @import("trinary.zig");
 pub const trit_text = @import("trit_text.zig");
 pub const eval_cmd = @import("eval_cmd.zig");
 pub const bench_cmd = @import("bench_cmd.zig");
+pub const doctor_cmd = @import("doctor_cmd.zig");
 
 test {
     _ = @import("log.zig");

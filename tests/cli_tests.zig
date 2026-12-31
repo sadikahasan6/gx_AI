@@ -44,7 +44,7 @@ const help_checks = [_]HelpCheck{
     },
     .{
         .args = &.{ "bench", "--help" },
-        .required = &.{ "--qa-model", "--set", "--lm-model", "--serve-requests", "--baseline", "--save-baseline", "--log" },
+        .required = &.{ "--qa-model", "--set", "--lm-model", "--serve-requests", "--runs", "--baseline", "--save-baseline", "--log" },
     },
 };
 

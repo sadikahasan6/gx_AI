@@ -88,4 +88,21 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_cli_tests.step);
+
+    // Real-server lifecycle tests use POSIX signals; skip them on Windows.
+    if (target.result.os.tag != .windows) {
+        const serve_lifecycle_tests = b.addExecutable(.{
+            .name = "serve_lifecycle_tests",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/serve_lifecycle_tests.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        const run_serve_lifecycle_tests = b.addRunArtifact(serve_lifecycle_tests);
+        run_serve_lifecycle_tests.addFileArg(exe.getEmittedBin());
+        run_serve_lifecycle_tests.setCwd(b.path("."));
+        run_serve_lifecycle_tests.stdio = .inherit;
+        test_step.dependOn(&run_serve_lifecycle_tests.step);
+    }
 }
