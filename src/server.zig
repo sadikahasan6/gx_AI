@@ -221,6 +221,11 @@ const ConnectionSlot = struct {
 };
 var connection_slots: [max_concurrent_connections]?ConnectionSlot = @splat(null);
 var connection_mutex: std.Io.Mutex = .init;
+threadlocal var request_started_ns: i96 = 0;
+threadlocal var request_logged: bool = false;
+threadlocal var request_method: std.http.Method = .GET;
+threadlocal var request_path_buf: [2048]u8 = undefined;
+threadlocal var request_path_len: usize = 0;
 
 fn clamp01(value: f64) f64 {
     return @min(@max(value, 0.0), 1.0);
@@ -740,8 +745,17 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, gpa: std.mem.Allocato
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
+    request_method = request.head.method;
+    const request_target = std.mem.sliceTo(request.head.target, '?');
+    request_path_len = @min(request_target.len, request_path_buf.len);
+    @memcpy(request_path_buf[0..request_path_len], request_target[0..request_path_len]);
+    request_started_ns = std.Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds();
+    request_logged = false;
     handleRequest(io, &request, arena_state.allocator(), state) catch |err| {
         log.print("Handler error: {s}\n", .{@errorName(err)});
+        if (!request_logged) {
+            logRequest(io, @tagName(request_method), request_path_buf[0..request_path_len], .internal_server_error);
+        }
     };
 }
 
@@ -1822,14 +1836,14 @@ fn handleRequest(
                 }
             }
             if (!authorized) {
-                try respond(request, .unauthorized, "application/json", "{\"error\":{\"message\":\"Unauthorized.\",\"type\":\"invalid_request_error\"}}", &.{});
+                try respond(io, request, .unauthorized, "application/json", "{\"error\":{\"message\":\"Unauthorized.\",\"type\":\"invalid_request_error\"}}", &.{});
                 return;
             }
         }
     }
 
     if (request.head.method == .OPTIONS) {
-        try respond(request, .no_content, "text/plain", "", &.{
+        try respond(io, request, .no_content, "text/plain", "", &.{
             .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
             .{ .name = "access-control-allow-headers", .value = "content-type, authorization" },
         });
@@ -1839,17 +1853,17 @@ fn handleRequest(
     // Block browser POSTs from other sites. Requests without an Origin header
     // (curl, CLI tools) pass. Same-origin and GX_CORS_ORIGIN are allowed.
     if (request.head.method == .POST and isCrossOriginPost(request)) {
-        try sendError(request, arena, .forbidden, "Cross-origin POST is not allowed.");
+        try sendError(io, request, arena, .forbidden, "Cross-origin POST is not allowed.");
         return;
     }
 
     if (request.head.method == .GET and std.mem.eql(u8, target, "/")) {
-        try respond(request, .ok, "text/html; charset=utf-8", chat_page, &.{});
+        try respond(io, request, .ok, "text/html; charset=utf-8", chat_page, &.{});
         return;
     }
 
     if (request.head.method == .GET and std.mem.eql(u8, target, "/health")) {
-        try respond(request, .ok, "application/json", "{\"status\":\"ok\"}", &.{});
+        try respond(io, request, .ok, "application/json", "{\"status\":\"ok\"}", &.{});
         return;
     }
 
@@ -1859,7 +1873,7 @@ fn handleRequest(
         try w.writeAll("{\"object\":\"list\",\"data\":[{\"id\":");
         try writeJsonString(w, state.model_name);
         try w.writeAll(",\"object\":\"model\",\"created\":0,\"owned_by\":\"gx_ai\"}]}");
-        try respond(request, .ok, "application/json", out.written(), &.{});
+        try respond(io, request, .ok, "application/json", out.written(), &.{});
         return;
     }
 
@@ -1867,53 +1881,53 @@ fn handleRequest(
         try history_mutex.lock(io);
         defer history_mutex.unlock(io);
         const json = historyJson(arena, io, state.history_path) catch {
-            try sendError(request, arena, .internal_server_error, "Could not read history.");
+            try sendError(io, request, arena, .internal_server_error, "Could not read history.");
             return;
         };
-        try respond(request, .ok, "application/json", json, &.{});
+        try respond(io, request, .ok, "application/json", json, &.{});
         return;
     }
 
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/history/clear")) {
         clearHistory(state, io);
-        try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
+        try respond(io, request, .ok, "application/json", "{\"ok\":true}", &.{});
         return;
     }
 
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/history/delete-message")) {
         var body_buf: [1024]u8 = undefined;
         const body_reader = request.readerExpectContinue(&body_buf) catch {
-            try sendError(request, arena, .bad_request, "Bad body.");
+            try sendError(io, request, arena, .bad_request, "Bad body.");
             return;
         };
         const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch {
-            try sendError(request, arena, .bad_request, "Bad body.");
+            try sendError(io, request, arena, .bad_request, "Bad body.");
             return;
         };
         const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch {
-            try sendError(request, arena, .bad_request, "Invalid JSON.");
+            try sendError(io, request, arena, .bad_request, "Invalid JSON.");
             return;
         };
         if (parsed.value != .object) {
-            try sendError(request, arena, .bad_request, "Expected JSON object.");
+            try sendError(io, request, arena, .bad_request, "Expected JSON object.");
             return;
         }
         const idx_v = parsed.value.object.get("index") orelse {
-            try sendError(request, arena, .bad_request, "Missing index.");
+            try sendError(io, request, arena, .bad_request, "Missing index.");
             return;
         };
         if (idx_v != .integer or idx_v.integer < 0) {
-            try sendError(request, arena, .bad_request, "Invalid index.");
+            try sendError(io, request, arena, .bad_request, "Invalid index.");
             return;
         }
         _ = deleteHistoryMessage(state, io, @intCast(idx_v.integer));
-        try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
+        try respond(io, request, .ok, "application/json", "{\"ok\":true}", &.{});
         return;
     }
 
     if (request.head.method == .GET and std.mem.eql(u8, target, "/v1/sessions")) {
         const json = try sessionsJson(arena, io, state.history_path);
-        try respond(request, .ok, "application/json", json, &.{});
+        try respond(io, request, .ok, "application/json", json, &.{});
         return;
     }
 
@@ -1922,62 +1936,62 @@ fn handleRequest(
         defer history_mutex.unlock(io);
         const dir = historyDir(state.history_path);
         const id = makeSessionId(arena, io) catch {
-            try sendError(request, arena, .internal_server_error, "Could not create session.");
+            try sendError(io, request, arena, .internal_server_error, "Could not create session.");
             return;
         };
         const sp = sessionFileAlloc(arena, dir, id) catch {
-            try sendError(request, arena, .internal_server_error, "Could not create session.");
+            try sendError(io, request, arena, .internal_server_error, "Could not create session.");
             return;
         };
         writeFile(io, dir, sp, "[]\n") catch {};
         setCurrentSession(arena, io, dir, id) catch {};
         // don't add to sidebar until first message is sent
-        try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
+        try respond(io, request, .ok, "application/json", "{\"ok\":true}", &.{});
         return;
     }
 
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/sessions/open")) {
         var body_buf: [1024]u8 = undefined;
         const body_reader = request.readerExpectContinue(&body_buf) catch {
-            try sendError(request, arena, .bad_request, "Bad body.");
+            try sendError(io, request, arena, .bad_request, "Bad body.");
             return;
         };
         const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch {
-            try sendError(request, arena, .bad_request, "Bad body.");
+            try sendError(io, request, arena, .bad_request, "Bad body.");
             return;
         };
         const id = jsonGetString(arena, body, "id") orelse {
-            try sendError(request, arena, .bad_request, "Missing id.");
+            try sendError(io, request, arena, .bad_request, "Missing id.");
             return;
         };
         if (!validSessionId(id)) {
-            try sendError(request, arena, .bad_request, "Invalid id.");
+            try sendError(io, request, arena, .bad_request, "Invalid id.");
             return;
         }
         try history_mutex.lock(io);
         defer history_mutex.unlock(io);
         const dir = historyDir(state.history_path);
         setCurrentSession(arena, io, dir, id) catch {};
-        try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
+        try respond(io, request, .ok, "application/json", "{\"ok\":true}", &.{});
         return;
     }
 
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/sessions/delete")) {
         var body_buf: [1024]u8 = undefined;
         const body_reader = request.readerExpectContinue(&body_buf) catch {
-            try sendError(request, arena, .bad_request, "Bad body.");
+            try sendError(io, request, arena, .bad_request, "Bad body.");
             return;
         };
         const body = body_reader.allocRemaining(arena, .limited(16 * 1024)) catch {
-            try sendError(request, arena, .bad_request, "Bad body.");
+            try sendError(io, request, arena, .bad_request, "Bad body.");
             return;
         };
         const id = jsonGetString(arena, body, "id") orelse {
-            try sendError(request, arena, .bad_request, "Missing id.");
+            try sendError(io, request, arena, .bad_request, "Missing id.");
             return;
         };
         if (!validSessionId(id)) {
-            try sendError(request, arena, .bad_request, "Invalid id.");
+            try sendError(io, request, arena, .bad_request, "Invalid id.");
             return;
         }
         try history_mutex.lock(io);
@@ -1998,23 +2012,23 @@ fn handleRequest(
                 }
             }
         }
-        try respond(request, .ok, "application/json", "{\"ok\":true}", &.{});
+        try respond(io, request, .ok, "application/json", "{\"ok\":true}", &.{});
         return;
     }
 
     if (request.head.method == .POST and std.mem.eql(u8, target, "/v1/chat/completions")) {
         var body_buf: [4096]u8 = undefined;
         const body_reader = request.readerExpectContinue(&body_buf) catch {
-            try sendError(request, arena, .bad_request, "Could not read request body.");
+            try sendError(io, request, arena, .bad_request, "Could not read request body.");
             return;
         };
         const body = body_reader.allocRemaining(arena, .limited(1024 * 1024)) catch {
-            try sendError(request, arena, .payload_too_large, "Request body is too large.");
+            try sendError(io, request, arena, .payload_too_large, "Request body is too large.");
             return;
         };
 
         const chat = parseChatRequest(arena, body) catch {
-            try sendError(request, arena, .bad_request, "Send JSON like {\"messages\":[{\"role\":\"user\",\"content\":\"...\"}]}.");
+            try sendError(io, request, arena, .bad_request, "Send JSON like {\"messages\":[{\"role\":\"user\",\"content\":\"...\"}]}.");
             return;
         };
 
@@ -2202,11 +2216,11 @@ fn handleRequest(
         if (from_ui) appendHistory(state, io, chat.question, answer);
         const json = try buildChatResponseDebug(arena, model_label, state.mode, state.lm_params, answer, prompt_tokens, completion_tokens, answer_ns, state.trinary_text_output, .{ .source = source, .confidence = confidence });
         if (cacheable and cache_ok) cachePut(io, lookup_question, answer, source, confidence);
-        try respond(request, .ok, "application/json", json, &.{});
+        try respond(io, request, .ok, "application/json", json, &.{});
         return;
     }
 
-    try sendError(request, arena, .not_found, "Not found.");
+    try sendError(io, request, arena, .not_found, "Not found.");
 }
 
 pub fn originAllowed(origin: []const u8, host: ?[]const u8, allowed_cors: ?[]const u8) bool {
@@ -2295,7 +2309,16 @@ var api_token: ?[]const u8 = null;
 /// When true, a QA match goes to the loaded LM for rephrasing.
 var qa_rephrase: bool = true;
 
+fn logRequest(io: std.Io, method: []const u8, path: []const u8, status: std.http.Status) void {
+    const now_ns = std.Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds();
+    const elapsed_ns: i96 = if (request_started_ns > 0 and now_ns >= request_started_ns) now_ns - request_started_ns else 0;
+    const latency_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
+    log.print("{s} {s} {d} {d:.2}ms\n", .{ method, path, @intFromEnum(status), latency_ms });
+    request_logged = true;
+}
+
 fn respond(
+    io: std.Io,
     request: *std.http.Server.Request,
     status: std.http.Status,
     content_type: []const u8,
@@ -2322,9 +2345,11 @@ fn respond(
         .extra_headers = headers[0..count],
         .keep_alive = false,
     });
+    logRequest(io, @tagName(request_method), request_path_buf[0..request_path_len], status);
 }
 
 fn sendError(
+    io: std.Io,
     request: *std.http.Server.Request,
     arena: std.mem.Allocator,
     status: std.http.Status,
@@ -2335,7 +2360,7 @@ fn sendError(
     try w.writeAll("{\"error\":{\"message\":");
     try writeJsonString(w, message);
     try w.writeAll(",\"type\":\"invalid_request_error\"}}");
-    try respond(request, status, "application/json", out.written(), &.{});
+    try respond(io, request, status, "application/json", out.written(), &.{});
 }
 
 const ChatRequest = struct {
@@ -4329,6 +4354,9 @@ test "server request handling: bearer auth, cross-origin POST, and X-GX-UI histo
     var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPath(io, &dir_buf);
     const hist_path = try std.fmt.allocPrint(a, "{s}/chat.json", .{dir_buf[0..dir_len]});
+    const server_log_path = try std.fmt.allocPrint(a, "{s}/server.log", .{dir_buf[0..dir_len]});
+    try log.init(io, server_log_path);
+    defer log.deinit();
 
     const test_facts = [_]qa.Fact{
         .{ .q = "Why is the sky blue", .a = "Air scatters blue light more than red light." },
@@ -4503,6 +4531,13 @@ test "server request handling: bearer auth, cross-origin POST, and X-GX-UI histo
     var j2 = try std.json.parseFromSlice(std.json.Value, a, hist2, .{});
     defer j2.deinit();
     try std.testing.expectEqual(@as(usize, 4), j2.value.object.get("messages").?.array.items.len);
+
+    const server_log = try std.Io.Dir.cwd().readFileAlloc(io, server_log_path, a, .limited(64 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, server_log, "GET /health 200 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, server_log, "GET /v1/models 401 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, server_log, "POST /v1/history/clear 403 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, server_log, "POST /v1/chat/completions 200 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, server_log, "ms\n") != null);
 }
 
 test "rephrase prompt asks for a short answer from the QA fact" {
