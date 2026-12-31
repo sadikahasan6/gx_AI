@@ -21,6 +21,7 @@ pub const lp = @import("lp.zig");
 pub const trinary = @import("trinary.zig");
 pub const trit_text = @import("trit_text.zig");
 pub const eval_cmd = @import("eval_cmd.zig");
+pub const bench_cmd = @import("bench_cmd.zig");
 
 test {
     _ = @import("log.zig");
@@ -43,4 +44,5 @@ test {
     _ = @import("trinary.zig");
     _ = @import("trit_text.zig");
     _ = @import("eval_cmd.zig");
+    _ = @import("bench_cmd.zig");
 }

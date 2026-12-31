@@ -3,6 +3,7 @@
 //! Endpoints:
 //!   GET  /                            Small web chat page
 //!   GET  /health                      {"status":"ok"}
+//!   GET  /metrics                     Local-only plaintext request metrics
 //!   GET  /v1/models                   OpenAI-compatible model list
 //!   GET  /v1/history                  Web chat history
 //!   POST /v1/history/clear            Clear the current web chat
@@ -228,6 +229,132 @@ threadlocal var request_method: std.http.Method = .GET;
 threadlocal var request_path_buf: [2048]u8 = undefined;
 threadlocal var request_path_len: usize = 0;
 
+const MetricStatus = struct { code: u16, label: []const u8 };
+const metric_statuses = [_]MetricStatus{
+    .{ .code = 200, .label = "200" },
+    .{ .code = 204, .label = "204" },
+    .{ .code = 400, .label = "400" },
+    .{ .code = 401, .label = "401" },
+    .{ .code = 403, .label = "403" },
+    .{ .code = 404, .label = "404" },
+    .{ .code = 413, .label = "413" },
+    .{ .code = 500, .label = "500" },
+};
+const metric_status_other: usize = metric_statuses.len;
+const metric_paths = [_][]const u8{
+    "/",
+    "/health",
+    "/metrics",
+    "/v1/models",
+    "/v1/history",
+    "/v1/history/clear",
+    "/v1/history/delete-message",
+    "/v1/sessions",
+    "/v1/sessions/new",
+    "/v1/sessions/open",
+    "/v1/sessions/delete",
+    "/v1/chat/completions",
+};
+const metric_path_other: usize = metric_paths.len;
+const metric_path_count = metric_paths.len + 1;
+const metric_status_count = metric_statuses.len + 1;
+
+const Metrics = struct {
+    requests_total: u64 = 0,
+    latency_ns_total: u64 = 0,
+    status_counts: [metric_status_count]u64 = @splat(0),
+    path_counts: [metric_path_count]u64 = @splat(0),
+    path_latency_ns: [metric_path_count]u64 = @splat(0),
+    path_status_counts: [metric_path_count][metric_status_count]u64 = @splat(@splat(0)),
+};
+var metrics_mutex: std.Io.Mutex = .init;
+var metrics = Metrics{};
+
+fn metricPathIndex(path: []const u8) usize {
+    for (metric_paths, 0..) |known, idx| {
+        if (std.mem.eql(u8, path, known)) return idx;
+    }
+    return metric_path_other;
+}
+
+fn metricStatusIndex(code: u16) usize {
+    for (metric_statuses, 0..) |known, idx| {
+        if (code == known.code) return idx;
+    }
+    return metric_status_other;
+}
+
+fn metricPathLabel(idx: usize) []const u8 {
+    return if (idx < metric_paths.len) metric_paths[idx] else "other";
+}
+
+fn metricStatusLabel(idx: usize) []const u8 {
+    return if (idx < metric_statuses.len) metric_statuses[idx].label else "other";
+}
+
+fn nsToMs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+}
+
+fn recordMetric(io: std.Io, path: []const u8, status: std.http.Status, elapsed_ns: i96) void {
+    const status_code: u16 = @intFromEnum(status);
+    const path_idx = metricPathIndex(path);
+    const status_idx = metricStatusIndex(status_code);
+    const elapsed: u64 = if (elapsed_ns > 0) @intCast(@min(elapsed_ns, @as(i96, std.math.maxInt(u64)))) else 0;
+    metrics_mutex.lock(io) catch return;
+    defer metrics_mutex.unlock(io);
+    metrics.requests_total +|= 1;
+    metrics.latency_ns_total +|= elapsed;
+    metrics.status_counts[status_idx] +|= 1;
+    metrics.path_counts[path_idx] +|= 1;
+    metrics.path_latency_ns[path_idx] +|= elapsed;
+    metrics.path_status_counts[path_idx][status_idx] +|= 1;
+}
+
+fn metricsText(arena: std.mem.Allocator, io: std.Io) ![]const u8 {
+    metrics_mutex.lock(io) catch return error.MetricsLockFailed;
+    const snap = metrics;
+    metrics_mutex.unlock(io);
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    try w.print("gx_ai_requests_total {d}\n", .{snap.requests_total});
+    try w.print("gx_ai_request_latency_ms_total {d:.3}\n", .{nsToMs(snap.latency_ns_total)});
+    for (snap.status_counts, 0..) |count, idx| {
+        if (count == 0) continue;
+        try w.print("gx_ai_requests_by_status{{status=\"{s}\"}} {d}\n", .{ metricStatusLabel(idx), count });
+    }
+    for (snap.path_counts, 0..) |count, pi| {
+        if (count == 0) continue;
+        const path = metricPathLabel(pi);
+        try w.print("gx_ai_requests_by_path{{path=\"{s}\"}} {d}\n", .{ path, count });
+        try w.print("gx_ai_request_latency_ms_total_by_path{{path=\"{s}\"}} {d:.3}\n", .{ path, nsToMs(snap.path_latency_ns[pi]) });
+        for (snap.path_status_counts[pi], 0..) |sc, si| {
+            if (sc == 0) continue;
+            try w.print("gx_ai_requests_by_path_status{{path=\"{s}\",status=\"{s}\"}} {d}\n", .{ path, metricStatusLabel(si), sc });
+        }
+    }
+    return out.toOwnedSlice();
+}
+
+fn resetMetricsForTest(io: std.Io) void {
+    metrics_mutex.lock(io) catch return;
+    defer metrics_mutex.unlock(io);
+    metrics = .{};
+}
+
+fn isLoopbackAddress(addr: std.Io.net.IpAddress) bool {
+    return switch (addr) {
+        .ip4 => |ip4| ip4.bytes[0] == 127,
+        .ip6 => |ip6| blk: {
+            const b = ip6.bytes;
+            if (std.mem.allEqual(u8, b[0..15], 0) and b[15] == 1) break :blk true;
+            if (std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xff and b[11] == 0xff and b[12] == 127) break :blk true;
+            break :blk false;
+        },
+    };
+}
+
 var stop_requested = std.atomic.Value(bool).init(false);
 var signal_listener_handle = std.atomic.Value(usize).init(0);
 var listener_closed_by_signal = std.atomic.Value(bool).init(false);
@@ -361,6 +488,115 @@ pub const Answerer = struct {
         return fact.a;
     }
 };
+
+pub const ServeBenchResult = struct {
+    requests: usize,
+    latency_ns_total: u64,
+};
+
+fn benchmarkChatBody(allocator: std.mem.Allocator, question: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("{\"model\":\"" ++ model_name ++ "\",\"messages\":[{\"role\":\"user\",\"content\":");
+    try writeJsonString(w, question);
+    try w.writeAll("}],\"max_tokens\":32,\"temperature\":0}");
+    return out.toOwnedSlice();
+}
+
+/// Measure full localhost HTTP round trips for POST /v1/chat/completions.
+/// Warm-up requests run first and are not counted. Questions rotate so the
+/// server answer cache does not hide the cost of QA retrieval.
+pub fn benchmarkServeLatency(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    qa_model_path: []const u8,
+    data_path: ?[]const u8,
+    questions: []const []const u8,
+    warmup: usize,
+    requests: usize,
+) !ServeBenchResult {
+    if (questions.len == 0) return error.NoQuestions;
+    if (requests == 0) return error.InvalidRequestCount;
+
+    var facts_list = std.ArrayList(qa.Fact).empty;
+    defer facts_list.deinit(allocator);
+    var using_external = false;
+    if (data_path) |p| {
+        try train.loadPath(allocator, io, p, &facts_list);
+        using_external = facts_list.items.len > 0;
+    }
+    const fallback_facts: []const qa.Fact = if (using_external) facts_list.items else &default_facts;
+
+    var qa_bundle: qa.ModelBundle = blk: {
+        if (gx_bundle.load(allocator, io, qa_model_path)) |loaded| {
+            var sections = loaded;
+            defer sections.deinit(allocator);
+            if (sections.qa.len == 0) return error.NoQaSection;
+            break :blk try qa.loadBundleFromBytes(allocator, sections.qa);
+        } else |_| {
+            break :blk try qa.loadBundle(allocator, io, qa_model_path);
+        }
+    };
+    defer qa_bundle.deinit(allocator);
+    const facts: []const qa.Fact = if (qa_bundle.facts.len > 0) qa_bundle.facts else fallback_facts;
+    if (qa_bundle.model.class_count != facts.len) return error.FactCountMismatch;
+    const answerer = Answerer.fromModel(qa_bundle.model, facts);
+
+    const stamp = std.Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds();
+    const tmp_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/bench-serve-{d}", .{stamp});
+    defer allocator.free(tmp_dir);
+    std.Io.Dir.cwd().createDirPath(io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    const history_path = try std.fmt.allocPrint(allocator, "{s}/chat.json", .{tmp_dir});
+    defer allocator.free(history_path);
+
+    const state = ServerState{ .answerer = &answerer, .history_path = history_path, .model_name = model_name, .top_k = 3 };
+    const localhost = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try localhost.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const host = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{port});
+    defer allocator.free(host);
+
+    var total_ns: u64 = 0;
+    const total_iterations = warmup + requests;
+    for (0..total_iterations) |idx| {
+        const question = questions[idx % questions.len];
+        const body = try benchmarkChatBody(allocator, question);
+        defer allocator.free(body);
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ host, body.len, body },
+        );
+        defer allocator.free(req);
+
+        const started = std.Io.Clock.Timestamp.now(io, .awake);
+        var client = try addr.connect(io, .{ .mode = .stream });
+        defer client.close(io);
+        {
+            var wbuf: [4096]u8 = undefined;
+            var cw = client.writer(io, &wbuf);
+            try cw.interface.writeAll(req);
+            try cw.interface.flush();
+        }
+        const server_stream = try listener.accept(io);
+        handleConnection(io, server_stream, std.heap.page_allocator, &state) catch |err| {
+            log.print("Benchmark handler error: {s}\n", .{@errorName(err)});
+        };
+        server_stream.close(io);
+        var rbuf: [8192]u8 = undefined;
+        var cr = client.reader(io, &rbuf);
+        const response = try cr.interface.allocRemaining(allocator, .limited(256 * 1024));
+        defer allocator.free(response);
+        const elapsed = @max(started.raw.untilNow(io, .awake).toNanoseconds(), 1);
+        if (!std.mem.startsWith(u8, response, "HTTP/1.1 200")) return error.BenchmarkRequestFailed;
+        if (idx >= warmup) total_ns +|= @intCast(@min(elapsed, @as(i96, std.math.maxInt(u64))));
+    }
+    return .{ .requests = requests, .latency_ns_total = total_ns };
+}
 
 fn nextFlagValue(args: []const []const u8, i: *usize, inline_val: ?[]const u8, name: []const u8) ![]const u8 {
     if (inline_val) |v| return v;
@@ -702,7 +938,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     installStopHandlers(&listener);
 
     log.print("gx_ai server listening on http://{s}:{d}\n", .{ host, port });
-    log.print("Endpoints: GET /, GET /health, GET /v1/models, GET /v1/history, GET /v1/sessions, POST /v1/chat/completions\n", .{});
+    log.print("Endpoints: GET /, GET /health, GET /metrics, GET /v1/models, GET /v1/history, GET /v1/sessions, POST /v1/chat/completions\n", .{});
     log.print("Press Ctrl+C to stop.\n", .{});
 
     if (std.Thread.spawn(.{}, idleConnectionReaper, .{io})) |reaper| {
@@ -820,6 +1056,7 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, gpa: std.mem.Allocato
         else => return err,
     };
 
+    const peer_local = isLoopbackAddress(stream.socket.address);
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     request_method = request.head.method;
@@ -828,7 +1065,7 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, gpa: std.mem.Allocato
     @memcpy(request_path_buf[0..request_path_len], request_target[0..request_path_len]);
     request_started_ns = std.Io.Clock.Timestamp.now(io, .awake).raw.toNanoseconds();
     request_logged = false;
-    handleRequest(io, &request, arena_state.allocator(), state) catch |err| {
+    handleRequest(io, &request, arena_state.allocator(), state, peer_local) catch |err| {
         log.print("Handler error: {s}\n", .{@errorName(err)});
         if (!request_logged) {
             logRequest(io, @tagName(request_method), request_path_buf[0..request_path_len], .internal_server_error);
@@ -1896,6 +2133,7 @@ fn handleRequest(
     request: *std.http.Server.Request,
     arena: std.mem.Allocator,
     state: *const ServerState,
+    peer_local: bool,
 ) !void {
     const target = std.mem.sliceTo(request.head.target, '?');
     // The web chat page sends `X-GX-UI: 1`. Read headers before the body,
@@ -1931,6 +2169,16 @@ fn handleRequest(
     // (curl, CLI tools) pass. Same-origin and GX_CORS_ORIGIN are allowed.
     if (request.head.method == .POST and isCrossOriginPost(request)) {
         try sendError(io, request, arena, .forbidden, "Cross-origin POST is not allowed.");
+        return;
+    }
+
+    if (request.head.method == .GET and std.mem.eql(u8, target, "/metrics")) {
+        if (!peer_local) {
+            try sendError(io, request, arena, .forbidden, "Metrics are only available from localhost.");
+            return;
+        }
+        const body = try metricsText(arena, io);
+        try respond(io, request, .ok, "text/plain; charset=utf-8", body, &.{});
         return;
     }
 
@@ -2391,6 +2639,7 @@ fn logRequest(io: std.Io, method: []const u8, path: []const u8, status: std.http
     const elapsed_ns: i96 = if (request_started_ns > 0 and now_ns >= request_started_ns) now_ns - request_started_ns else 0;
     const latency_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
     log.print("{s} {s} {d} {d:.2}ms\n", .{ method, path, @intFromEnum(status), latency_ms });
+    recordMetric(io, path, status, elapsed_ns);
     request_logged = true;
 }
 
@@ -2738,6 +2987,7 @@ const serve_usage =
     \\Endpoints:
     \\  GET  /                           Web chat page
     \\  GET  /health                     Health check
+    \\  GET  /metrics                    Local-only plaintext request metrics
     \\  GET  /v1/models                  OpenAI-compatible model list
     \\  POST /v1/chat/completions        OpenAI-compatible chat answers
     \\  GET  /v1/history                 Web chat history of the current session
@@ -4615,6 +4865,87 @@ test "server request handling: bearer auth, cross-origin POST, and X-GX-UI histo
     try std.testing.expect(std.mem.indexOf(u8, server_log, "POST /v1/history/clear 403 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, server_log, "POST /v1/chat/completions 200 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, server_log, "ms\n") != null);
+}
+
+test "metrics endpoint reports request counts and hides unknown paths" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const hist_path = try std.fmt.allocPrint(a, "{s}/chat.json", .{dir_buf[0..dir_len]});
+
+    const test_facts = [_]qa.Fact{
+        .{ .q = "What is gravity", .a = "Gravity pulls objects with mass toward each other." },
+    };
+    var answerer = try Answerer.init(a, &test_facts);
+    const state = ServerState{ .answerer = &answerer, .history_path = hist_path, .model_name = model_name, .top_k = 3 };
+
+    const old_token = api_token;
+    const old_cors = cors_origin;
+    defer {
+        api_token = old_token;
+        cors_origin = old_cors;
+        resetMetricsForTest(io);
+    }
+    api_token = null;
+    cors_origin = null;
+    resetMetricsForTest(io);
+
+    const localhost = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try localhost.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const host = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{port});
+
+    const health_req = try std.fmt.allocPrint(a, "GET /health HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host});
+    const health_resp = try testHttpRequest(io, &listener, &state, &addr, a, health_req);
+    try std.testing.expect(std.mem.startsWith(u8, health_resp, "HTTP/1.1 200"));
+
+    // An unknown path must be grouped as "other" and must not appear in the output.
+    const missing_req = try std.fmt.allocPrint(a, "GET /secret-token-value?key=hidden HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host});
+    const missing_resp = try testHttpRequest(io, &listener, &state, &addr, a, missing_req);
+    try std.testing.expect(std.mem.startsWith(u8, missing_resp, "HTTP/1.1 404"));
+
+    const metrics_req = try std.fmt.allocPrint(a, "GET /metrics HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{host});
+    const metrics_resp = try testHttpRequest(io, &listener, &state, &addr, a, metrics_req);
+    try std.testing.expect(std.mem.startsWith(u8, metrics_resp, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, metrics_resp, "text/plain") != null);
+    const sep = std.mem.indexOf(u8, metrics_resp, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+    const body = metrics_resp[sep + 4 ..];
+    try std.testing.expect(std.mem.startsWith(u8, body, "gx_ai_requests_total 2\n"));
+    try std.testing.expect(std.mem.indexOf(u8, body, "gx_ai_request_latency_ms_total ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "gx_ai_requests_by_status{status=\"200\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "gx_ai_requests_by_status{status=\"404\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "gx_ai_requests_by_path{path=\"/health\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "gx_ai_requests_by_path{path=\"other\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "gx_ai_requests_by_path_status{path=\"/health\",status=\"200\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "gx_ai_requests_by_path_status{path=\"other\",status=\"404\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "gx_ai_request_latency_ms_total_by_path{path=\"/health\"} ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "secret-token-value") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "hidden") == null);
+
+    // The first /metrics response is counted before the next one.
+    const metrics_resp2 = try testHttpRequest(io, &listener, &state, &addr, a, metrics_req);
+    const sep2 = std.mem.indexOf(u8, metrics_resp2, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+    const body2 = metrics_resp2[sep2 + 4 ..];
+    try std.testing.expect(std.mem.startsWith(u8, body2, "gx_ai_requests_total 3\n"));
+    try std.testing.expect(std.mem.indexOf(u8, body2, "gx_ai_requests_by_status{status=\"200\"} 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "gx_ai_requests_by_path{path=\"/metrics\"} 1\n") != null);
+}
+
+test "loopback peer check accepts localhost only" {
+    try std.testing.expect(isLoopbackAddress(try std.Io.net.IpAddress.parse("127.0.0.1", 0)));
+    try std.testing.expect(isLoopbackAddress(try std.Io.net.IpAddress.parse("127.10.20.30", 0)));
+    try std.testing.expect(isLoopbackAddress(try std.Io.net.IpAddress.parse("::1", 0)));
+    try std.testing.expect(!isLoopbackAddress(try std.Io.net.IpAddress.parse("192.168.1.2", 0)));
+    try std.testing.expect(!isLoopbackAddress(try std.Io.net.IpAddress.parse("8.8.8.8", 0)));
+    try std.testing.expect(!isLoopbackAddress(try std.Io.net.IpAddress.parse("2001:db8::1", 0)));
 }
 
 test "rephrase prompt asks for a short answer from the QA fact" {

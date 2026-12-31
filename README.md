@@ -38,6 +38,7 @@ If `--qa-model` is not given, `serve` tries `asset/gx_ai-local.model` by default
 - `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model> [--log <path>]` — merge QA, LM, and optional BPE tokenizer into one bundle
 - `gx_ai qa-merge --out <merged.model> [--log <path>] <chunk1.model> <chunk2.model> ...` — merge QA model chunks into one QA model (facts and classifier rows are combined; duplicate questions are kept once)
 - `gx_ai eval [--qa-model PATH] [--set PATH] [--verbose] [--json] [--min-qa PCT] [--min-fallback PCT] [--log <path>]` — run the golden QA eval set (`eval/golden.json` by default) and report QA accuracy, safe-fallback rate, and regressions. Default model: `asset/gx_ai-local.model`. `--min-qa` / `--min-fallback` make the command exit with code 1 when a rate is below the given percent.
+- `gx_ai bench [--qa-model PATH] [--set PATH] [--lm-model PATH] [--lm-tokens N] [--serve-requests N] [--baseline PATH] [--save-baseline] [--max-regression PCT] [--log <path>]` — run the opt-in benchmark for QA answer latency, LM tokens per second, and serve request latency; compare with the saved baseline JSON (default `bench/baseline.json`). Use `--save-baseline` to create or update the baseline. A slowdown or speed drop beyond `--max-regression` (default 25%) exits with code 1. This command is separate from `zig build test`.
 - All commands that log to the terminal prefix each line with the UTC date and time (`YYYY-MM-DD HH:MM:SS`). `--log <path>` appends the same lines to a file; it rotates at 10 MB and keeps one backup at `<path>.1` (for example `gx.log.1`).
 - `gx_ai version` / `gx_ai upgrade` — print version (from `build.zig.zon`) or upgrade
 
@@ -106,6 +107,7 @@ Hybrid mode uses the QA model and an optional LM together.
 
 - `GET /` — web chat page
 - `GET /health` — health check
+- `GET /metrics` — local-only plaintext request metrics: total requests, counts by status and path, and latency totals in milliseconds. Unknown paths are counted as `other`, and the endpoint never includes headers, query strings, tokens, or file paths.
 - `GET /v1/models` — OpenAI-compatible model list
 - `POST /v1/chat/completions` — OpenAI-compatible chat completion. Each response includes a `debug` object: `source` (`skill`, `qa`, `doc`, `lm`, or `fallback`), `confidence` (0..1), `latency_ms`, and `tokens_per_second`. `gx_ai eval --verbose` prints the same debug fields for each case, and `gx_ai train-lm` prints a debug line after generation.
 - `GET /v1/history`, `POST /v1/history/clear`, `POST /v1/history/delete-message` — chat history API
@@ -124,6 +126,20 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```sh
 zig build test
 ```
+
+## Benchmark (opt-in)
+
+Run the benchmark separately from tests:
+
+```sh
+# Save a baseline once
+zig build bench -- --save-baseline
+
+# Compare later runs with the saved baseline
+zig build bench
+```
+
+The benchmark measures average QA answer latency on the golden set, LM generation speed in tokens per second (using a small built-in deterministic LM unless `--lm-model` is given), and average localhost serve request latency for `POST /v1/chat/completions`. The default baseline file is `bench/baseline.json`.
 
 ## Historical LM Benchmark (0.0.8)
 
