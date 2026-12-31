@@ -1,4 +1,4 @@
-//! Golden eval for the QA model: `gx_ai eval [--model path] [--set path]`.
+//! Golden eval for the QA model: `gx_ai eval [--qa-model path] [--set path]`.
 //!
 //! The golden set is a JSON array of cases:
 //!   {"id": "...", "category": "science|general|unknown|trick",
@@ -291,7 +291,7 @@ const eval_usage =
     \\and regressions.
     \\
     \\Options:
-    \\  --model <path>        QA model (.model) to test (default: asset/gx_ai-local.model)
+    \\  --qa-model <path>     QA model (.model) to test (default: asset/gx_ai-local.model)
     \\  --set <path>          Golden eval set JSON (default: eval/golden.json)
     \\  --verbose, -v         Print each case with its answer and outcome
     \\  --json                Print the summary as JSON
@@ -410,7 +410,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             verbose = true;
         } else if (std.mem.eql(u8, flag, "--json")) {
             as_json = true;
-        } else if (std.mem.eql(u8, flag, "--model")) {
+        } else if (std.mem.eql(u8, flag, "--qa-model")) {
             model_path = try nextValue(args, &i, inline_val, flag);
         } else if (std.mem.eql(u8, flag, "--set")) {
             set_path = try nextValue(args, &i, inline_val, flag);

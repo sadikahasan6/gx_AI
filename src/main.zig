@@ -45,11 +45,11 @@ fn runMain(init: std.process.Init) !void {
     const rest = args[2..];
     if (std.mem.eql(u8, cmd, "serve") or std.mem.eql(u8, cmd, "server")) {
         return server.run(init, allocator, rest);
-    } else if (std.mem.eql(u8, cmd, "train")) {
+    } else if (std.mem.eql(u8, cmd, "train-qa")) {
         return train.run(init, allocator, rest);
     } else if (std.mem.eql(u8, cmd, "init")) {
         return init_cmd.run(init, allocator, rest);
-    } else if (std.mem.eql(u8, cmd, "lm")) {
+    } else if (std.mem.eql(u8, cmd, "train-lm")) {
         return lm_cmd.run(init, allocator, rest);
     } else if (std.mem.eql(u8, cmd, "rlm")) {
         return rlm_cmd.runMain(allocator, init.io, rest);
@@ -147,9 +147,9 @@ const usage_text =
     \\
     \\Usage:
     \\  gx_ai init [name]                         Create .env, data/<name>.json, and models/
-    \\  gx_ai train [--data path] [--out path]    Train compact QA model (.json/.jsonl/.txt/.csv)
+    \\  gx_ai train-qa [--data path] [--out path] Train compact QA model (.json/.jsonl/.txt/.csv)
     \\  gx_ai serve [options]                     Start HTTP server and web chat UI
-    \\  gx_ai lm [options]                        Train/run transformer LM (experimental)
+    \\  gx_ai train-lm [options]                  Train/run transformer LM (experimental)
     \\  gx_ai rlm [options]                       Train/run constant-state recurrent LM (experimental)
     \\  gx_ai merge [options] --out path          Bundle QA, LM, and optional BPE tokenizer
     \\  gx_ai qa-merge --out path <inputs...>     Merge trained QA model chunks into one model

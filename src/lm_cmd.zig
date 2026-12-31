@@ -894,7 +894,7 @@ fn loadCorpus(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 
 }
 
 const usage_text =
-    \\Usage: gx_ai lm [options]
+    \\Usage: gx_ai train-lm [options]
     \\
     \\Options:
     \\  --corpus <path>   Train on a UTF-8 text file or dir (default: built-in sample)
@@ -938,10 +938,10 @@ const usage_text =
     \\  --help, -h        Show this help
     \\
     \\Examples:
-    \\  gx_ai lm
-    \\  gx_ai lm --corpus notes.txt --steps 3000 --save lm.model
-    \\  gx_ai lm --corpus train.txt --val val.txt --steps 3000 --save lm.model
-    \\  gx_ai lm --load lm.model --prompt "Science is" --gen 160
+    \\  gx_ai train-lm
+    \\  gx_ai train-lm --corpus notes.txt --steps 3000 --save lm.model
+    \\  gx_ai train-lm --corpus train.txt --val val.txt --steps 3000 --save lm.model
+    \\  gx_ai train-lm --load lm.model --prompt "Science is" --gen 160
     \\
 ;
 

@@ -75,7 +75,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\## Train
         \\
         \\```sh
-        \\gx_ai train --data data --out models/{s}.model
+        \\gx_ai train-qa --data data --out models/{s}.model
         \\```
         \\
         \\`data` can be one file or a folder. Supported formats:
@@ -99,7 +99,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\## Run
         \\
         \\```sh
-        \\gx_ai serve --model models/{s}.model
+        \\gx_ai serve --qa-model models/{s}.model
         \\```
         \\
         \\You can also run `gx_ai serve` alone: `.env` sets `GX_MODEL_PATH`, `GX_DATA_DIR`, and `GX_MODEL_NAME`.
@@ -130,9 +130,9 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\## Optional: language model (LM)
         \\
         \\```sh
-        \\gx_ai lm --corpus notes.txt --bpe --steps 2000 --save models/lm.model
+        \\gx_ai train-lm --corpus notes.txt --bpe --steps 2000 --save models/lm.model
         \\gx_ai merge --qa models/{s}.model --lm models/lm.model --out models/{s}-hybrid.model
-        \\gx_ai serve --model models/{s}-hybrid.model
+        \\gx_ai serve --qa-model models/{s}-hybrid.model
         \\```
         \\
         \\`--corpus` is a UTF-8 text file or a folder of `.txt`/`.md` files. `--bpe` trains a tokenizer on the corpus and stores it in the LM file. `merge` puts the QA model and LM in one file (add `--tok <file>` for a separate tokenizer). Without merge, run `gx_ai serve --lm-model models/lm.model` or set `GX_LM_MODEL`.
@@ -143,6 +143,42 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\
         \\The experimental `gx_ai rlm` command trains and runs a constant-state recurrent LM: `gx_ai rlm --corpus notes.txt --steps 500 --save models/rlm.model --prompt "Hello"`. Run `gx_ai rlm --help` for all options.
         \\
+        \\## Commands and flags
+        \\
+        \\- `gx_ai init [name]` — create `.env`, sample data, `README.md`, and `models/`
+        \\- `gx_ai train-qa --data <file-or-dir> --out <model.model>` — train QA model (`.json/.jsonl/.txt/.csv`)
+        \\- `gx_ai serve [options]` — start local HTTP server + web UI
+        \\  - `--host <ip>` `--port <n>`
+        \\  - `--qa-model <path>` trained QA/combined model
+        \\  - `--data <dir>` training data dir
+        \\  - `--lm-model <path>` optional LM model
+        \\  - `--lm-tok <path>` optional BPE tokenizer
+        \\  - `--lm-octal` / `--lm-float` / `--lm-trinary` / `--lm-mixed`
+        \\  - `--history <path>` chat history
+        \\- `gx_ai train-lm [options]` — train/run transformer LM
+        \\  - `--corpus <path>` training text (`.txt/.md` file or dir)
+        \\  - `--val <path>` validation text
+        \\  - `--vocab <n>` BPE vocab size
+        \\  - `--context <n>` context window (max tokens)
+        \\  - `--embed <n>` embedding/hidden size
+        \\  - `--heads <n>` attention heads
+        \\  - `--layers <n>` transformer layers
+        \\  - `--mlp <n>` feed-forward hidden size
+        \\  - `--steps <n>` training steps
+        \\  - `--accum <n>` gradient accumulation
+        \\  - `--lr <n>` learning rate
+        \\  - `--threads <n>` CPU threads (`0` = auto)
+        \\  - `--eval-every <n>` validation loss interval
+        \\  - `--save-every <n>` checkpoint interval
+        \\  - `--save <path>` / `--load <path>` model save/load
+        \\  - `--prompt <text>` / `--gen <n>` / `--temp <x>` generation
+        \\  - `--bpe` / `--byte` tokenizer mode
+        \\  - `--octal-train` / `--trinary-train` / `--binary-train` / `--mixed-train` / `--float`
+        \\- `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model>`
+        \\- `gx_ai qa-merge --out <merged.model> <chunk1.model> <chunk2.model> ...`
+        \\- `gx_ai eval --qa-model <path> [--set PATH] [--verbose] [--json] [--min-qa PCT] [--min-fallback PCT]`
+        \\- `gx_ai version` / `gx_ai upgrade`
+        \\
     , .{ display_name, safe, safe, safe, safe, safe, safe });
     try writeFileIfMissing(io, "README.md", readme);
 
@@ -151,7 +187,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     std.debug.print("  {s}\n", .{data_path});
     std.debug.print("  README.md\n", .{});
     std.debug.print("  models/\n", .{});
-    std.debug.print("\nNext:\n  gx_ai train --data data --out models/{s}.model\n  gx_ai serve --model models/{s}.model\n", .{ safe, safe });
+    std.debug.print("\nNext:\n  gx_ai train-qa --data data --out models/{s}.model\n  gx_ai serve --qa-model models/{s}.model\n", .{ safe, safe });
 }
 
 /// Make a name safe for one `.env` line and text files: control characters

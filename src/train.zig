@@ -537,7 +537,7 @@ fn argError(msg: []const u8) error{InvalidArgument} {
 fn printUsageStdout(io: std.Io) void {
     std.Io.File.stdout().writeStreamingAll(io,
         \\Usage:
-        \\  gx_ai train [--data <file-or-dir>] [--out <model.model>]
+        \\  gx_ai train-qa [--data <file-or-dir>] [--out <model.model>]
         \\
         \\Options:
         \\  --data, -d <path>   Data file or directory (default: ./data, fallback: built-in facts)
@@ -556,7 +556,7 @@ fn printUsageStdout(io: std.Io) void {
 fn printUsage() void {
     std.debug.print(
         \\Usage:
-        \\  gx_ai train [--data <file-or-dir>] [--out <model.model>]
+        \\  gx_ai train-qa [--data <file-or-dir>] [--out <model.model>]
         \\
         \\Options:
         \\  --data <path>   Data file or directory (default: ./data, fallback: built-in facts)

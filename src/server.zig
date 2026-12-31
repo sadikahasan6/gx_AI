@@ -7,7 +7,7 @@
 //!   POST /v1/chat/completions   OpenAI-compatible chat answer (no streaming)
 //!
 //! Usage:
-//!   gx_ai serve [--model <path>] [--host 127.0.0.1] [--port 8080]
+//!   gx_ai serve [--qa-model <path>] [--host 127.0.0.1] [--port 8080]
 //!   zig build serve -- --port 8080
 //!   zig build train -- --out gx_ai-local.model
 
@@ -326,8 +326,8 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             };
         } else if (std.mem.eql(u8, arg, "--host")) {
             host = try nextFlagValue(args, &i, val, "--host");
-        } else if (std.mem.eql(u8, arg, "--model")) {
-            model_path = try nextFlagValue(args, &i, val, "--model");
+        } else if (std.mem.eql(u8, arg, "--qa-model")) {
+            model_path = try nextFlagValue(args, &i, val, "--qa-model");
         } else if (std.mem.eql(u8, arg, "--data")) {
             data_path = try nextFlagValue(args, &i, val, "--data");
         } else if (std.mem.eql(u8, arg, "--lm-model")) {
@@ -2459,10 +2459,10 @@ fn envBool(env: Env, key: []const u8, default_value: bool) bool {
 
 const serve_usage =
     \\Usage:
-    \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--model <path>] [--data <dir>]
+    \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--qa-model <path>] [--data <dir>]
     \\
     \\Options:
-    \\  --model <path>      Trained QA or combined model (default: asset/gx_ai-local.model or GX_MODEL_PATH)
+    \\  --qa-model <path>   Trained QA or combined model (default: asset/gx_ai-local.model or GX_MODEL_PATH)
     \\  --data <path>       Facts file/dir (default: ./data or GX_DATA_DIR)
     \\  --docs <path>       Doc memory dir (.txt/.md) for grounded retrieval (default: ./docs or GX_DOCS_DIR)
     \\  --lm-model <path>   Optional LM model for hybrid fallback (or GX_LM_MODEL)
@@ -2492,7 +2492,7 @@ const serve_usage =
     \\
     \\Examples:
     \\  gx_ai train --out asset/gx_ai-local.model
-    \\  gx_ai serve --model asset/gx_ai-local.model --port 8080
+    \\  gx_ai serve --qa-model asset/gx_ai-local.model --port 8080
     \\
 ;
 
