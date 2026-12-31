@@ -28,7 +28,7 @@ If `--qa-model` is not given, `serve` tries `asset/gx_ai-local.model` by default
 ## Commands
 
 - `gx_ai init [name]` — create `.env`, sample `data/<name>.json`, and `models/`
-- `gx_ai train-qa [--data <file-or-dir>] [--out <model.model>] [--log <path>]` — train QA model from `.json`, `.jsonl`, `.txt`, or `.csv`
+- `gx_ai train-qa [--data <file-or-dir>] [--base <model.model>] [--out <model.model>] [--log <path>]` — train QA model from `.json`, `.jsonl`, `.txt`, or `.csv`; `--base` merges an existing QA bundle for incremental updates (new data wins on conflicts). Writes `<out>.manifest.json`.
 - `gx_ai serve [--host IP] [--port PORT] [--qa-model PATH] [--data DIR] [--docs DIR] [--lm-model PATH] [--lm-tok PATH] [--lm-octal] [--lm-float] [--lm-trinary] [--lm-mixed] [--trinary-text] [--history PATH] [--log <path>]` — start HTTP server & web chat UI
 - `gx_ai train-lm [options]` — train/run the scratch transformer LM (supports `--corpus`, `--bpe`, `--byte`, `--vocab`, `--steps`, `--accum`, `--threads`, `--schedule`, `--warmup`, `--save`, `--load`, `--tok`, `--log`, `--compact`, `--mixed-compact`, `--octal`, `--octal-train`, `--float`, `--trinary`, `--trinary-train`, `--binary`, `--binary-train`, `--mixed`, `--mixed-train`, `--save-every`, `--val`, `--eval-every`, `--eval-batches`, `--prompt`, `--gen`, `--temp`, `--context`, `--embed`, `--heads`, `--layers`, `--mlp`, `--lr`, `--grad-clip`, `--no-kv-cache`, `--export-ternary`, `--budget-mb`)
   - New models default to BPE tokenization (`--byte` forces raw 256-byte tokens), learning rate `0.003`, and gradient accumulation `8`.

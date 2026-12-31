@@ -9,12 +9,17 @@ const default_facts = @import("facts.zig").facts;
 pub const default_model_path = "asset/gx_ai-local.model";
 pub const default_data_dir = "data";
 
+var g_min_accuracy: ?f64 = null;
+
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
     const io = init.io;
 
     var out_path: []const u8 = default_model_path;
     var data_path: ?[]const u8 = null;
+    var base_path: ?[]const u8 = null;
     var log_path: ?[]const u8 = null;
+    g_min_accuracy = null;
+    var min_accuracy: ?f64 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const raw = args[i];
@@ -36,6 +41,20 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
                 if (i >= args.len) return argError("Missing value for --data");
                 break :blk args[i];
             };
+        } else if (std.mem.eql(u8, arg, "--base")) {
+            base_path = inline_val orelse blk: {
+                i += 1;
+                if (i >= args.len) return argError("Missing value for --base");
+                break :blk args[i];
+            };
+        } else if (std.mem.eql(u8, arg, "--min-accuracy")) {
+            const v = inline_val orelse blk: {
+                i += 1;
+                if (i >= args.len) return argError("Missing value for --min-accuracy");
+                break :blk args[i];
+            };
+            min_accuracy = std.fmt.parseFloat(f64, v) catch return argError("Invalid --min-accuracy value");
+            g_min_accuracy = min_accuracy;
         } else if (std.mem.eql(u8, arg, "--log")) {
             log_path = inline_val orelse blk: {
                 i += 1;
@@ -58,15 +77,23 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         facts.deinit(allocator);
     }
 
+    if (base_path) |bp| {
+        try loadBaseFacts(allocator, io, bp, &facts);
+    }
+
     if (data_path) |p| {
         try loadPath(allocator, io, p, &facts);
     } else {
-        // default: use ./data if present, else built-in facts
+        // default: use ./data if present, else built-in facts (only when no base)
         std.Io.Dir.cwd().access(io, default_data_dir, .{}) catch {
-            log.print("No --data given and no ./{s} dir found; using built-in facts ({d}).\n", .{ default_data_dir, default_facts.len });
-            for (default_facts) |f| _ = try addFactWithMeta(allocator, &facts, f.q, f.a, f.title, f.context);
+            if (facts.items.len > 0) {
+                log.print("No --data given and no ./{s} dir found; using {d} base fact(s).\n", .{ default_data_dir, facts.items.len });
+            } else {
+                log.print("No --data given and no ./{s} dir found; using built-in facts ({d}).\n", .{ default_data_dir, default_facts.len });
+                for (default_facts) |f| _ = try addFactWithMeta(allocator, &facts, f.q, f.a, f.title, f.context);
+            }
             try dedupeFacts(allocator, &facts);
-            try trainAndSave(allocator, io, facts.items, out_path);
+            try trainAndSave(allocator, io, facts.items, out_path, base_path, data_path);
             return;
         };
         try loadPath(allocator, io, default_data_dir, &facts);
@@ -83,11 +110,16 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         return error.NoFacts;
     }
 
-    log.print("Loaded {d} facts from {s}.\n", .{ facts.items.len, data_path orelse default_data_dir });
-    try trainAndSave(allocator, io, facts.items, out_path);
+    log.print("Loaded {d} facts total (source: {s}{s}{s}).\n", .{
+        facts.items.len,
+        if (base_path) |bp| bp else "",
+        if (base_path != null and data_path != null) " + " else "",
+        data_path orelse if (base_path == null) default_data_dir else "",
+    });
+    try trainAndSave(allocator, io, facts.items, out_path, base_path, data_path);
 }
 
-fn trainAndSave(allocator: std.mem.Allocator, io: std.Io, facts: []const qa.Fact, out_path: []const u8) !void {
+fn trainAndSave(allocator: std.mem.Allocator, io: std.Io, facts: []const qa.Fact, out_path: []const u8, base_path: ?[]const u8, data_path: ?[]const u8) !void {
     log.print("Training local model on {d} facts...\n", .{facts.len});
     var model = try qa.Model.init(allocator, facts.len);
     defer {
@@ -107,11 +139,124 @@ fn trainAndSave(allocator: std.mem.Allocator, io: std.Io, facts: []const qa.Fact
         std.Io.Dir.cwd().createDirPath(io, dir) catch {};
     }
 
+    const accuracy_pct = @as(f64, @floatFromInt(correct)) * 100.0 / @as(f64, @floatFromInt(@max(facts.len, 1)));
+    if (g_min_accuracy) |min_pct| {
+        if (accuracy_pct < min_pct) {
+            log.print("Training accuracy: {d}/{d} ({d:.1}%). Below --min-accuracy {d:.1}%; not saving model.\n", .{ correct, facts.len, accuracy_pct, min_pct });
+            return error.EvalFailed;
+        }
+    }
+
     qa.saveBundle(&model, io, out_path, facts) catch |err| {
         log.print("Could not save model to '{s}': {s}\n", .{ out_path, @errorName(err) });
         return err;
     };
-    log.print("Training accuracy: {d}/{d}. Saved model to {s}\n", .{ correct, facts.len, out_path });
+    log.print("Training accuracy: {d}/{d} ({d:.1}%). Saved model to {s}\n", .{ correct, facts.len, accuracy_pct, out_path });
+    writeManifest(io, allocator, out_path, facts.len, base_path, data_path) catch |err| {
+        log.print("Warning: could not write manifest for '{s}': {s}\n", .{ out_path, @errorName(err) });
+    };
+}
+
+fn hashPath(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![64]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    try hashPathInto(io, allocator, path, &hasher);
+    const digest = hasher.finalResult();
+    const hex = "0123456789abcdef";
+    var out: [64]u8 = undefined;
+    for (digest, 0..) |b, i| {
+        out[i * 2] = hex[b >> 4];
+        out[i * 2 + 1] = hex[b & 0x0f];
+    }
+    return out;
+}
+
+fn hashPathInto(io: std.Io, allocator: std.mem.Allocator, path: []const u8, hasher: *std.crypto.hash.sha2.Sha256) !void {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch {
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(32 * 1024 * 1024)) catch {
+            hasher.update(path);
+            return;
+        };
+        defer allocator.free(data);
+        hasher.update(path);
+        hasher.update("\x00");
+        hasher.update(data);
+        hasher.update("\x00");
+        return;
+    };
+    defer dir.close(io);
+
+    var names = std.ArrayList([]u8).empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const name_copy = try allocator.dupe(u8, entry.name);
+        errdefer allocator.free(name_copy);
+        try names.append(allocator, name_copy);
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    for (names.items) |name| {
+        const full = try std.fs.path.join(allocator, &.{ path, name });
+        defer allocator.free(full);
+        try hashPathInto(io, allocator, full, hasher);
+    }
+}
+
+fn writeManifest(io: std.Io, allocator: std.mem.Allocator, out_path: []const u8, fact_count: usize, base_path: ?[]const u8, data_path: ?[]const u8) !void {
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const manifest_path = try std.fmt.bufPrint(&path_buf, "{s}.manifest.json", .{out_path});
+
+    var data_hash: ?[64]u8 = null;
+    if (data_path) |dp| {
+        data_hash = hashPath(io, allocator, dp) catch null;
+    }
+
+    var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("{\n");
+    try w.writeAll("  \"version\": 1,\n");
+    try w.print("  \"fact_count\": {d},\n", .{fact_count});
+    try w.writeAll("  \"base\": ");
+    if (base_path) |bp| { try writeJsonString(w, bp); } else { try w.writeAll("null"); }
+    try w.writeAll(",\n  \"data\": ");
+    if (data_path) |dp| { try writeJsonString(w, dp); } else { try w.writeAll("null"); }
+    try w.writeAll(",\n  \"data_sha256\": ");
+    if (data_hash) |h| { try w.writeByte('"'); try w.writeAll(&h); try w.writeByte('"'); } else { try w.writeAll("null"); }
+    try w.writeAll(",\n  \"model\": ");
+    try writeJsonString(w, out_path);
+    try w.writeAll("\n}\n");
+
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.saving", .{manifest_path});
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    {
+        var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, out.written());
+    }
+    try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), manifest_path, io);
+    log.print("Wrote manifest to {s}\n", .{manifest_path});
+}
+
+fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| switch (c) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        else => if (c < 0x20) try w.print("\\u00{x:0>2}", .{c}) else try w.writeByte(c),
+    };
+    try w.writeByte('"');
 }
 
 const Stats = struct {
@@ -129,6 +274,19 @@ fn formatOf(path: []const u8) ?Format {
     if (std.mem.eql(u8, ext, ".txt")) return .txt;
     if (std.mem.eql(u8, ext, ".csv")) return .csv;
     return null;
+}
+
+fn loadBaseFacts(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact)) !void {
+    var bundle = qa.loadBundle(allocator, io, path) catch |err| {
+        log.print("Could not load base model '{s}': {s}\n", .{ path, @errorName(err) });
+        return err;
+    };
+    defer bundle.deinit(allocator);
+    var added: usize = 0;
+    for (bundle.facts) |f| {
+        if (try addFactWithMeta(allocator, facts, f.q, f.a, f.title, f.context)) added += 1;
+    }
+    log.print("Loaded {d} base fact(s) from {s}.\n", .{ added, path });
 }
 
 pub fn loadPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact)) !void {
@@ -549,8 +707,10 @@ fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     };
 }
 
+const SeenEntry = struct { a: []const u8, out_index: usize };
+
 fn dedupeFacts(allocator: std.mem.Allocator, facts: *std.ArrayList(qa.Fact)) !void {
-    var seen = std.StringHashMap([]const u8).init(allocator);
+    var seen = std.StringHashMap(SeenEntry).init(allocator);
     defer seen.deinit();
 
     var out: usize = 0;
@@ -559,21 +719,25 @@ fn dedupeFacts(allocator: std.mem.Allocator, facts: *std.ArrayList(qa.Fact)) !vo
     for (facts.items) |f| {
         const gop = try seen.getOrPut(f.q);
         if (!gop.found_existing) {
-            gop.value_ptr.* = f.a;
+            gop.value_ptr.* = .{ .a = f.a, .out_index = out };
             facts.items[out] = f;
             out += 1;
-        } else if (std.mem.eql(u8, gop.value_ptr.*, f.a)) {
+        } else if (std.mem.eql(u8, gop.value_ptr.a, f.a)) {
             duplicates += 1;
             freeFact(allocator, f);
         } else {
             conflicts += 1;
-            log.print("Warning: conflicting answers for \"{s}\" (kept answer differs).\n", .{f.q});
-            freeFact(allocator, f);
+            log.print("Warning: conflicting answers for \"{s}\" (kept newer answer).\n", .{f.q});
+            // Replace the earlier fact with the newer one.
+            const prev = facts.items[gop.value_ptr.out_index];
+            freeFact(allocator, prev);
+            facts.items[gop.value_ptr.out_index] = f;
+            gop.value_ptr.a = f.a;
         }
     }
     facts.shrinkRetainingCapacity(out);
     if (duplicates > 0 or conflicts > 0) {
-        log.print("Deduplicated: {d} duplicate(s) removed, {d} conflicting answer(s) ignored.\n", .{ duplicates, conflicts });
+        log.print("Deduplicated: {d} duplicate(s) removed, {d} conflict(s) resolved (newer kept).\n", .{ duplicates, conflicts });
     }
 }
 
@@ -585,11 +749,13 @@ fn argError(msg: []const u8) error{InvalidArgument} {
 fn printUsageStdout(io: std.Io) void {
     std.Io.File.stdout().writeStreamingAll(io,
         \\Usage:
-        \\  gx_ai train-qa [--data <file-or-dir>] [--out <model.model>] [--log <path>]
+        \\  gx_ai train-qa [--data <file-or-dir>] [--base <model.model>] [--out <model.model>] [--log <path>]
         \\
         \\Options:
         \\  --data, -d <path>   Data file or directory (default: ./data, fallback: built-in facts)
+        \\  --base <path>      Existing QA model bundle to merge as base facts (incremental)
         \\  --out, -o <path>    Output model file (default: asset/gx_ai-local.model)
+        \\  --min-accuracy <n>  Fail without saving if training accuracy is below n percent
         \\  --log <path>        Write terminal log lines to this file
         \\  --help, -h          Show this help
         \\
@@ -605,12 +771,14 @@ fn printUsageStdout(io: std.Io) void {
 fn printUsage() void {
     log.print(
         \\Usage:
-        \\  gx_ai train-qa [--data <file-or-dir>] [--out <model.model>] [--log <path>]
+        \\  gx_ai train-qa [--data <file-or-dir>] [--base <model.model>] [--out <model.model>] [--log <path>]
         \\
         \\Options:
         \\  --data <path>   Data file or directory (default: ./data, fallback: built-in facts)
-        \\  --out <path>    Output model file (default: {s})
-        \\  --log <path>    Write terminal log lines to this file
+        \\  --base <path>        Existing QA model bundle to merge as base facts (incremental)
+        \\  --out <path>         Output model file (default: {s})
+        \\  --min-accuracy <n>   Fail without saving if training accuracy is below n percent
+        \\  --log <path>         Write terminal log lines to this file
         \\
         \\Supported formats:
         \\  .json    [{{"q": "Question", "a": "Answer", "ttl": "...", "ctx": "..."}}] or {{"facts": [...]}}
