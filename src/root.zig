@@ -1,6 +1,7 @@
 //! gx_ai library root.
 //! Local QA model, web/CLI server, and experimental LM tools.
 
+pub const log = @import("log.zig");
 pub const qa = @import("qa.zig");
 pub const facts = @import("facts.zig");
 pub const server = @import("server.zig");
@@ -22,6 +23,7 @@ pub const trit_text = @import("trit_text.zig");
 pub const eval_cmd = @import("eval_cmd.zig");
 
 test {
+    _ = @import("log.zig");
     _ = @import("qa.zig");
     _ = @import("facts.zig");
     _ = @import("server.zig");

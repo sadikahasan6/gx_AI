@@ -9,6 +9,7 @@
 //!   zig build lm -Doptimize=ReleaseFast -- --load model.bin --prompt "The law of motion" --gen 120
 
 const std = @import("std");
+const log = @import("log.zig");
 const LanguageModel = @import("lm.zig").LanguageModel;
 const LanguageModelConfig = @import("lm.zig").Config;
 const ByteTokenizer = @import("tokenizer.zig").ByteTokenizer;
@@ -38,6 +39,7 @@ const Options = struct {
     save_path: ?[]const u8 = null,
     load_path: ?[]const u8 = null,
     tok_path: ?[]const u8 = null,
+    log_path: ?[]const u8 = null,
     bundle_path: ?[]const u8 = null,
     export_ternary_path: ?[]const u8 = null,
     budget_mb: ?f64 = null,
@@ -99,6 +101,9 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
         return err;
     };
 
+    try log.init(io, opts.log_path);
+    defer log.deinit();
+
     const threads = if (opts.threads == 0) (std.Thread.getCpuCount() catch 1) else opts.threads;
     @import("lm.zig").setThreads(threads);
 
@@ -130,7 +135,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
             bpe = b.tok;
             b.tok = null;
             b.deinit();
-            std.debug.print("Loaded LM bundle from {s} ({d} parameters, vocab {d}, step {d})\n", .{
+            log.print("Loaded LM bundle from {s} ({d} parameters, vocab {d}, step {d})\n", .{
                 bp,
                 loaded_model.?.parameterCount(),
                 if (bpe) |*t| t.vocabSize() else ByteTokenizer.vocab_size,
@@ -147,7 +152,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
                     bundle.tok = null;
                     bundle.moved = true;
                     bundle.deinit();
-                    std.debug.print("Loaded LM bundle from {s} ({d} parameters, vocab {d}, step {d})\n", .{
+                    log.print("Loaded LM bundle from {s} ({d} parameters, vocab {d}, step {d})\n", .{
                         bp,
                         loaded_model.?.parameterCount(),
                         if (bpe) |*t| t.vocabSize() else ByteTokenizer.vocab_size,
@@ -162,7 +167,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
         if (opts.tok_path) |tp| {
             bpe = BpeTokenizer.load(allocator, io, tp) catch null;
             if (bpe) |*t| {
-                std.debug.print("Loaded BPE tokenizer from {s} (vocab {d})\n", .{ tp, t.vocabSize() });
+                log.print("Loaded BPE tokenizer from {s} (vocab {d})\n", .{ tp, t.vocabSize() });
             }
         }
     }
@@ -170,11 +175,11 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
     if (bpe == null and opts.use_bpe and (!loaded_any or opts.bpe_explicit)) {
         var t = try BpeTokenizer.init(allocator);
         try t.train(corpus, opts.vocab_size);
-        std.debug.print("Trained BPE tokenizer (vocab {d})\n", .{t.vocabSize()});
+        log.print("Trained BPE tokenizer (vocab {d})\n", .{t.vocabSize()});
         bpe = t;
         if (opts.tok_path) |tp| {
             try bpe.?.save(io, tp);
-            std.debug.print("Saved tokenizer to {s}\n", .{tp});
+            log.print("Saved tokenizer to {s}\n", .{tp});
         }
     }
 
@@ -182,7 +187,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
 
     var model = if (loaded_model) |m| m else if (opts.load_path) |path| blk: {
         var loaded = try LanguageModel.load(allocator, io, path);
-        std.debug.print("Loaded model from {s} ({d} parameters)\n", .{ path, loaded.parameterCount() });
+        log.print("Loaded model from {s} ({d} parameters)\n", .{ path, loaded.parameterCount() });
         break :blk loaded;
     } else blk: {
         const cfg = LanguageModelConfig{
@@ -195,18 +200,18 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
             .learning_rate = opts.learning_rate,
         };
         var fresh = try LanguageModel.init(allocator, cfg, rng);
-        std.debug.print("Created model: {d} parameters (vocab {d})\n", .{ fresh.parameterCount(), vocab_size });
+        log.print("Created model: {d} parameters (vocab {d})\n", .{ fresh.parameterCount(), vocab_size });
         break :blk fresh;
     };
     defer model.deinit();
     if (opts.lr_given) model.config.learning_rate = opts.learning_rate;
     if (bpe) |*t| {
         if (t.vocabSize() != model.config.vocab_size) {
-            std.debug.print("Tokenizer vocab {d} does not match model vocab {d}.\n", .{ t.vocabSize(), model.config.vocab_size });
+            log.print("Tokenizer vocab {d} does not match model vocab {d}.\n", .{ t.vocabSize(), model.config.vocab_size });
             return error.InvalidValue;
         }
     } else if (model.config.vocab_size != ByteTokenizer.vocab_size) {
-        std.debug.print("Model expects vocab {d}; load its BPE tokenizer with --tok or use its bundle.\n", .{model.config.vocab_size});
+        log.print("Model expects vocab {d}; load its BPE tokenizer with --tok or use its bundle.\n", .{model.config.vocab_size});
         return error.InvalidValue;
     }
 
@@ -214,22 +219,22 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
         if (opts.budget_mb) |mb| {
             const budget_bytes: usize = @intFromFloat(@max(0.0, mb * 1024.0 * 1024.0));
             var plan = model.planQuantization(allocator, budget_bytes) catch |err| {
-                std.debug.print("LP quant plan failed: {s} (budget {d} bytes)\n", .{@errorName(err), budget_bytes});
+                log.print("LP quant plan failed: {s} (budget {d} bytes)\n", .{@errorName(err), budget_bytes});
                 if (err == error.BudgetTooSmall) {
-                    std.debug.print("Even the smallest all-ternary plan exceeds the budget; try --budget-mb larger.\n", .{});
+                    log.print("Even the smallest all-ternary plan exceeds the budget; try --budget-mb larger.\n", .{});
                 }
                 return error.InvalidValue;
             };
             defer plan.deinit(allocator);
-            std.debug.print("LP quant plan: budget={d:.2} MB target_bytes={d} planned_bytes={d} objective={d:.6}\n", .{ mb, budget_bytes, plan.total_bytes, plan.objective });
+            log.print("LP quant plan: budget={d:.2} MB target_bytes={d} planned_bytes={d} objective={d:.6}\n", .{ mb, budget_bytes, plan.total_bytes, plan.objective });
             var kept: usize = 0;
             for (plan.keep_f32) |k| { if (k) kept += 1; }
-            std.debug.print("  kept_f32_params={d}/{d}\n", .{ kept, plan.keep_f32.len });
+            log.print("  kept_f32_params={d}/{d}\n", .{ kept, plan.keep_f32.len });
             try model.saveTernaryPlanned(io, tp, &plan);
-            std.debug.print("Exported planned ternary model to {s}\n", .{tp});
+            log.print("Exported planned ternary model to {s}\n", .{tp});
         } else {
             try model.saveTernary(io, tp);
-            std.debug.print("Exported ternary model to {s} (1.58-bit weights)\n", .{tp});
+            log.print("Exported ternary model to {s} (1.58-bit weights)\n", .{tp});
         }
         return;
     }
@@ -237,7 +242,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
     const should_train = opts.load_path == null or opts.corpus_path != null;
     if (should_train and (model.w_out.data_freed or !model.w_out.data_owned)) {
         try model.inflateForTraining();
-        std.debug.print("Expanded read-only/packed model into trainable float weights.\n", .{});
+        log.print("Expanded read-only/packed model into trainable float weights.\n", .{});
     }
     const explicit_train = opts.binary_train or opts.trinary_train or opts.mixed_train or opts.octal_train or opts.float;
     const saved_precision = model.precision_mode;
@@ -252,7 +257,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
         trinary_train = saved_precision == .trinary;
         mixed_train = saved_precision == .mixed;
         octal_train = saved_precision == .octal;
-        std.debug.print("Restored training precision mode: {s}\n", .{@tagName(saved_precision)});
+        log.print("Restored training precision mode: {s}\n", .{@tagName(saved_precision)});
     }
     const active_train_precision: @import("lm.zig").PrecisionMode = if (binary_train)
         .binary
@@ -286,19 +291,19 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
     const octal_infer = infer_precision == .octal or infer_precision == .unknown;
     if (binary_train) {
         model.setBinaryTraining(true);
-        std.debug.print("Binary-aware training enabled (2-level sign weights with straight-through gradients).\n", .{});
+        log.print("Binary-aware training enabled (2-level sign weights with straight-through gradients).\n", .{});
     }
     if (trinary_train) {
         model.setTrinaryTraining(true);
-        std.debug.print("Trinary-aware training enabled (ternary weights with straight-through gradients).\n", .{});
+        log.print("Trinary-aware training enabled (ternary weights with straight-through gradients).\n", .{});
     }
     if (mixed_train) {
         model.setMixedTraining(true);
-        std.debug.print("Mixed training enabled (trinary MLP inside octal attention/output).\n", .{});
+        log.print("Mixed training enabled (trinary MLP inside octal attention/output).\n", .{});
     }
     if (octal_train) {
         model.setOctalTraining(true);
-        std.debug.print("Octal-aware training enabled (8-level weights with straight-through gradients).\n", .{});
+        log.print("Octal-aware training enabled (8-level weights with straight-through gradients).\n", .{});
     }
 
     const tokens = if (bpe) |*t|
@@ -318,7 +323,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
         else
             try ByteTokenizer.encode(allocator, eval_corpus);
         if (eval_tokens.?.len <= model.config.context_len) {
-            std.debug.print("Validation corpus is too small: need more than {d} tokens.\n", .{model.config.context_len});
+            log.print("Validation corpus is too small: need more than {d} tokens.\n", .{model.config.context_len});
             return error.CorpusTooSmall;
         }
     }
@@ -339,7 +344,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
     if (should_train) {
         const block = model.config.context_len;
         if (tokens.len <= block) {
-            std.debug.print("Corpus is too small: need more than {d} tokens.\n", .{block});
+            log.print("Corpus is too small: need more than {d} tokens.\n", .{block});
             return error.CorpusTooSmall;
         }
 
@@ -347,10 +352,10 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
         if (start_step == 0) {
             if (resume_progress) |p| {
                 start_step = p.step;
-                std.debug.print("Resuming from step {d} (target {d}).\n", .{ p.step, opts.steps });
+                log.print("Resuming from step {d} (target {d}).\n", .{ p.step, opts.steps });
             }
         } else {
-            std.debug.print("Resuming from step {d} (target {d}, optimizer state restored).\n", .{ start_step, opts.steps });
+            log.print("Resuming from step {d} (target {d}, optimizer state restored).\n", .{ start_step, opts.steps });
         }
         if (resume_progress) |p| {
             if (!opts.lr_given) {
@@ -369,7 +374,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
         final_step = start_step;
 
         if (start_step >= opts.steps) {
-            std.debug.print("Already at step {d} (target {d}); nothing to train.\n", .{ start_step, opts.steps });
+            log.print("Already at step {d} (target {d}); nothing to train.\n", .{ start_step, opts.steps });
             if (eval_tokens) |et| {
                 const val = try evalMetrics(&model, allocator, bpe_ptr, et, block, opts.eval_batches);
                 printVal(val, start_step);
@@ -381,7 +386,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
             lr_base = plan.base;
             saved_schedule = plan.schedule;
             saved_warmup = plan.warmup;
-            std.debug.print(
+            log.print(
                 "Training on {d} tokens from step {d} to {d} (context {d}, accum {d}, threads {d}, schedule {s})...\n",
                 .{ tokens.len, start_step, opts.steps, block, accum, threads, @tagName(opts.schedule) },
             );
@@ -409,7 +414,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
                 last_train_loss = loss;
                 final_step = step + 1;
                 if (step == start_step or (step + 1) % 10 == 0 or step + 1 == opts.steps) {
-                    std.debug.print("step {d:>5}  loss {d:.4} nats/tok  {d:.3} bits/byte  lr {d:.5}\n", .{ step + 1, loss, bitsPerByte(loss, step_bpt), model.config.learning_rate });
+                    log.print("step {d:>5}  loss {d:.4} nats/tok  {d:.3} bits/byte  lr {d:.5}\n", .{ step + 1, loss, bitsPerByte(loss, step_bpt), model.config.learning_rate });
                 }
                 if (eval_tokens) |et| {
                     if (opts.eval_every > 0 and ((step + 1) % opts.eval_every == 0 or step + 1 == opts.steps)) {
@@ -423,24 +428,24 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
                     if (cp) |p| {
                         try lm_bundle.saveCheckpoint(allocator, io, p, &model, if (bpe) |*t| t else null);
                         writeProgress(allocator, io, p, step + 1, model.config.learning_rate, lr_base, saved_schedule, saved_warmup);
-                        std.debug.print("  checkpoint saved to {s} (step {d})\n", .{ p, step + 1 });
+                        log.print("  checkpoint saved to {s} (step {d})\n", .{ p, step + 1 });
                     }
                 }
             }
             if (last_val) |v| {
-                std.debug.print(
+                log.print(
                     "metric: vocab {d}  bytes/tok {d:.3}  train {d:.4} nats/tok  {d:.3} bits/byte  val {d:.4} nats/tok  {d:.3} bits/byte  step {d}\n",
                     .{ vocab_size, corpus_bytes_per_token, last_train_loss, bitsPerByte(last_train_loss, corpus_bytes_per_token), v.loss, bitsPerByte(v.loss, v.bytes_per_token), final_step },
                 );
             } else {
-                std.debug.print(
+                log.print(
                     "metric: vocab {d}  bytes/tok {d:.3}  train {d:.4} nats/tok  {d:.3} bits/byte  step {d}\n",
                     .{ vocab_size, corpus_bytes_per_token, last_train_loss, bitsPerByte(last_train_loss, corpus_bytes_per_token), final_step },
                 );
             }
         }
     } else {
-        std.debug.print("Skipping training (loaded model, no --corpus given).\n", .{});
+        log.print("Skipping training (loaded model, no --corpus given).\n", .{});
         if (final_step == 0) {
             if (resume_progress) |p| final_step = p.step;
         }
@@ -460,13 +465,13 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
     if (out_path) |path| {
         if (opts.mixed_compact) {
             try lm_bundle.saveMixed(allocator, io, path, &model, if (bpe) |*t| t else null);
-            std.debug.print("Saved mixed packed model to {s} (step {d}, packed mixed)\n", .{ path, final_step });
+            log.print("Saved mixed packed model to {s} (step {d}, packed mixed)\n", .{ path, final_step });
         } else if (opts.compact or !should_train) {
             try lm_bundle.save(allocator, io, path, &model, if (bpe) |*t| t else null);
-            std.debug.print("Saved model to {s} (step {d}, compact f32)\n", .{ path, final_step });
+            log.print("Saved model to {s} (step {d}, compact f32)\n", .{ path, final_step });
         } else {
             try lm_bundle.saveCheckpoint(allocator, io, path, &model, if (bpe) |*t| t else null);
-            std.debug.print("Saved model to {s} (step {d}, checkpoint w/ Adam)\n", .{ path, final_step });
+            log.print("Saved model to {s} (step {d}, checkpoint w/ Adam)\n", .{ path, final_step });
         }
         if (should_train and !opts.mixed_compact) writeProgress(allocator, io, path, final_step, model.config.learning_rate, lr_base, saved_schedule, saved_warmup);
     }
@@ -474,25 +479,25 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
     if (opts.tok_path) |tp| {
         if (bpe) |*t| {
             try t.save(io, tp);
-            std.debug.print("Saved tokenizer to {s}\n", .{tp});
+            log.print("Saved tokenizer to {s}\n", .{tp});
         }
     }
 
     if (binary_infer) {
         try model.enableBinaryInference();
-        std.debug.print("Binary inference enabled for dense layers (2-level sign weights, int8 rows).\n", .{});
+        log.print("Binary inference enabled for dense layers (2-level sign weights, int8 rows).\n", .{});
     }
     if (mixed_infer) {
         try model.enableMixedInference();
-        std.debug.print("Mixed inference enabled (trinary MLP inside octal attention/output).\n", .{});
+        log.print("Mixed inference enabled (trinary MLP inside octal attention/output).\n", .{});
     }
     if (trinary_infer) {
         try model.enableTrinaryInference();
-        std.debug.print("Trinary inference enabled for dense layers.\n", .{});
+        log.print("Trinary inference enabled for dense layers.\n", .{});
     }
     if (octal_infer) {
         try model.enableOctalInference();
-        std.debug.print("Octal inference enabled for dense layers.\n", .{});
+        log.print("Octal inference enabled for dense layers.\n", .{});
     }
 
     const prompt_tokens = if (bpe) |*t|
@@ -502,7 +507,7 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
     defer allocator.free(prompt_tokens);
     if (opts.kv_cache and !model.w_out.data_freed) {
         try model.enableKvCache(.f16, model.config.context_len);
-        std.debug.print("Persistent KV cache enabled (f16).\n", .{});
+        log.print("Persistent KV cache enabled (f16).\n", .{});
     }
     const gen_started = std.Io.Clock.Timestamp.now(io, .awake);
     const out_tokens = try model.generate(allocator, prompt_tokens, opts.gen, opts.temperature, rng);
@@ -513,11 +518,11 @@ pub fn run(init: std.process.Init, _allocator: std.mem.Allocator, args: []const 
     else
         try ByteTokenizer.decode(allocator, out_tokens);
     defer allocator.free(generated);
-    std.debug.print("\nPrompt: {s}\n---\n{s}\n", .{ opts.prompt, generated });
+    log.print("\nPrompt: {s}\n---\n{s}\n", .{ opts.prompt, generated });
     const kept_prompt = @min(prompt_tokens.len, model.config.context_len);
     const new_tokens = if (out_tokens.len > kept_prompt) out_tokens.len - kept_prompt else 0;
     const gen_s = @as(f64, @floatFromInt(gen_ns)) / 1_000_000_000.0;
-    std.debug.print("Debug: source=lm confidence=n/a latency_ms={d:.1} tok/s={d:.1}\n", .{
+    log.print("Debug: source=lm confidence=n/a latency_ms={d:.1} tok/s={d:.1}\n", .{
         gen_s * 1000.0,
         @as(f64, @floatFromInt(new_tokens)) / gen_s,
     });
@@ -527,7 +532,7 @@ fn flagValue(args: []const []const u8, i: *usize, inline_val: ?[]const u8, name:
     if (inline_val) |v| return v;
     i.* += 1;
     if (i.* >= args.len) {
-        std.debug.print("Missing value for {s}.\n", .{name});
+        log.print("Missing value for {s}.\n", .{name});
         return error.MissingValue;
     }
     return args[i.*];
@@ -536,7 +541,7 @@ fn flagValue(args: []const []const u8, i: *usize, inline_val: ?[]const u8, name:
 fn parseUsizeFlag(args: []const []const u8, i: *usize, inline_val: ?[]const u8, name: []const u8) !usize {
     const raw = try flagValue(args, i, inline_val, name);
     return std.fmt.parseInt(usize, raw, 10) catch {
-        std.debug.print("Invalid integer for {s}: {s}\n", .{ name, raw });
+        log.print("Invalid integer for {s}: {s}\n", .{ name, raw });
         return error.InvalidValue;
     };
 }
@@ -544,7 +549,7 @@ fn parseUsizeFlag(args: []const []const u8, i: *usize, inline_val: ?[]const u8, 
 fn parseFloatFlag(args: []const []const u8, i: *usize, inline_val: ?[]const u8, name: []const u8) !f64 {
     const raw = try flagValue(args, i, inline_val, name);
     return std.fmt.parseFloat(f64, raw) catch {
-        std.debug.print("Invalid number for {s}: {s}\n", .{ name, raw });
+        log.print("Invalid number for {s}: {s}\n", .{ name, raw });
         return error.InvalidValue;
     };
 }
@@ -572,6 +577,8 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.load_path = try flagValue(args, &i, val, "--load");
         } else if (std.mem.eql(u8, arg, "--tok")) {
             opts.tok_path = try flagValue(args, &i, val, "--tok");
+        } else if (std.mem.eql(u8, arg, "--log")) {
+            opts.log_path = try flagValue(args, &i, val, "--log");
         } else if (std.mem.eql(u8, arg, "--bpe")) {
             opts.use_bpe = true;
             opts.bpe_explicit = true;
@@ -620,7 +627,7 @@ fn parseArgs(args: []const []const u8) !Options {
             else if (std.mem.eql(u8, s, "cosine"))
                 .cosine
             else {
-                std.debug.print("Invalid schedule: {s} (use cosine, linear, or constant)\n", .{s});
+                log.print("Invalid schedule: {s} (use cosine, linear, or constant)\n", .{s});
                 return error.InvalidValue;
             };
             opts.schedule_given = true;
@@ -658,7 +665,7 @@ fn parseArgs(args: []const []const u8) !Options {
         } else if (std.mem.eql(u8, arg, "--no-kv-cache")) {
             opts.kv_cache = false;
         } else {
-            std.debug.print("Unknown argument: {s}\n", .{raw});
+            log.print("Unknown argument: {s}\n", .{raw});
             return error.UnknownArgument;
         }
     }
@@ -821,7 +828,7 @@ const EvalMetrics = struct {
 };
 
 fn printVal(metrics: EvalMetrics, step: usize) void {
-    std.debug.print("val loss {d:.4} nats/tok  {d:.3} bits/byte (step {d})\n", .{
+    log.print("val loss {d:.4} nats/tok  {d:.3} bits/byte (step {d})\n", .{
         metrics.loss,
         bitsPerByte(metrics.loss, metrics.bytes_per_token),
         step,
@@ -886,7 +893,7 @@ fn loadCorpus(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 
             try out.append(allocator, '\n');
         }
         if (out.items.len == 0) return error.EmptyCorpus;
-        std.debug.print("Loaded corpus from dir {s} ({d} files, {d} bytes)\n", .{ path, names.items.len, out.items.len });
+        log.print("Loaded corpus from dir {s} ({d} files, {d} bytes)\n", .{ path, names.items.len, out.items.len });
         return out.toOwnedSlice(allocator);
     } else |_| {
         return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024));
@@ -901,6 +908,9 @@ const usage_text =
     \\  --save <path>     Save trained model bundle (also --out / -o / --bundle)
     \\  --load <path>     Load a saved model bundle or raw LM file
     \\  --tok <path>      Load/save a separate BPE tokenizer file
+    \\  --log <path>      Write terminal log lines to this file
+    \\  --export-ternary <path> Export a ternary-quantized model
+    \\  --budget-mb <n>   Memory budget for ternary export in MB
     \\  --bpe             Train a BPE tokenizer on the corpus (default for new models)
     \\  --byte            Use byte-level tokens (256 vocab) instead of BPE
     \\  --vocab <n>       BPE vocabulary size (default: 512)
@@ -1049,10 +1059,12 @@ test "lm CLI defaults favor BPE, lower LR, and real accumulation" {
     try std.testing.expectEqual(@as(usize, 100), opts.eval_every);
     try std.testing.expectEqual(@as(usize, 8), opts.eval_batches);
     try std.testing.expect(opts.eval_path == null);
+    try std.testing.expect(opts.log_path == null);
 
     const custom = try parseArgs(&.{
         "--byte", "--vocab", "2048", "--lr", "0.001", "--accum", "16",
         "--val", "val.txt", "--eval-every", "50", "--eval-batches", "4", "--steps", "100",
+        "--log", "run.log",
     });
     try std.testing.expect(!custom.use_bpe);
     try std.testing.expect(custom.bpe_explicit);
@@ -1063,6 +1075,7 @@ test "lm CLI defaults favor BPE, lower LR, and real accumulation" {
     try std.testing.expectEqual(@as(usize, 50), custom.eval_every);
     try std.testing.expectEqual(@as(usize, 4), custom.eval_batches);
     try std.testing.expectEqual(@as(usize, 100), custom.steps);
+    try std.testing.expectEqualStrings("run.log", custom.log_path.?);
 }
 
 test "evalLoss is deterministic and tracks training progress" {

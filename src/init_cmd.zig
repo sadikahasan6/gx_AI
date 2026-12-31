@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("log.zig");
 
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
     const io = init.io;
@@ -16,16 +17,16 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             return;
         }
         if (std.mem.startsWith(u8, first, "-")) {
-            std.debug.print("Unknown argument: {s}\nUsage: gx_ai init [name]\n", .{first});
+            log.print("Unknown argument: {s}\nUsage: gx_ai init [name]\n", .{first});
             return error.UnknownArgument;
         }
         if (args.len > 1) {
-            std.debug.print("Too many arguments.\nUsage: gx_ai init [name]\n", .{});
+            log.print("Too many arguments.\nUsage: gx_ai init [name]\n", .{});
             return error.TooManyArguments;
         }
         if (first.len > 0) name = first;
     } else {
-        std.debug.print("Model name (default: gx_ai): ", .{});
+        log.print("Model name (default: gx_ai): ", .{});
         if (try readLine(allocator, io)) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r\n");
             if (trimmed.len > 0) name = trimmed;
@@ -147,9 +148,10 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\## Commands and flags
         \\
         \\- `gx_ai init [name]` — create `.env`, sample data, `README.md`, and `models/`
-        \\- `gx_ai train-qa --data <file-or-dir> --out <model.model>` — train QA model (`.json/.jsonl/.txt/.csv`)
+        \\- `gx_ai train-qa --data <file-or-dir> --out <model.model> [--log <path>]` — train QA model (`.json/.jsonl/.txt/.csv`)
         \\- `gx_ai serve [options]` — start local HTTP server + web UI
         \\  - `--host <ip>` `--port <n>`
+        \\  - `--log <path>` write terminal log lines to a file (terminal log includes UTC date and time)
         \\  - `--qa-model <path>` trained QA/combined model
         \\  - `--data <dir>` training data dir
         \\  - `--docs <dir>` doc memory dir
@@ -173,26 +175,27 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         \\  - `--eval-every <n>` validation loss interval
         \\  - `--save-every <n>` checkpoint interval
         \\  - `--save <path>` / `--load <path>` / `--tok <path>` model and tokenizer save/load
+        \\  - `--log <path>` write terminal log lines to a file
         \\  - `--prompt <text>` / `--gen <n>` / `--temp <x>` generation
         \\  - `--no-kv-cache` disable persistent KV cache during generation
         \\  - `--grad-clip <x>` gradient clipping norm
         \\  - `--compact` / `--mixed-compact` inference-only or packed mixed save
         \\  - `--bpe` / `--byte` tokenizer mode
         \\  - `--octal-train` / `--trinary-train` / `--binary-train` / `--mixed-train` / `--float`
-        \\- `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model>`
-        \\- `gx_ai qa-merge --out <merged.model> <chunk1.model> <chunk2.model> ...`
-        \\- `gx_ai eval --qa-model <path> [--set PATH] [--verbose] [--json] [--min-qa PCT] [--min-fallback PCT]`
+        \\- `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model> [--log <path>]`
+        \\- `gx_ai qa-merge --out <merged.model> [--log <path>] <chunk1.model> <chunk2.model> ...`
+        \\- `gx_ai eval --qa-model <path> [--set PATH] [--verbose] [--json] [--min-qa PCT] [--min-fallback PCT] [--log <path>]`
         \\- `gx_ai version` / `gx_ai upgrade`
         \\
     , .{ display_name, safe, safe, safe, safe, safe, safe });
     try writeFileIfMissing(io, "README.md", readme);
 
-    std.debug.print("Initialized gx_ai project.\n", .{});
-    std.debug.print("  .env\n", .{});
-    std.debug.print("  {s}\n", .{data_path});
-    std.debug.print("  README.md\n", .{});
-    std.debug.print("  models/\n", .{});
-    std.debug.print("\nNext:\n  gx_ai train-qa --data data --out models/{s}.model\n  gx_ai serve --qa-model models/{s}.model\n", .{ safe, safe });
+    log.print("Initialized gx_ai project.\n", .{});
+    log.print("  .env\n", .{});
+    log.print("  {s}\n", .{data_path});
+    log.print("  README.md\n", .{});
+    log.print("  models/\n", .{});
+    log.print("\nNext:\n  gx_ai train-qa --data data --out models/{s}.model\n  gx_ai serve --qa-model models/{s}.model\n", .{ safe, safe });
 }
 
 /// Make a name safe for one `.env` line and text files: control characters
@@ -215,7 +218,7 @@ fn writeFileIfMissing(io: std.Io, path: []const u8, content: []const u8) !void {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = content });
         return;
     };
-    std.debug.print("  (skip existing {s})\n", .{path});
+    log.print("  (skip existing {s})\n", .{path});
 }
 
 test "display name is safe for .env lines" {

@@ -28,16 +28,17 @@ If `--qa-model` is not given, `serve` tries `asset/gx_ai-local.model` by default
 ## Commands
 
 - `gx_ai init [name]` — create `.env`, sample `data/<name>.json`, and `models/`
-- `gx_ai train-qa [--data <file-or-dir>] [--out <model.model>]` — train QA model from `.json`, `.jsonl`, `.txt`, or `.csv`
-- `gx_ai serve [--host IP] [--port PORT] [--qa-model PATH] [--data DIR] [--docs DIR] [--lm-model PATH] [--lm-tok PATH] [--lm-octal] [--lm-float] [--lm-trinary] [--lm-mixed] [--trinary-text] [--history PATH]` — start HTTP server & web chat UI
-- `gx_ai train-lm [options]` — train/run the scratch transformer LM (supports `--corpus`, `--bpe`, `--byte`, `--vocab`, `--steps`, `--accum`, `--threads`, `--schedule`, `--warmup`, `--save`, `--load`, `--tok`, `--compact`, `--mixed-compact`, `--octal`, `--octal-train`, `--float`, `--trinary`, `--trinary-train`, `--binary`, `--binary-train`, `--mixed`, `--mixed-train`, `--save-every`, `--val`, `--eval-every`, `--eval-batches`, `--prompt`, `--gen`, `--temp`, `--context`, `--embed`, `--heads`, `--layers`, `--mlp`, `--lr`, `--grad-clip`, `--no-kv-cache`, `--export-ternary`, `--budget-mb`)
+- `gx_ai train-qa [--data <file-or-dir>] [--out <model.model>] [--log <path>]` — train QA model from `.json`, `.jsonl`, `.txt`, or `.csv`
+- `gx_ai serve [--host IP] [--port PORT] [--qa-model PATH] [--data DIR] [--docs DIR] [--lm-model PATH] [--lm-tok PATH] [--lm-octal] [--lm-float] [--lm-trinary] [--lm-mixed] [--trinary-text] [--history PATH] [--log <path>]` — start HTTP server & web chat UI
+- `gx_ai train-lm [options]` — train/run the scratch transformer LM (supports `--corpus`, `--bpe`, `--byte`, `--vocab`, `--steps`, `--accum`, `--threads`, `--schedule`, `--warmup`, `--save`, `--load`, `--tok`, `--log`, `--compact`, `--mixed-compact`, `--octal`, `--octal-train`, `--float`, `--trinary`, `--trinary-train`, `--binary`, `--binary-train`, `--mixed`, `--mixed-train`, `--save-every`, `--val`, `--eval-every`, `--eval-batches`, `--prompt`, `--gen`, `--temp`, `--context`, `--embed`, `--heads`, `--layers`, `--mlp`, `--lr`, `--grad-clip`, `--no-kv-cache`, `--export-ternary`, `--budget-mb`)
   - New models default to BPE tokenization (`--byte` forces raw 256-byte tokens), learning rate `0.003`, and gradient accumulation `8`.
   - Resuming without `--lr` continues from the checkpoint's saved learning rate (no warmup restart or LR jump); `--lr` explicitly resets it.
   - `--val <path>` prints deterministic held-out loss before training, every `--eval-every` steps, and at the end.
-- `gx_ai rlm [options]` — train/run the constant-state recurrent LM prototype (supports `--corpus`, `--save`/`--out`, `--load`, `--prompt`, `--steps`, `--gen`, `--temp`, `--embed`, `--hidden`, `--layers`, `--lr`)
-- `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model>` — merge QA, LM, and optional BPE tokenizer into one bundle
-- `gx_ai qa-merge --out <merged.model> <chunk1.model> <chunk2.model> ...` — merge QA model chunks into one QA model (facts and classifier rows are combined; duplicate questions are kept once)
-- `gx_ai eval [--qa-model PATH] [--set PATH] [--verbose] [--json] [--min-qa PCT] [--min-fallback PCT]` — run the golden QA eval set (`eval/golden.json` by default) and report QA accuracy, safe-fallback rate, and regressions. Default model: `asset/gx_ai-local.model`. `--min-qa` / `--min-fallback` make the command exit with code 1 when a rate is below the given percent.
+- `gx_ai rlm [options]` — train/run the constant-state recurrent LM prototype (supports `--corpus`, `--save`/`--out`, `--load`, `--prompt`, `--steps`, `--gen`, `--temp`, `--embed`, `--hidden`, `--layers`, `--lr`, `--log`)
+- `gx_ai merge --qa <qa.model> --lm <lm.model> [--tok <tok.bin>] --out <combined.model> [--log <path>]` — merge QA, LM, and optional BPE tokenizer into one bundle
+- `gx_ai qa-merge --out <merged.model> [--log <path>] <chunk1.model> <chunk2.model> ...` — merge QA model chunks into one QA model (facts and classifier rows are combined; duplicate questions are kept once)
+- `gx_ai eval [--qa-model PATH] [--set PATH] [--verbose] [--json] [--min-qa PCT] [--min-fallback PCT] [--log <path>]` — run the golden QA eval set (`eval/golden.json` by default) and report QA accuracy, safe-fallback rate, and regressions. Default model: `asset/gx_ai-local.model`. `--min-qa` / `--min-fallback` make the command exit with code 1 when a rate is below the given percent.
+- All commands that log to the terminal prefix each line with the UTC date and time (`YYYY-MM-DD HH:MM:SS`). Add `--log <path>` to write the same lines to a file.
 - `gx_ai version` / `gx_ai upgrade` — print version (from `build.zig.zon`) or upgrade
 
 ### LM flags (quick reference)
@@ -54,6 +55,7 @@ If `--qa-model` is not given, `serve` tries `asset/gx_ai-local.model` by default
 - `--eval-every <n>` — print validation loss every N steps (needs `--val`)
 - `--save-every <n>` — checkpoint every N steps
 - `--save <path>` / `--load <path>` — save or resume model (`--out`, `-o`, and `--bundle` are aliases for `--save`)
+- `--log <path>` — write terminal log lines to this file
 - `--lr <x>` — learning rate (default `0.003`)
 - `--grad-clip <x>` — gradient clipping norm (`0` disables)
 - `--tok <path>` — save/load a separate BPE tokenizer file

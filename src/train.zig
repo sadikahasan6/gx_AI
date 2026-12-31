@@ -2,6 +2,7 @@
 //! Reads training data from JSON, JSONL, TXT or CSV files and saves a separate .model file.
 
 const std = @import("std");
+const log = @import("log.zig");
 const qa = @import("qa.zig");
 const default_facts = @import("facts.zig").facts;
 
@@ -13,6 +14,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
 
     var out_path: []const u8 = default_model_path;
     var data_path: ?[]const u8 = null;
+    var log_path: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const raw = args[i];
@@ -34,12 +36,21 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
                 if (i >= args.len) return argError("Missing value for --data");
                 break :blk args[i];
             };
+        } else if (std.mem.eql(u8, arg, "--log")) {
+            log_path = inline_val orelse blk: {
+                i += 1;
+                if (i >= args.len) return argError("Missing value for --log");
+                break :blk args[i];
+            };
         } else {
-            std.debug.print("Unknown argument: {s}\n", .{raw});
+            log.print("Unknown argument: {s}\n", .{raw});
             printUsage();
             return error.UnknownArgument;
         }
     }
+
+    try log.init(io, log_path);
+    defer log.deinit();
 
     var facts = std.ArrayList(qa.Fact).empty;
     defer {
@@ -52,7 +63,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     } else {
         // default: use ./data if present, else built-in facts
         std.Io.Dir.cwd().access(io, default_data_dir, .{}) catch {
-            std.debug.print("No --data given and no ./{s} dir found; using built-in facts ({d}).\n", .{ default_data_dir, default_facts.len });
+            log.print("No --data given and no ./{s} dir found; using built-in facts ({d}).\n", .{ default_data_dir, default_facts.len });
             for (default_facts) |f| _ = try addFactWithMeta(allocator, &facts, f.q, f.a, f.title, f.context);
             try dedupeFacts(allocator, &facts);
             try trainAndSave(allocator, io, facts.items, out_path);
@@ -62,22 +73,22 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     }
 
     if (facts.items.len == 0) {
-        std.debug.print("No training facts found. Add data files to {s}/ or pass --data.\n", .{data_path orelse default_data_dir});
+        log.print("No training facts found. Add data files to {s}/ or pass --data.\n", .{data_path orelse default_data_dir});
         return error.NoFacts;
     }
 
     try dedupeFacts(allocator, &facts);
     if (facts.items.len == 0) {
-        std.debug.print("No training facts left after deduplication.\n", .{});
+        log.print("No training facts left after deduplication.\n", .{});
         return error.NoFacts;
     }
 
-    std.debug.print("Loaded {d} facts from {s}.\n", .{ facts.items.len, data_path orelse default_data_dir });
+    log.print("Loaded {d} facts from {s}.\n", .{ facts.items.len, data_path orelse default_data_dir });
     try trainAndSave(allocator, io, facts.items, out_path);
 }
 
 fn trainAndSave(allocator: std.mem.Allocator, io: std.Io, facts: []const qa.Fact, out_path: []const u8) !void {
-    std.debug.print("Training local model on {d} facts...\n", .{facts.len});
+    log.print("Training local model on {d} facts...\n", .{facts.len});
     var model = try qa.Model.init(allocator, facts.len);
     defer {
         allocator.free(model.weights);
@@ -97,10 +108,10 @@ fn trainAndSave(allocator: std.mem.Allocator, io: std.Io, facts: []const qa.Fact
     }
 
     qa.saveBundle(&model, io, out_path, facts) catch |err| {
-        std.debug.print("Could not save model to '{s}': {s}\n", .{ out_path, @errorName(err) });
+        log.print("Could not save model to '{s}': {s}\n", .{ out_path, @errorName(err) });
         return err;
     };
-    std.debug.print("Training accuracy: {d}/{d}. Saved model to {s}\n", .{ correct, facts.len, out_path });
+    log.print("Training accuracy: {d}/{d}. Saved model to {s}\n", .{ correct, facts.len, out_path });
 }
 
 const Stats = struct {
@@ -123,7 +134,7 @@ fn formatOf(path: []const u8) ?Format {
 pub fn loadPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact)) !void {
     var stats = Stats{};
     try loadPathStats(allocator, io, path, facts, &stats);
-    std.debug.print("Parsed {d} facts from {d} file(s) ({d} skipped).\n", .{ stats.added, stats.files, stats.skipped });
+    log.print("Parsed {d} facts from {d} file(s) ({d} skipped).\n", .{ stats.added, stats.files, stats.skipped });
 }
 
 fn loadPathStats(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact), stats: *Stats) !void {
@@ -165,7 +176,7 @@ fn loadPathStats(allocator: std.mem.Allocator, io: std.Io, path: []const u8, fac
 
 fn loadFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *std.ArrayList(qa.Fact), stats: *Stats) !void {
     const format = formatOf(path) orelse {
-        std.debug.print("Skipping unsupported file: {s} (use .json, .jsonl, .txt or .csv)\n", .{path});
+        log.print("Skipping unsupported file: {s} (use .json, .jsonl, .txt or .csv)\n", .{path});
         stats.skipped += 1;
         return;
     };
@@ -180,7 +191,7 @@ fn loadFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts: *
 
 fn readData(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024)) catch |err| {
-        std.debug.print("Could not read {s}: {s}\n", .{ path, @errorName(err) });
+        log.print("Could not read {s}: {s}\n", .{ path, @errorName(err) });
         return err;
     };
 }
@@ -225,7 +236,7 @@ fn loadJsonFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, fact
     const data = stripUtf8Bom(raw_data);
 
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch |err| {
-        std.debug.print("{s}: invalid JSON: {s}\n", .{ path, @errorName(err) });
+        log.print("{s}: invalid JSON: {s}\n", .{ path, @errorName(err) });
         stats.skipped += 1;
         return;
     };
@@ -237,7 +248,7 @@ fn loadJsonFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, fact
                 if (try addFactFromValue(allocator, item, facts)) {
                     stats.added += 1;
                 } else {
-                    std.debug.print("{s}: entry {d}: skipped (expected {{\"q\": \"...\", \"a\": \"...\"}})\n", .{ path, idx });
+                    log.print("{s}: entry {d}: skipped (expected {{\"q\": \"...\", \"a\": \"...\"}})\n", .{ path, idx });
                     stats.skipped += 1;
                 }
             }
@@ -250,18 +261,18 @@ fn loadJsonFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, fact
                         if (try addFactFromValue(allocator, item, facts)) {
                             stats.added += 1;
                         } else {
-                            std.debug.print("{s}: facts[{d}]: skipped (expected {{\"q\": \"...\", \"a\": \"...\"}})\n", .{ path, idx });
+                            log.print("{s}: facts[{d}]: skipped (expected {{\"q\": \"...\", \"a\": \"...\"}})\n", .{ path, idx });
                             stats.skipped += 1;
                         }
                     }
                     return;
                 }
             }
-            std.debug.print("{s}: expected a JSON array or {{\"facts\": [...]}}\n", .{path});
+            log.print("{s}: expected a JSON array or {{\"facts\": [...]}}\n", .{path});
             stats.skipped += 1;
         },
         else => {
-            std.debug.print("{s}: expected a JSON array or {{\"facts\": [...]}}\n", .{path});
+            log.print("{s}: expected a JSON array or {{\"facts\": [...]}}\n", .{path});
             stats.skipped += 1;
         },
     }
@@ -279,7 +290,7 @@ fn loadJsonlFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, fac
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
         const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
-            std.debug.print("{s}:{d}: invalid JSON, skipped\n", .{ path, line_no });
+            log.print("{s}:{d}: invalid JSON, skipped\n", .{ path, line_no });
             stats.skipped += 1;
             continue;
         };
@@ -287,7 +298,7 @@ fn loadJsonlFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, fac
         if (try addFactFromValue(allocator, parsed.value, facts)) {
             stats.added += 1;
         } else {
-            std.debug.print("{s}:{d}: skipped (expected {{\"q\": \"...\", \"a\": \"...\"}})\n", .{ path, line_no });
+            log.print("{s}:{d}: skipped (expected {{\"q\": \"...\", \"a\": \"...\"}})\n", .{ path, line_no });
             stats.skipped += 1;
         }
     }
@@ -313,7 +324,7 @@ fn loadTxtFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
                 if (try addFact(allocator, facts, question.?, answer.items)) {
                     stats.added += 1;
                 } else {
-                    std.debug.print("{s}:{d}: question without answer, skipped\n", .{ path, q_line });
+                    log.print("{s}:{d}: question without answer, skipped\n", .{ path, q_line });
                     stats.skipped += 1;
                 }
                 question = null;
@@ -326,7 +337,7 @@ fn loadTxtFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
                 if (try addFact(allocator, facts, question.?, answer.items)) {
                     stats.added += 1;
                 } else {
-                    std.debug.print("{s}:{d}: question without answer, skipped\n", .{ path, q_line });
+                    log.print("{s}:{d}: question without answer, skipped\n", .{ path, q_line });
                     stats.skipped += 1;
                 }
                 answer.clearRetainingCapacity();
@@ -335,7 +346,7 @@ fn loadTxtFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
             q_line = line_no;
         } else if (std.ascii.startsWithIgnoreCase(line, "A:")) {
             if (question == null) {
-                std.debug.print("{s}:{d}: answer without question, skipped\n", .{ path, line_no });
+                log.print("{s}:{d}: answer without question, skipped\n", .{ path, line_no });
                 stats.skipped += 1;
                 continue;
             }
@@ -347,7 +358,7 @@ fn loadTxtFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
                 if (try addFact(allocator, facts, question.?, answer.items)) {
                     stats.added += 1;
                 } else {
-                    std.debug.print("{s}:{d}: question without answer, skipped\n", .{ path, q_line });
+                    log.print("{s}:{d}: question without answer, skipped\n", .{ path, q_line });
                     stats.skipped += 1;
                 }
                 question = null;
@@ -357,7 +368,7 @@ fn loadTxtFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
             if (try addFact(allocator, facts, line[0..sep], line[sep + 2 ..])) {
                 stats.added += 1;
             } else {
-                std.debug.print("{s}:{d}: skipped (empty question or answer)\n", .{ path, line_no });
+                log.print("{s}:{d}: skipped (empty question or answer)\n", .{ path, line_no });
                 stats.skipped += 1;
             }
         } else if (question != null) {
@@ -365,7 +376,7 @@ fn loadTxtFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
             if (answer.items.len > 0) try answer.append(allocator, ' ');
             try answer.appendSlice(allocator, line);
         } else {
-            std.debug.print("{s}:{d}: skipped (expected \"Q: ...\" / \"A: ...\" or \"question => answer\")\n", .{ path, line_no });
+            log.print("{s}:{d}: skipped (expected \"Q: ...\" / \"A: ...\" or \"question => answer\")\n", .{ path, line_no });
             stats.skipped += 1;
         }
     }
@@ -373,7 +384,7 @@ fn loadTxtFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
         if (try addFact(allocator, facts, question.?, answer.items)) {
             stats.added += 1;
         } else {
-            std.debug.print("{s}:{d}: question without answer, skipped\n", .{ path, q_line });
+            log.print("{s}:{d}: question without answer, skipped\n", .{ path, q_line });
             stats.skipped += 1;
         }
     }
@@ -406,7 +417,7 @@ fn loadCsvFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
         var fields: std.ArrayList([]const u8) = .empty;
         var extra_lines: usize = 0;
         parseCsvRecord(tmp, data, &pos, &fields, &extra_lines) catch {
-            std.debug.print("{s}:{d}: invalid CSV, skipped\n", .{ path, line_no });
+            log.print("{s}:{d}: invalid CSV, skipped\n", .{ path, line_no });
             stats.skipped += 1;
             // Move to the start of the next line.
             while (pos < data.len and data[pos] != '\n') pos += 1;
@@ -417,7 +428,7 @@ fn loadCsvFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
             continue;
         };
         if (fields.items.len < 2) {
-            std.debug.print("{s}:{d}: expected at least 2 columns (question, answer), skipped\n", .{ path, line_no });
+            log.print("{s}:{d}: expected at least 2 columns (question, answer), skipped\n", .{ path, line_no });
             stats.skipped += 1;
             line_no += extra_lines + 1;
             continue;
@@ -433,7 +444,7 @@ fn loadCsvFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8, facts
         if (try addFact(allocator, facts, fields.items[0], fields.items[1])) {
             stats.added += 1;
         } else {
-            std.debug.print("{s}:{d}: skipped (empty question or answer)\n", .{ path, line_no });
+            log.print("{s}:{d}: skipped (empty question or answer)\n", .{ path, line_no });
             stats.skipped += 1;
         }
         line_no += extra_lines + 1;
@@ -556,29 +567,30 @@ fn dedupeFacts(allocator: std.mem.Allocator, facts: *std.ArrayList(qa.Fact)) !vo
             freeFact(allocator, f);
         } else {
             conflicts += 1;
-            std.debug.print("Warning: conflicting answers for \"{s}\" (kept answer differs).\n", .{f.q});
+            log.print("Warning: conflicting answers for \"{s}\" (kept answer differs).\n", .{f.q});
             freeFact(allocator, f);
         }
     }
     facts.shrinkRetainingCapacity(out);
     if (duplicates > 0 or conflicts > 0) {
-        std.debug.print("Deduplicated: {d} duplicate(s) removed, {d} conflicting answer(s) ignored.\n", .{ duplicates, conflicts });
+        log.print("Deduplicated: {d} duplicate(s) removed, {d} conflicting answer(s) ignored.\n", .{ duplicates, conflicts });
     }
 }
 
 fn argError(msg: []const u8) error{InvalidArgument} {
-    std.debug.print("{s}\n", .{msg});
+    log.print("{s}\n", .{msg});
     return error.InvalidArgument;
 }
 
 fn printUsageStdout(io: std.Io) void {
     std.Io.File.stdout().writeStreamingAll(io,
         \\Usage:
-        \\  gx_ai train-qa [--data <file-or-dir>] [--out <model.model>]
+        \\  gx_ai train-qa [--data <file-or-dir>] [--out <model.model>] [--log <path>]
         \\
         \\Options:
         \\  --data, -d <path>   Data file or directory (default: ./data, fallback: built-in facts)
         \\  --out, -o <path>    Output model file (default: asset/gx_ai-local.model)
+        \\  --log <path>        Write terminal log lines to this file
         \\  --help, -h          Show this help
         \\
         \\Supported formats:
@@ -591,13 +603,14 @@ fn printUsageStdout(io: std.Io) void {
 }
 
 fn printUsage() void {
-    std.debug.print(
+    log.print(
         \\Usage:
-        \\  gx_ai train-qa [--data <file-or-dir>] [--out <model.model>]
+        \\  gx_ai train-qa [--data <file-or-dir>] [--out <model.model>] [--log <path>]
         \\
         \\Options:
         \\  --data <path>   Data file or directory (default: ./data, fallback: built-in facts)
         \\  --out <path>    Output model file (default: {s})
+        \\  --log <path>    Write terminal log lines to this file
         \\
         \\Supported formats:
         \\  .json    [{{"q": "Question", "a": "Answer", "ttl": "...", "ctx": "..."}}] or {{"facts": [...]}}

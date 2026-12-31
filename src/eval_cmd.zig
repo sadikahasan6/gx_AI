@@ -11,6 +11,7 @@
 //! `"expect": "answer"` or `"expect": "fallback"` overrides that rule.
 
 const std = @import("std");
+const log = @import("log.zig");
 const qa = @import("qa.zig");
 const gx_bundle = @import("gx_bundle.zig");
 const server = @import("server.zig");
@@ -318,6 +319,7 @@ const eval_usage =
     \\  --json                Print the summary as JSON
     \\  --min-qa <percent>    Exit with code 1 when QA accuracy is below this
     \\  --min-fallback <pct>  Exit with code 1 when safe-fallback rate is below this
+    \\  --log <path>          Write terminal log lines to this file
     \\  --help, -h            Show this help
     \\
 ;
@@ -421,6 +423,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var as_json = false;
     var min_qa: ?f64 = null;
     var min_fallback: ?f64 = null;
+    var log_path: ?[]const u8 = null;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -443,29 +446,34 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             min_qa = try parsePercent(try nextValue(args, &i, inline_val, flag), flag);
         } else if (std.mem.eql(u8, flag, "--min-fallback")) {
             min_fallback = try parsePercent(try nextValue(args, &i, inline_val, flag), flag);
+        } else if (std.mem.eql(u8, flag, "--log")) {
+            log_path = try nextValue(args, &i, inline_val, flag);
         } else {
-            std.debug.print("Unknown argument: {s}\n{s}", .{ raw, eval_usage });
+            log.print("Unknown argument: {s}\n{s}", .{ raw, eval_usage });
             return error.UnknownArgument;
         }
     }
 
+    try log.init(io, log_path);
+    defer log.deinit();
+
     const set_bytes = std.Io.Dir.cwd().readFileAlloc(io, set_path, allocator, .limited(4 * 1024 * 1024)) catch |err| {
-        std.debug.print("Could not read eval set {s}: {s}\n", .{ set_path, @errorName(err) });
+        log.print("Could not read eval set {s}: {s}\n", .{ set_path, @errorName(err) });
         return error.InvalidArgument;
     };
     defer allocator.free(set_bytes);
     const cases = parseCases(allocator, set_bytes) catch |err| {
-        std.debug.print("Could not parse eval set {s}: {s}\n", .{ set_path, @errorName(err) });
+        log.print("Could not parse eval set {s}: {s}\n", .{ set_path, @errorName(err) });
         return error.InvalidArgument;
     };
     defer freeCases(allocator, cases);
     if (cases.len == 0) {
-        std.debug.print("Eval set {s} has no cases.\n", .{set_path});
+        log.print("Eval set {s} has no cases.\n", .{set_path});
         return error.InvalidArgument;
     }
 
     var bundle = loadBundleAny(allocator, io, model_path) catch |err| {
-        std.debug.print("Could not load QA model {s}: {s}\n", .{ model_path, @errorName(err) });
+        log.print("Could not load QA model {s}: {s}\n", .{ model_path, @errorName(err) });
         return error.InvalidArgument;
     };
     defer bundle.deinit(allocator);
@@ -478,13 +486,13 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
 
     if (min_qa) |threshold| {
         if (summary.qaAccuracy() < threshold) {
-            std.debug.print("QA accuracy {d:.1}% is below --min-qa {d:.1}%.\n", .{ summary.qaAccuracy(), threshold });
+            log.print("QA accuracy {d:.1}% is below --min-qa {d:.1}%.\n", .{ summary.qaAccuracy(), threshold });
             return error.EvalFailed;
         }
     }
     if (min_fallback) |threshold| {
         if (summary.fallbackRate() < threshold) {
-            std.debug.print("Safe-fallback rate {d:.1}% is below --min-fallback {d:.1}%.\n", .{ summary.fallbackRate(), threshold });
+            log.print("Safe-fallback rate {d:.1}% is below --min-fallback {d:.1}%.\n", .{ summary.fallbackRate(), threshold });
             return error.EvalFailed;
         }
     }
@@ -494,7 +502,7 @@ fn nextValue(args: []const []const u8, i: *usize, inline_val: ?[]const u8, flag:
     if (inline_val) |v| return v;
     i.* += 1;
     if (i.* >= args.len) {
-        std.debug.print("Missing value for {s}\n", .{flag});
+        log.print("Missing value for {s}\n", .{flag});
         return error.MissingValue;
     }
     return args[i.*];
@@ -502,11 +510,11 @@ fn nextValue(args: []const []const u8, i: *usize, inline_val: ?[]const u8, flag:
 
 fn parsePercent(text: []const u8, flag: []const u8) !f64 {
     const v = std.fmt.parseFloat(f64, text) catch {
-        std.debug.print("Invalid percent for {s}: {s}\n", .{ flag, text });
+        log.print("Invalid percent for {s}: {s}\n", .{ flag, text });
         return error.InvalidArgument;
     };
     if (!std.math.isFinite(v) or v < 0 or v > 100) {
-        std.debug.print("Percent for {s} must be 0..100: {s}\n", .{ flag, text });
+        log.print("Percent for {s} must be 0..100: {s}\n", .{ flag, text });
         return error.InvalidArgument;
     }
     return v;

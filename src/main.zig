@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const gx_ai = @import("gx_ai");
+const log = gx_ai.log;
 const server = gx_ai.server;
 const train = gx_ai.train;
 const init_cmd = gx_ai.init_cmd;
@@ -36,6 +37,9 @@ fn runMain(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
 
+    log.init(init.io, null) catch {};
+    defer log.deinit();
+
     if (args.len < 2) {
         printUsage(init.io);
         return;
@@ -69,7 +73,7 @@ fn runMain(init: std.process.Init) !void {
         printUsage(init.io);
         return;
     } else {
-        std.debug.print("Unknown command: {s}\n\n", .{cmd});
+        log.print("Unknown command: {s}\n\n", .{cmd});
         printUsageErr();
         return error.UnknownCommand;
     }
@@ -78,30 +82,30 @@ fn runMain(init: std.process.Init) !void {
 
 fn runUpgrade(init: std.process.Init, allocator: std.mem.Allocator) !void {
     const latest_raw = fetchLatestVersion(init, allocator) catch {
-        std.debug.print("Cannot check latest version.\nRun manually:\n  curl -fsSL {s} | sh\n", .{install_sh_url});
+        log.print("Cannot check latest version.\nRun manually:\n  curl -fsSL {s} | sh\n", .{install_sh_url});
         return;
     };
     defer allocator.free(latest_raw);
     const latest = std.mem.trim(u8, latest_raw, " \t\r\n");
 
     if (latest.len > 0 and std.mem.eql(u8, latest, version)) {
-        std.debug.print("gx_ai v{s} is already the latest version.\n", .{version});
+        log.print("gx_ai v{s} is already the latest version.\n", .{version});
         return;
     }
     if (latest.len > 0) {
-        std.debug.print("Update available: v{s} -> v{s}\n", .{ version, latest });
+        log.print("Update available: v{s} -> v{s}\n", .{ version, latest });
     } else {
-        std.debug.print("Upgrading gx_ai...\n", .{});
+        log.print("Upgrading gx_ai...\n", .{});
     }
 
     if (builtin.os.tag == .windows) {
-        std.debug.print("Run this in PowerShell to upgrade:\n  irm {s} | iex\n", .{install_ps1_url});
+        log.print("Run this in PowerShell to upgrade:\n  irm {s} | iex\n", .{install_ps1_url});
         return;
     }
 
     const cmd = "curl -fsSL " ++ install_sh_url ++ " | sh";
     const err = std.process.replace(init.io, .{ .argv = &.{ "sh", "-c", cmd } });
-    std.debug.print("Upgrade failed: {s}\nRun manually:\n  curl -fsSL {s} | sh\n", .{ @errorName(err), install_sh_url });
+    log.print("Upgrade failed: {s}\nRun manually:\n  curl -fsSL {s} | sh\n", .{ @errorName(err), install_sh_url });
     return error.UpgradeFailed;
 }
 
@@ -170,5 +174,5 @@ fn printUsage(io: std.Io) void {
 }
 
 fn printUsageErr() void {
-    std.debug.print("{s}", .{usage_text});
+    log.print("{s}", .{usage_text});
 }

@@ -4,6 +4,7 @@
 //! gradient descent written in Zig.
 
 const std = @import("std");
+const log = @import("log.zig");
 
 pub const Fact = struct {
     q: []const u8,
@@ -532,7 +533,7 @@ pub fn mergeBundles(allocator: std.mem.Allocator, io: std.Io, inputs: []const []
     var conflicts: usize = 0;
     for (inputs) |path| {
         var bundle = loadBundle(allocator, io, path) catch |err| {
-            std.debug.print("Could not load QA model {s}: {s}\n", .{ path, @errorName(err) });
+            log.print("Could not load QA model {s}: {s}\n", .{ path, @errorName(err) });
             return err;
         };
         defer bundle.deinit(allocator);
@@ -542,7 +543,7 @@ pub fn mergeBundles(allocator: std.mem.Allocator, io: std.Io, inputs: []const []
                 duplicates += 1;
                 if (!std.mem.eql(u8, kept_answer, f.a)) {
                     conflicts += 1;
-                    std.debug.print("Warning: conflicting answers for \"{s}\" (kept answer differs).\n", .{f.q});
+                    log.print("Warning: conflicting answers for \"{s}\" (kept answer differs).\n", .{f.q});
                 }
                 continue;
             }
@@ -590,7 +591,7 @@ pub fn mergeBundles(allocator: std.mem.Allocator, io: std.Io, inputs: []const []
     };
 
     if (estimatedBundleBytes(&merged, merged_facts.items) > max_model_file_bytes) {
-        std.debug.print("Warning: merged model is larger than 1 GB. `gx_ai serve` cannot load files over 1 GB.\n", .{});
+        log.print("Warning: merged model is larger than 1 GB. `gx_ai serve` cannot load files over 1 GB.\n", .{});
     }
     try saveBundle(&merged, io, out_path, merged_facts.items);
     return .{ .facts = merged_facts.items.len, .duplicates = duplicates, .conflicts = conflicts };
@@ -610,12 +611,13 @@ fn estimatedBundleBytes(model: *const Model, facts: []const Fact) usize {
 }
 
 const qa_merge_usage =
-    \\Usage: gx_ai qa-merge --out <merged.model> <chunk.model>...
-    \\       gx_ai qa-merge --out <merged.model> --in <chunk.model> [--in <chunk.model>...]
+    \\Usage: gx_ai qa-merge --out <merged.model> [--log <path>] <chunk.model>...
+    \\       gx_ai qa-merge --out <merged.model> [--log <path>] --in <chunk.model> [--in <chunk.model>...]
     \\
     \\Options:
     \\  --in <path>         Input QA model file (repeatable)
     \\  --out, -o <path>    Output merged QA model path (required)
+    \\  --log <path>        Write terminal log lines to this file
     \\  --help, -h          Show this help
     \\
     \\Notes:
@@ -628,7 +630,7 @@ const qa_merge_usage =
 fn nextOptionValue(args: []const []const u8, i: *usize, inline_value: ?[]const u8, flag: []const u8) ![]const u8 {
     if (inline_value) |v| return v;
     if (i.* + 1 >= args.len) {
-        std.debug.print("Missing value for {s}\n", .{flag});
+        log.print("Missing value for {s}\n", .{flag});
         return error.MissingValue;
     }
     i.* += 1;
@@ -639,6 +641,7 @@ fn nextOptionValue(args: []const []const u8, i: *usize, inline_value: ?[]const u
 pub fn runMergeCmd(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
     const io = init.io;
     var out_path: ?[]const u8 = null;
+    var log_path: ?[]const u8 = null;
     var inputs: std.ArrayList([]const u8) = .empty;
     defer inputs.deinit(allocator);
     var i: usize = 0;
@@ -654,25 +657,29 @@ pub fn runMergeCmd(init: std.process.Init, allocator: std.mem.Allocator, args: [
             out_path = try nextOptionValue(args, &i, val, a);
         } else if (std.mem.eql(u8, a, "--in") or std.mem.eql(u8, a, "-i")) {
             try inputs.append(allocator, try nextOptionValue(args, &i, val, a));
+        } else if (std.mem.eql(u8, a, "--log")) {
+            log_path = try nextOptionValue(args, &i, val, a);
         } else if (raw.len > 0 and raw[0] == '-') {
-            std.debug.print("Unknown argument: {s}\n{s}", .{ raw, qa_merge_usage });
+            log.print("Unknown argument: {s}\n{s}", .{ raw, qa_merge_usage });
             return error.UnknownArgument;
         } else {
             try inputs.append(allocator, raw);
         }
     }
     const out = out_path orelse {
-        std.debug.print("{s}", .{qa_merge_usage});
+        log.print("{s}", .{qa_merge_usage});
         return error.MissingValue;
     };
     if (inputs.items.len == 0) {
-        std.debug.print("No input QA models given.\n{s}", .{qa_merge_usage});
+        log.print("No input QA models given.\n{s}", .{qa_merge_usage});
         return error.MissingValue;
     }
+    try log.init(io, log_path);
+    defer log.deinit();
     // Use the page allocator for the merge: the arena allocator passed by
     // main never frees, which would OOM on large merges.
     const stats = try mergeBundles(std.heap.page_allocator, io, inputs.items, out);
-    std.debug.print("Merged {d} QA models into {s}: {d} facts ({d} duplicate(s) skipped).\n", .{ inputs.items.len, out, stats.facts, stats.duplicates });
+    log.print("Merged {d} QA models into {s}: {d} facts ({d} duplicate(s) skipped).\n", .{ inputs.items.len, out, stats.facts, stats.duplicates });
 }
 
 fn readWeightsFrom(allocator: std.mem.Allocator, data: []const u8, class_count: usize, has_facts: bool, weights_f64: bool) !Model {
@@ -751,7 +758,7 @@ pub fn runArgs(init: std.process.Init, allocator: std.mem.Allocator, args: []con
     }
 
     if (question.items.len == 0) {
-        std.debug.print("Missing question.\n", .{});
+        log.print("Missing question.\n", .{});
         return error.MissingQuestion;
     }
 

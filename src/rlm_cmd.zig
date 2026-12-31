@@ -2,6 +2,7 @@
 //! Usage: gx_ai rlm --corpus text.txt --save rlm.model --steps 500 --prompt "Hello"
 
 const std = @import("std");
+const log = @import("log.zig");
 const rlm = @import("rlm.zig");
 const tokenizer = @import("tokenizer.zig");
 
@@ -17,12 +18,13 @@ const Options = struct {
     hidden_dim: usize = 128,
     layers: usize = 1,
     lr: f64 = 0.01,
+    log_path: ?[]const u8 = null,
 };
 
 fn nextValue(args: []const []const u8, i: *usize, inline_value: ?[]const u8, flag: []const u8) ![]const u8 {
     if (inline_value) |v| return v;
     if (i.* + 1 >= args.len) {
-        std.debug.print("Missing value for {s}\n", .{flag});
+        log.print("Missing value for {s}\n", .{flag});
         return error.MissingValue;
     }
     i.* += 1;
@@ -68,39 +70,48 @@ fn parseArgs(args: []const []const u8) !Options {
         } else if (std.mem.eql(u8, a, "--lr")) {
             const v = try nextValue(args, &i, val, a);
             opts.lr = std.fmt.parseFloat(f64, v) catch opts.lr;
+        } else if (std.mem.eql(u8, a, "--log")) {
+            opts.log_path = try nextValue(args, &i, val, a);
         }
     }
     return opts;
 }
 
-fn printHelp() void {
-    std.debug.print(
-        \\gx_ai rlm - constant-state recurrent LM (Rule 2 prototype)
-        \\
-        \\Options:
-        \\  --corpus <path>   Text corpus to train on
-        \\  --save <path>     Save model (default: rlm.model; --out alias)
-        \\  --load <path>     Load existing model
-        \\  --prompt <text>   Prompt for generation
-        \\  --steps <n>       Training steps (default: 300)
-        \\  --gen <n>         Tokens to generate (default: 80)
-        \\  --temp <f>        Temperature (default: 0.8)
-        \\  --embed <n>       Embedding dim (default: 64)
-        \\  --hidden <n>      Hidden dim (default: 128)
-        \\  --layers <n>      Layers (default: 1)
-        \\  --lr <f>          Learning rate (default: 0.01)
-        \\
-    , .{});
+const help_text =
+    \\Usage: gx_ai rlm [options]
+    \\
+    \\gx_ai rlm - constant-state recurrent LM (Rule 2 prototype)
+    \\
+    \\Options:
+    \\  --corpus <path>   Text corpus to train on
+    \\  --save <path>     Save model (default: rlm.model; --out alias)
+    \\  --load <path>     Load existing model
+    \\  --prompt <text>   Prompt for generation
+    \\  --steps <n>       Training steps (default: 300)
+    \\  --gen <n>         Tokens to generate (default: 80)
+    \\  --temp <f>        Temperature (default: 0.8)
+    \\  --embed <n>       Embedding dim (default: 64)
+    \\  --hidden <n>      Hidden dim (default: 128)
+    \\  --layers <n>      Layers (default: 1)
+    \\  --lr <f>          Learning rate (default: 0.01)
+    \\  --log <path>      Write terminal log lines to this file
+    \\
+;
+
+fn printHelp(io: std.Io) void {
+    std.Io.File.stdout().writeStreamingAll(io, help_text) catch {};
 }
 
 pub fn runMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     const opts = parseArgs(args) catch |err| switch (err) {
         error.Help => {
-            printHelp();
+            printHelp(io);
             return;
         },
         else => return err,
     };
+    try log.init(io, opts.log_path);
+    defer log.deinit();
     const stdout_file = std.Io.File.stdout();
     var buf: [4096]u8 = undefined;
     var w = stdout_file.writer(io, &buf);
@@ -122,7 +133,7 @@ fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, opts: Options, out_w
 
     var model = if (opts.load_path) |p| blk: {
         const m = try rlm.RecurrentModel.load(allocator, io, p);
-        std.debug.print("Loaded RLM from {s} ({d} params)\n", .{ p, m.parameterCount() });
+        log.print("Loaded RLM from {s} ({d} params)\n", .{ p, m.parameterCount() });
         break :blk m;
     } else blk: {
         const cfg = rlm.Config{
@@ -134,7 +145,7 @@ fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, opts: Options, out_w
         };
         var prng = std.Random.DefaultPrng.init(0xBEEF);
         const m = try rlm.RecurrentModel.init(allocator, cfg, prng.random());
-        std.debug.print("Created RLM: {d} params (embed={d} hidden={d} layers={d})\n", .{ m.parameterCount(), opts.embed_dim, opts.hidden_dim, opts.layers });
+        log.print("Created RLM: {d} params (embed={d} hidden={d} layers={d})\n", .{ m.parameterCount(), opts.embed_dim, opts.hidden_dim, opts.layers });
         break :blk m;
     };
     defer model.deinit();
@@ -142,7 +153,7 @@ fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, opts: Options, out_w
     if (opts.corpus_path != null or opts.load_path == null) {
         if (tokens.len < 2) return error.CorpusTooSmall;
         const block: usize = 64;
-        std.debug.print("Training {d} steps (constant-state RNN, no KV cache)...\n", .{opts.steps});
+        log.print("Training {d} steps (constant-state RNN, no KV cache)...\n", .{opts.steps});
         var prng = std.Random.DefaultPrng.init(0xC0FFEE);
         const rng = prng.random();
         var loss_avg: f64 = 0.0;
@@ -152,13 +163,13 @@ fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, opts: Options, out_w
             const loss = try model.trainStep(allocator, tokens[start..end]);
             loss_avg += loss;
             if ((step + 1) % 50 == 0 or step + 1 == opts.steps) {
-                std.debug.print("step {d}/{d} loss={d:.4}\n", .{ step + 1, opts.steps, loss_avg / @as(f64, @floatFromInt(@min(step + 1, @as(usize, 50)))) });
+                log.print("step {d}/{d} loss={d:.4}\n", .{ step + 1, opts.steps, loss_avg / @as(f64, @floatFromInt(@min(step + 1, @as(usize, 50)))) });
                 if ((step + 1) % 50 == 0) loss_avg = 0.0;
             }
         }
         if (opts.save_path) |p| {
             try model.save(io, p);
-            std.debug.print("Saved RLM to {s}\n", .{p});
+            log.print("Saved RLM to {s}\n", .{p});
         }
     }
 
@@ -215,6 +226,7 @@ test "rlm CLI accepts --flag=value and help" {
     const opts = try parseArgs(&.{
         "--corpus=notes.txt", "--save=saved.model", "--prompt=Test", "--steps=5",
         "--embed=4", "--hidden=6", "--layers=2", "--temp=0.25", "--lr=0.05", "--gen=3",
+        "--log=rlm.log",
     });
     try std.testing.expectEqualStrings("notes.txt", opts.corpus_path.?);
     try std.testing.expectEqualStrings("saved.model", opts.save_path.?);
@@ -226,6 +238,7 @@ test "rlm CLI accepts --flag=value and help" {
     try std.testing.expectApproxEqAbs(0.25, opts.temperature, 1e-12);
     try std.testing.expectApproxEqAbs(0.05, opts.lr, 1e-12);
     try std.testing.expectEqual(@as(usize, 3), opts.gen_len);
+    try std.testing.expectEqualStrings("rlm.log", opts.log_path.?);
 
     try std.testing.expectError(error.Help, parseArgs(&.{"--help"}));
     try std.testing.expectError(error.Help, parseArgs(&.{"-h"}));

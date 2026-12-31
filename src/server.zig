@@ -19,6 +19,7 @@
 //!   zig build train -- --out gx_ai-local.model
 
 const std = @import("std");
+const log = @import("log.zig");
 const qa = @import("qa.zig");
 const ByteTokenizer = @import("tokenizer.zig").ByteTokenizer;
 const BpeTokenizer = @import("bpe.zig").BpeTokenizer;
@@ -311,20 +312,21 @@ fn nextFlagValue(args: []const []const u8, i: *usize, inline_val: ?[]const u8, n
     if (inline_val) |v| return v;
     i.* += 1;
     if (i.* >= args.len) {
-        std.debug.print("Missing value for {s}.\n", .{name});
+        log.print("Missing value for {s}.\n", .{name});
         return error.MissingValue;
     }
     return args[i.*];
 }
 
 const merge_usage =
-    \\Usage: gx_ai merge [--qa <qa.model>] [--lm <lm.model>] [--tok <tok.bin>] --out <combined.model>
+    \\Usage: gx_ai merge [--qa <qa.model>] [--lm <lm.model>] [--tok <tok.bin>] --out <combined.model> [--log <path>]
     \\
     \\Options:
     \\  --qa <path>         Trained QA model file
     \\  --lm <path>         Trained LM model file
     \\  --tok <path>        Binary BPE tokenizer file (GXBPEv1)
     \\  --out, -o <path>    Output combined bundle path (required)
+    \\  --log <path>        Write terminal log lines to this file
     \\  --help, -h          Show this help
     \\
 ;
@@ -335,6 +337,7 @@ pub fn runMerge(init: std.process.Init, allocator: std.mem.Allocator, args: []co
     var lm_path: ?[]const u8 = null;
     var tok_path: ?[]const u8 = null;
     var out_path: ?[]const u8 = null;
+    var log_path: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const raw = args[i];
@@ -352,17 +355,21 @@ pub fn runMerge(init: std.process.Init, allocator: std.mem.Allocator, args: []co
             tok_path = try nextFlagValue(args, &i, val, "--tok");
         } else if (std.mem.eql(u8, a, "--out") or std.mem.eql(u8, a, "-o")) {
             out_path = try nextFlagValue(args, &i, val, "--out");
+        } else if (std.mem.eql(u8, a, "--log")) {
+            log_path = try nextFlagValue(args, &i, val, "--log");
         } else {
-            std.debug.print("Unknown argument: {s}\n{s}", .{ raw, merge_usage });
+            log.print("Unknown argument: {s}\n{s}", .{ raw, merge_usage });
             return error.UnknownArgument;
         }
     }
     const out = out_path orelse {
-        std.debug.print("{s}", .{merge_usage});
+        log.print("{s}", .{merge_usage});
         return error.MissingValue;
     };
+    try log.init(io, log_path);
+    defer log.deinit();
     try gx_bundle.save(allocator, io, out, qa_path, lm_path, tok_path);
-    std.debug.print("Merged model saved to {s}\n", .{out});
+    log.print("Merged model saved to {s}\n", .{out});
 }
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8) !void {
     const io = init.io;
@@ -390,6 +397,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     var lm_float: bool = envBool(env, "GX_LM_FLOAT", false);
     var lm_mixed: bool = envBool(env, "GX_LM_MIXED", false);
     var trinary_text: bool = envBool(env, "GX_TRINARY_TEXT", false);
+    var log_path: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const raw = args[i];
@@ -402,7 +410,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         } else if (std.mem.eql(u8, arg, "--port")) {
             const p = try nextFlagValue(args, &i, val, "--port");
             port = std.fmt.parseInt(u16, p, 10) catch {
-                std.debug.print("Invalid port: {s}\n", .{p});
+                log.print("Invalid port: {s}\n", .{p});
                 return error.InvalidPort;
             };
         } else if (std.mem.eql(u8, arg, "--host")) {
@@ -429,12 +437,17 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             history_path = try nextFlagValue(args, &i, val, "--history");
         } else if (std.mem.eql(u8, arg, "--docs")) {
             docs_path = try nextFlagValue(args, &i, val, "--docs");
+        } else if (std.mem.eql(u8, arg, "--log")) {
+            log_path = try nextFlagValue(args, &i, val, "--log");
         } else {
-            std.debug.print("Unknown argument: {s}\n", .{raw});
+            log.print("Unknown argument: {s}\n", .{raw});
             printUsage();
             return error.UnknownArgument;
         }
     }
+
+    try log.init(io, log_path);
+    defer log.deinit();
 
     // Trinary LM output also returns the trinary text form of each answer.
     if (lm_trinary) trinary_text = true;
@@ -446,7 +459,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     if (docs.loadPath(allocator, io, docs_dir)) |store| {
         docs_store = store;
         if (docs_store.chunks.len > 0)
-            std.debug.print("Loaded {d} doc chunks from {s}.\n", .{ docs_store.chunks.len, docs_dir });
+            log.print("Loaded {d} doc chunks from {s}.\n", .{ docs_store.chunks.len, docs_dir });
     } else |_| {}
 
     // Load facts from external data if provided/found, else use built-in facts.
@@ -465,7 +478,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         } else |_| {}
     }
     const facts: []const qa.Fact = if (using_external) facts_list.items else &default_facts;
-    if (using_external) std.debug.print("Loaded {d} facts from {s}.\n", .{ facts.len, data_path orelse "data" });
+    if (using_external) log.print("Loaded {d} facts from {s}.\n", .{ facts.len, data_path orelse "data" });
 
     var answerer: Answerer = undefined;
     var lm_backend: ?LmBackend = null;
@@ -483,14 +496,14 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             const facts_from_model = qa_loaded.facts.len > 0;
             const use_facts: []const qa.Fact = if (facts_from_model) qa_loaded.facts else facts;
             if (qa_loaded.model.class_count != use_facts.len) {
-                std.debug.print("Combined model '{s}' QA class mismatch ({d} vs {d}).\n", .{ selected_model_path, qa_loaded.model.class_count, use_facts.len });
+                log.print("Combined model '{s}' QA class mismatch ({d} vs {d}).\n", .{ selected_model_path, qa_loaded.model.class_count, use_facts.len });
                 qa_loaded.deinit(allocator);
                 return error.FactCountMismatch;
             }
             answerer = Answerer.fromModel(qa_loaded.model, use_facts);
-            std.debug.print("Loaded combined model from {s} (QA facts: {d}).\n", .{ selected_model_path, qa_loaded.model.class_count });
+            log.print("Loaded combined model from {s} (QA facts: {d}).\n", .{ selected_model_path, qa_loaded.model.class_count });
         } else {
-            std.debug.print("Combined model '{s}' has no QA section; training QA in memory on {d} facts...\n", .{ selected_model_path, facts.len });
+            log.print("Combined model '{s}' has no QA section; training QA in memory on {d} facts...\n", .{ selected_model_path, facts.len });
             var model = try qa.Model.init(allocator, facts.len);
             try model.train(allocator, facts);
             answerer = Answerer.fromModel(model, facts);
@@ -502,7 +515,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             // sections alive because zero-copy packed weights point into b.lm.
             const backend = try loadLmBackendFromBundleSections(allocator, &b);
             b_live = false;
-            std.debug.print("Loaded LM from combined model ({d} params). Hybrid mode enabled.\n", .{backend.model.parameterCount()});
+            log.print("Loaded LM from combined model ({d} params). Hybrid mode enabled.\n", .{backend.model.parameterCount()});
             lm_backend = backend;
         }
     } else |_| {}
@@ -513,21 +526,21 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             const facts_from_model = b.facts.len > 0;
             const use_facts: []const qa.Fact = if (facts_from_model) b.facts else facts;
             if (b.model.class_count != use_facts.len) {
-                std.debug.print(
+                log.print(
                     "Model file '{s}' has {d} classes, but facts have {d}. Retrain with: gx_ai train-qa --data {s} --out {s}\n",
                     .{ selected_model_path, b.model.class_count, use_facts.len, data_path orelse "data", selected_model_path },
                 );
                 b.deinit(allocator);
                 return error.FactCountMismatch;
             }
-            std.debug.print("Loaded model from {s} ({d} facts, {s}).\n", .{ selected_model_path, b.model.class_count, if (facts_from_model) "self-contained" else "external facts" });
+            log.print("Loaded model from {s} ({d} facts, {s}).\n", .{ selected_model_path, b.model.class_count, if (facts_from_model) "self-contained" else "external facts" });
             answerer = Answerer.fromModel(b.model, use_facts);
         } else |err| {
             if (model_path != null) {
-                std.debug.print("Could not load model file '{s}': {s}\n", .{ selected_model_path, @errorName(err) });
+                log.print("Could not load model file '{s}': {s}\n", .{ selected_model_path, @errorName(err) });
                 return err;
             }
-            std.debug.print("No model file found at {s}; training in memory on {d} facts...\n", .{ selected_model_path, facts.len });
+            log.print("No model file found at {s}; training in memory on {d} facts...\n", .{ selected_model_path, facts.len });
             var model = try qa.Model.init(allocator, facts.len);
             try model.train(allocator, facts);
             answerer = Answerer.fromModel(model, facts);
@@ -542,7 +555,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             if (lm_tok_path) |tp| {
                 if (b.tok) |*t| t.deinit();
                 b.tok = BpeTokenizer.load(allocator, io, tp) catch |err| {
-                    std.debug.print("Could not load LM tokenizer '{s}': {s}\n", .{ tp, @errorName(err) });
+                    log.print("Could not load LM tokenizer '{s}': {s}\n", .{ tp, @errorName(err) });
                     b.deinit();
                     return err;
                 };
@@ -555,23 +568,23 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             const tok = b.tok;
             b.tok = null;
             b.deinit();
-            std.debug.print("Loaded LM bundle from {s} ({d} params). Hybrid mode enabled.\n", .{ lmp, m.parameterCount() });
+            log.print("Loaded LM bundle from {s} ({d} params). Hybrid mode enabled.\n", .{ lmp, m.parameterCount() });
             lm_backend = .{ .model = m, .bpe = tok };
         } else |_| {
             var lm_model = LanguageModel.load(allocator, io, lmp) catch |err| {
-                std.debug.print("Could not load LM model '{s}': {s}\n", .{ lmp, @errorName(err) });
+                log.print("Could not load LM model '{s}': {s}\n", .{ lmp, @errorName(err) });
                 return err;
             };
             var bpe_tok: ?BpeTokenizer = null;
             if (lm_tok_path) |tp| {
                 bpe_tok = BpeTokenizer.load(allocator, io, tp) catch |err| {
-                    std.debug.print("Could not load LM tokenizer '{s}': {s}\n", .{ tp, @errorName(err) });
+                    log.print("Could not load LM tokenizer '{s}': {s}\n", .{ tp, @errorName(err) });
                     lm_model.deinit();
                     return err;
                 };
-                std.debug.print("Loaded LM tokenizer from {s} (vocab {d}).\n", .{ tp, bpe_tok.?.vocabSize() });
+                log.print("Loaded LM tokenizer from {s} (vocab {d}).\n", .{ tp, bpe_tok.?.vocabSize() });
             }
-            std.debug.print("Loaded LM model from {s} ({d} params). Hybrid mode enabled.\n", .{ lmp, lm_model.parameterCount() });
+            log.print("Loaded LM model from {s} ({d} params). Hybrid mode enabled.\n", .{ lmp, lm_model.parameterCount() });
             lm_backend = .{ .model = lm_model, .bpe = bpe_tok };
         }
     }
@@ -586,23 +599,23 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     if (lm_mixed) {
         if (lm_backend) |*lm| {
             try lm.model.enableMixedInference();
-            std.debug.print("LM mixed inference enabled for dense layers (octal attention/output, trinary MLP).\n", .{});
+            log.print("LM mixed inference enabled for dense layers (octal attention/output, trinary MLP).\n", .{});
         } else {
-            std.debug.print("GX_LM_MIXED/--lm-mixed is set, but no LM is loaded.\n", .{});
+            log.print("GX_LM_MIXED/--lm-mixed is set, but no LM is loaded.\n", .{});
         }
     } else if (lm_trinary) {
         if (lm_backend) |*lm| {
             try lm.model.enableTrinaryInference();
-            std.debug.print("LM trinary inference enabled for dense layers (bit-plane popcount math).\n", .{});
+            log.print("LM trinary inference enabled for dense layers (bit-plane popcount math).\n", .{});
         } else {
-            std.debug.print("GX_LM_TRINARY/--lm-trinary is set, but no LM is loaded.\n", .{});
+            log.print("GX_LM_TRINARY/--lm-trinary is set, but no LM is loaded.\n", .{});
         }
     } else if (lm_octal and !lm_float) {
         if (lm_backend) |*lm| {
             try lm.model.enableOctalInference();
-            std.debug.print("LM octal inference enabled for dense layers (8-level row-major int8 math).\n", .{});
+            log.print("LM octal inference enabled for dense layers (8-level row-major int8 math).\n", .{});
         } else {
-            std.debug.print("GX_LM_OCTAL/--lm-octal is set, but no LM is loaded.\n", .{});
+            log.print("GX_LM_OCTAL/--lm-octal is set, but no LM is loaded.\n", .{});
         }
     }
 
@@ -622,29 +635,29 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     const mode: []const u8 = if (lm_backend != null) "hybrid" else "qa";
     const lm_params: usize = if (lm_backend) |*lm| lm.model.parameterCount() else 0;
     const state = ServerState{ .answerer = &answerer, .lm = if (lm_backend) |*lm| lm else null, .history_path = resolved_history, .model_name = model_display_name, .mode = mode, .lm_params = lm_params, .top_k = top_k, .docs_store = &docs_store, .trinary_text_output = trinary_text };
-    std.debug.print("History: {s}\n", .{resolved_history});
-    std.debug.print("Model name: {s}\n", .{model_display_name});
+    log.print("History: {s}\n", .{resolved_history});
+    log.print("Model name: {s}\n", .{model_display_name});
 
     var address = std.Io.net.IpAddress.parse(host, port) catch |err| {
-        std.debug.print("Invalid host address '{s}': {s}\n", .{ host, @errorName(err) });
+        log.print("Invalid host address '{s}': {s}\n", .{ host, @errorName(err) });
         return err;
     };
     var listener = try address.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
-    std.debug.print("gx_ai server listening on http://{s}:{d}\n", .{ host, port });
-    std.debug.print("Endpoints: GET /, GET /health, GET /v1/models, GET /v1/history, GET /v1/sessions, POST /v1/chat/completions\n", .{});
-    std.debug.print("Press Ctrl+C to stop.\n", .{});
+    log.print("gx_ai server listening on http://{s}:{d}\n", .{ host, port });
+    log.print("Endpoints: GET /, GET /health, GET /v1/models, GET /v1/history, GET /v1/sessions, POST /v1/chat/completions\n", .{});
+    log.print("Press Ctrl+C to stop.\n", .{});
 
     if (std.Thread.spawn(.{}, idleConnectionReaper, .{io})) |reaper| {
         reaper.detach();
     } else |_| {
-        std.debug.print("Warning: idle connection reaper did not start.\n", .{});
+        log.print("Warning: idle connection reaper did not start.\n", .{});
     }
 
     while (true) {
         const stream = listener.accept(io) catch |err| {
-            std.debug.print("Accept failed: {s}\n", .{@errorName(err)});
+            log.print("Accept failed: {s}\n", .{@errorName(err)});
             continue;
         };
         if (active_connections.fetchAdd(1, .acq_rel) >= max_concurrent_connections) {
@@ -709,7 +722,7 @@ fn connectionWorker(io: std.Io, stream: std.Io.net.Stream, state: *const ServerS
     defer stream.close(io);
     defer unregisterConnection(io, slot_idx);
     handleConnection(io, stream, std.heap.page_allocator, state) catch |err| {
-        std.debug.print("Request failed: {s}\n", .{@errorName(err)});
+        log.print("Request failed: {s}\n", .{@errorName(err)});
     };
 }
 
@@ -728,7 +741,7 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, gpa: std.mem.Allocato
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     handleRequest(io, &request, arena_state.allocator(), state) catch |err| {
-        std.debug.print("Handler error: {s}\n", .{@errorName(err)});
+        log.print("Handler error: {s}\n", .{@errorName(err)});
     };
 }
 
@@ -1445,7 +1458,7 @@ fn appendHistory(state: *const ServerState, io: std.Io, user: []const u8, assist
     const id = currentSessionId(a, io, dir) catch return;
     const msgs = loadHistoryById(a, io, dir, id) catch |err| {
         // Do not overwrite a history file we could not read.
-        std.debug.print("History not updated: {s}\n", .{@errorName(err)});
+        log.print("History not updated: {s}\n", .{@errorName(err)});
         return;
     };
     var list: std.ArrayList(ChatMsg) = .empty;
@@ -2601,7 +2614,7 @@ fn envBool(env: Env, key: []const u8, default_value: bool) bool {
 
 const serve_usage =
     \\Usage:
-    \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--qa-model <path>] [--data <dir>]
+    \\  gx_ai serve [--host 127.0.0.1] [--port 8080] [--qa-model <path>] [--data <dir>] [--log <path>]
     \\
     \\Options:
     \\  --qa-model <path>   Trained QA or combined model (default: asset/gx_ai-local.model or GX_MODEL_PATH)
@@ -2615,6 +2628,7 @@ const serve_usage =
     \\  --lm-mixed          Run LM dense layers with mixed inference: octal attention/output, trinary MLP (or GX_LM_MIXED)
     \\  --trinary-text      Return Trit Text output plus decoded content (or GX_TRINARY_TEXT; --lm-trinary turns this on)
     \\  --history <path>    Chat history path (default: history/chat.json or GX_HISTORY_PATH)
+    \\  --log <path>        Write terminal log lines to this file
     \\  --host <ip>         Bind address (default: 127.0.0.1 or GX_HOST)
     \\  --port <port>       Port (default: 8080 or GX_PORT)
     \\  --help, -h          Show this help
@@ -2639,7 +2653,7 @@ const serve_usage =
 ;
 
 fn printUsage() void {
-    std.debug.print("{s}", .{serve_usage});
+    log.print("{s}", .{serve_usage});
 }
 
 const chat_page =
@@ -4223,7 +4237,7 @@ fn testHttpRequest(
     }
     const server_stream = try listener.accept(io);
     handleConnection(io, server_stream, std.heap.page_allocator, state) catch |err| {
-        std.debug.print("test handler error: {s}\n", .{@errorName(err)});
+        log.print("test handler error: {s}\n", .{@errorName(err)});
     };
     server_stream.close(io);
     var rbuf: [8192]u8 = undefined;
@@ -4698,17 +4712,17 @@ test "web chat settings sends the saved token and clears it when removed" {
         switch (result.term) {
             .exited => |code| {
                 if (code == 0) return;
-                std.debug.print("{s} failed (exit {d})\nstdout:\n{s}\nstderr:\n{s}\n", .{ runner, code, result.stdout, result.stderr });
+                log.print("{s} failed (exit {d})\nstdout:\n{s}\nstderr:\n{s}\n", .{ runner, code, result.stdout, result.stderr });
                 return error.TestUnexpectedResult;
             },
             else => {
-                std.debug.print("{s} did not exit normally\nstderr:\n{s}\n", .{ runner, result.stderr });
+                log.print("{s} did not exit normally\nstderr:\n{s}\n", .{ runner, result.stderr });
                 return error.TestUnexpectedResult;
             },
         }
     }
     if (!ran) {
-        std.debug.print("Skipping web settings test: node and bun are not available ({s})\n", .{last_err});
+        log.print("Skipping web settings test: node and bun are not available ({s})\n", .{last_err});
         return error.SkipZigTest;
     }
 }
@@ -4769,19 +4783,19 @@ test "web chat image and SVG rendering is safe" {
         switch (result.term) {
             .exited => |code| {
                 if (code != 0) {
-                    std.debug.print("{s} exited with code {d}\nstderr:\n{s}\n", .{ browser, code, result.stderr });
+                    log.print("{s} exited with code {d}\nstderr:\n{s}\n", .{ browser, code, result.stderr });
                     return error.TestUnexpectedResult;
                 }
                 if (std.mem.indexOf(u8, result.stdout, "GX_RENDER_PASS") != null) return;
-                std.debug.print("web render test failed in {s}\nstdout:\n{s}\nstderr:\n{s}\n", .{ browser, result.stdout, result.stderr });
+                log.print("web render test failed in {s}\nstdout:\n{s}\nstderr:\n{s}\n", .{ browser, result.stdout, result.stderr });
                 return error.TestUnexpectedResult;
             },
             else => {
-                std.debug.print("{s} did not exit normally\nstderr:\n{s}\n", .{ browser, result.stderr });
+                log.print("{s} did not exit normally\nstderr:\n{s}\n", .{ browser, result.stderr });
                 return error.TestUnexpectedResult;
             },
         }
     }
-    std.debug.print("Skipping web render test: no Chromium browser found ({s})\n", .{last_err});
+    log.print("Skipping web render test: no Chromium browser found ({s})\n", .{last_err});
     return error.SkipZigTest;
 }
